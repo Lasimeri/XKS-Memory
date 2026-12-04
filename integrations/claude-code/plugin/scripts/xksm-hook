@@ -1,0 +1,24 @@
+#!/bin/sh
+# xksm-hook: hook entry for Claude Code and Cursor.
+# The command itself invokes `xksm hook`, so a runner that drops the hooks.json
+# args array still reaches the subcommand. xksm-run stays the MCP launcher.
+# A caller that still passes `hook` (the old args) has that one word dropped,
+# then the rest is forwarded: `xksm-hook hook --harness claude-code` becomes
+# `xksm hook --harness claude-code`.
+# Search order matches xksm-run: $XKSM_BIN, ~/.local/bin/xksm, PATH.
+# cursor_version inside the JSON selects harness "cursor" in xksm_cli_hook.
+# A hook must not block the session. A missing binary, or any non-zero status
+# from the binary, exits 0. Stdout is the binary's stdout: empty, or one
+# Claude hookSpecificOutput object.
+for c in "${XKSM_BIN-}" "$HOME/.local/bin/xksm" "$(command -v xksm 2>/dev/null)"; do
+    if [ -n "$c" ] && [ -x "$c" ]; then
+        if [ "${1-}" = "hook" ]; then
+            shift
+        fi
+        "$c" hook "$@"
+        exit 0
+    fi
+done
+cat > /dev/null
+echo "XKS-Memory: xksm binary not found (set XKSM_BIN or install to ~/.local/bin)" >&2
+exit 0

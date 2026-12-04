@@ -46,10 +46,11 @@ claude plugin install xks-memory@xks-memory
 
 | Hook | What `xksm hook` does |
 |---|---|
-| PostToolUse (async, timeout 60 s) | Imports the transcript lines written since the last call (same 8 MiB bound): the tool call, its result, thinking and text reach the store and the session files while the turn is still running, not only at Stop. Embeds them. Measured on a copy of a 4,225-memory store: 600,700 transcript bytes (88 memories) in 0.08 s wall, 13 MB peak; a call with nothing new under 0.01 s. |
-| UserPromptSubmit (timeout 20 s) | Imports the transcript lines written since the last call (bounded at 8 MiB per call, `XKSM_INGEST_BUDGET`). Recalls the best earlier turns of other sessions for the prompt and returns them as `hookSpecificOutput.additionalContext` (`XKSM_RECALL_K` hits, default 4, at most `XKSM_CONTEXT_CHARS`, default 4000, capped at 9500 below Claude Code's 10,000-character limit). Stores the prompt and embeds it. |
+| PostToolUse (sync, timeout 20 s) | Imports the transcript lines written since the last call (same 8 MiB bound), synthesizes a live turn query from the tool call/result, latest transcript step and active prompt, recalls fresh prior-session turns via the pre-calculated vocab vectors (`XKSM_TURN_RECALL_K`, default 3, `XKSM_INJECT_COOLDOWN`, default 8 turns, `XKSM_TURN_MIN_COS`, default 0.20), and returns `hookSpecificOutput.additionalContext` when new relevant context is found. Embeds newly stored turns. |
+| UserPromptSubmit (timeout 20 s) | Imports the transcript lines written since the last call (bounded at 8 MiB per call, `XKSM_INGEST_BUDGET`). Recalls the best earlier turns of other sessions for the prompt and returns them as `hookSpecificOutput.additionalContext` (`XKSM_RECALL_K` hits, default 4, at most `XKSM_CONTEXT_CHARS`, default 4000, capped at 9500 below Claude Code's 10,000-character limit), recording injected memory IDs in the session tracker. Stores the prompt and embeds it. |
 | Stop (async) | Imports the rest of the transcript; stores `last_assistant_message` unless the transcript already held it; keeps the word-vector table current. |
-| PreCompact, SessionEnd | Import the transcript tail. |
+| PreCompact | Clears the session's injection cooldown tracker so the next turn restores compacted prior-session context, then imports the transcript tail. |
+| SessionEnd | Imports the transcript tail. |
 
 The transcript import stores every user and assistant text block, every tool call (name and
 rendered input), every tool result (up to `XKSM_TRACE_MAX` bytes per block, default 65,536,
@@ -72,7 +73,23 @@ MCP server (`xksm mcp --harness claude-code`, declared in the plugin's `.mcp.jso
 Backfill: `xksm transcripts` imports every top-level transcript under `~/.claude/projects`
 (or the files named). Measured: 66 transcripts, 1.35 GB, 320,503 lines in 35.96 s.
 
-## 4. omp
+## 4. Antigravity CLI (`agy`)
+
+Native AGY plugin: `integrations/agy/` (`plugin.json`, `hooks.json`, `mcp_config.json`, `scripts/xksm-agy-hook`, `skills/xks-memory/SKILL.md`), installed by `tools/install.sh` to `~/.gemini/config/plugins/xks-memory/`. Harness name: `agy` (dialogue in `agy`, tool trace in `agy-trace`, strictly segregated from all other harnesses).
+
+| Event | What `xksm hook --harness agy` does |
+|---|---|
+| `PreInvocation` (every agentic turn) | Ingests new lines from `transcriptPath` (`USER_INPUT`, `PLANNER_RESPONSE`, `GENERIC`, resetting the session cooldown on any `CHECKPOINT` compaction entry), stores new `lastUserInput` once, builds a live turn query from the latest tool/step activity + prompt, recalls prior-session `agy` memories through the pre-calculated vocab vectors (`xksm_semantic_recall`), embeds new turns, and emits `{"injectSteps":[{"systemMessage":{"systemMessage":"..."}}]}` (or `{}` when nothing fresh matches). |
+| `PostToolUse` | Ingests the latest transcript increment and embeds new turns; returns `{}` (injection runs on the immediately following `PreInvocation`). |
+| `Stop` | Ingests the remaining transcript tail, runs `maintain(x, 1)`, and returns `{"decision":"allow"}`. |
+
+Backfill existing AGY transcripts under `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl`:
+
+```
+xksm transcripts --harness agy
+```
+
+## 5. omp
 
 `integrations/omp/xks-memory.ts`, an omp extension, and `integrations/omp/mcp.json`, the MCP
 server definition (`xksm mcp --harness omp`; copy it to `~/.omp/agent/mcp.json` or

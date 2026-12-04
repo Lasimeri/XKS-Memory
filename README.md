@@ -7,8 +7,7 @@ machine.
 
 - **Engine:** C17 library `libxksm` (C ABI, `include/xksm.h`), SQLite as the authoritative
   store, AVX2/FMA kernels with plain-C fallbacks, a POSIX thread pool.
-- **Agents:** a Claude Code plugin (hooks + MCP server), an omp extension, and generic CLI
-  commands any other harness can call. Each harness is kept separate.
+- **Agents:** a Claude Code plugin (hooks + MCP server), an Antigravity CLI (`agy`) plugin (per-turn `PreInvocation` injection + hooks + MCP server), Cursor hook support, an omp extension, and generic CLI commands any other harness can call. Each harness is kept separate.
 - **Interfaces:** the `xksm` CLI and the `xksm-tui` terminal interface (Rust, std only: no
   terminal crates).
 - **Embedding:** a count-based word-vector table learned from your own store, plus an optional
@@ -37,9 +36,10 @@ data. [ROADMAP.md](ROADMAP.md) lists every phase with its state. Measurements ar
 
 | Area | What it does |
 |---|---|
-| Agent memory | Every turn is stored: prompts, assistant text, tool calls with their inputs, tool results, thinking. Each has its exact time (microseconds), role and session, and is embedded immediately. Related earlier turns of the same harness are recalled into each prompt. |
-| Harness separation | One store, separate namespaces per harness (`claude-code`, `claude-code-trace`, `omp`, ...). Each session is listed with turn count, time range and working directory. A whole session can be forgotten (secure delete). Logging can be paused per harness. |
-| Claude Code | Plugin with UserPromptSubmit, Stop, PreCompact and SessionEnd hooks. MCP tools `recall`, `search`, `remember`, `sessions`, `stats`. Backfill of existing transcripts. |
+| Agent memory | Every turn is stored: prompts, assistant text, tool calls with their inputs, tool results, thinking. Each has its exact time (microseconds), role and session, and is embedded immediately. Related earlier turns of the same harness are recalled via the pre-calculated vocab vectors on every agentic turn (with session cooldown dedup and compaction reset) to prevent context loss during inference. |
+| Harness separation | One store, separate namespaces per harness (`claude-code`, `claude-code-trace`, `agy`, `agy-trace`, `omp`, `cursor`, ...). Each session is listed with turn count, time range and working directory. A whole session can be forgotten (secure delete). Logging can be paused per harness. |
+| Claude Code | Plugin with UserPromptSubmit, PostToolUse (per-turn context injection), Stop, PreCompact (cooldown reset) and SessionEnd hooks. MCP tools `recall`, `search`, `remember`, `sessions`, `stats`. Backfill of existing transcripts. |
+| Antigravity CLI (`agy`) | Native plugin (`integrations/agy/`) installed to `~/.gemini/config/plugins/xks-memory/`: `PreInvocation` injects vocab-vector recalled memories on every agentic turn (`injectSteps.systemMessage`), `PostToolUse` + `Stop` ingest transcripts and handle `CHECKPOINT` compaction resets, plus `xks-memory` MCP tools and `xksm transcripts --harness agy` backfill. |
 | omp | Extension on `before_agent_start` (recall injected as a message) and `message_end` (every message stored). |
 | Recall | Hybrid: BM25 on the query as typed, fused (RRF) with a lattice vector scan over a query expanded through the semantic port. It degrades gracefully: without a port there is no expansion; without a word-vector table it is BM25 only. |
 | Embedding | PPMI over word co-occurrence, randomized SVD on the CPU, SIF memory vectors. The table rebuilds itself when the store grows by 25 %; new memories are embedded as they arrive. |
@@ -87,9 +87,8 @@ to its own translation. Full description: [docs/EMBEDDING.md](docs/EMBEDDING.md)
 
 ## Install
 
-with one command; `tools/release-check.sh` proves it locally from a clean clone or from a release
-tarball (scratch prefix and memory root, nothing uploaded).
-developed on, for every push and tag).
+Install from source with one command; `tools/release-check.sh` proves it locally from a clean
+clone or from a release tarball (scratch prefix and memory root, nothing uploaded).
 
 Requirements: a C17 compiler, CMake 3.20+, SQLite 3.42+ with FTS5 (development files) and the
 `sqlite3` command (tests); optional: Ninja, Rust (cargo) for the terminal interface, OpenCL
@@ -119,6 +118,7 @@ What gets installed:
 |---|---|
 | `~/.local/bin/xksm`, `~/.local/bin/xksm-tui` | the CLI and the terminal interface |
 | `~/.local/share/xks-memory/claude-code/` | Claude Code marketplace + plugin |
+| `~/.local/share/xks-memory/agy/`, `~/.gemini/config/plugins/xks-memory/` | Antigravity CLI (`agy`) native plugin (hooks, MCP, skill) |
 | `~/.local/share/xks-memory/omp/xks-memory.ts`, `mcp.json` | omp extension and MCP server definition |
 | `~/.local/lib/libxksm.a`, `~/.local/include/xksm.h` | the library |
 | `~/XKS-memories/` | your memories (created on first use; never part of the install): `.index/agents.xksm` is the search index, and `HARNESS/YYYY-MM-DD_HHMMSS_SESSION/` holds `session.md` plus one file per turn, named by time and role (`2026-11-06_11-09-01.517_user_e336ebc9.md`) |

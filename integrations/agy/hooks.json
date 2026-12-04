@@ -1,0 +1,30 @@
+{
+  "xks-memory": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "./scripts/xksm-agy-hook",
+        "timeout": 20
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/xksm-agy-hook",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./scripts/xksm-agy-hook",
+        "timeout": 60
+      }
+    ]
+  }
+}

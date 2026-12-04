@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.3.0 - 2026-12-03
+
+Per-turn vocab-vector context injection across agentic turns and native Antigravity CLI (`agy`) integration.
+
+- Per-turn vocab-vector recall during inference (`cli/harness.c`): every agentic turn synthesizes a live turn query from recent tool/step activity anchored by the active prompt and queries the store's pre-calculated vocabulary vectors (`xksm_semantic_recall`: `semantic_vocab` + optional semantic port + int8 square-lattice scan + BM25 RRF) strictly within the active harness's namespace (`exclude_session = current`).
+- Session-scoped injection cooldown tracker in `kv` (`<harness>:injected:<session>`, `XKSM_INJECT_COOLDOWN`, default 8 turns) prevents duplicate token bloat across consecutive steps while clearing automatically on compaction (`PreCompact` or AGY `CHECKPOINT` transcript entries) so compacted context is restored on the very next turn. Mid-loop turns gate on relevance (`XKSM_TURN_MIN_COS`, default 0.20; `XKSM_TURN_RECALL_K`, default 3; `XKSM_TURN_CHARS`, default 2400).
+- Native Antigravity CLI (`agy`) plugin (`integrations/agy/`: `plugin.json`, `hooks.json`, `mcp_config.json`, `scripts/xksm-agy-hook`, `skills/xks-memory/SKILL.md`), validated with `agy plugin validate --strict`, installed to `~/.gemini/config/plugins/xks-memory/` by `tools/install.sh` (`--no-agy` to skip), and version-locked at CMake configure time.
+- AGY hook lifecycle (`PreInvocation` injecting `injectSteps.systemMessage` on every agentic turn, `PostToolUse`, `PostInvocation`, `SessionStart`, `Stop` returning `{"decision":"allow"}`), AGY `transcript.jsonl` ingestion (`USER_INPUT`, `PLANNER_RESPONSE`, `GENERIC`, `CHECKPOINT`), and `xksm transcripts --harness agy` backfill from `~/.gemini/antigravity-cli/brain`.
+- Claude Code plugin (`0.3.0`): `hooks.json` routes through `scripts/xksm-hook` and runs `PostToolUse` synchronously so per-turn `hookSpecificOutput.additionalContext` reaches inference on every tool step; `PreCompact` resets the session cooldown.
+- Cursor 3.30 hook support in `cli/harness.c`: payloads with non-empty `cursor_version` automatically isolate under harness `cursor` (`beforeSubmitPrompt`, `postToolUse`, `stop`, `sessionEnd`, `preCompact`).
+- Generic CLI: `xksm context --harness H [--session S] [--turn] [--k N] [--chars N]` exposes deduplicated per-turn recall to any harness.
+
 ## 0.2.0 - 2026-11-06
 
 First tagged release, source only (no binaries). Install: `tools/install.sh` (docs/INSTALL.md).

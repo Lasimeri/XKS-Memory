@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 #define XKSM_VERSION_MAJOR 0
-#define XKSM_VERSION_MINOR 2
+#define XKSM_VERSION_MINOR 3
 #define XKSM_VERSION_PATCH 0
 
 /* Schema version written to PRAGMA user_version by the newest migration. */

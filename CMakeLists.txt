@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(xks_memory VERSION 0.2.0 LANGUAGES C)
+project(xks_memory VERSION 0.3.0 LANGUAGES C)
 
 # one version: the public header, this project, the TUI crate and the Claude Code plugin must
 # agree, or configuring fails (a release can never ship two version numbers)
@@ -9,8 +9,10 @@ file(STRINGS tui/Cargo.toml _tv REGEX "^version = ")
 string(REGEX REPLACE "^version = \"([^\"]+)\"" "\\1" _tv "${_tv}")
 file(STRINGS integrations/claude-code/plugin/.claude-plugin/plugin.json _pv REGEX "\"version\"")
 string(REGEX REPLACE ".*\"version\": *\"([^\"]+)\".*" "\\1" _pv "${_pv}")
-if(NOT _xv STREQUAL PROJECT_VERSION OR NOT _tv STREQUAL PROJECT_VERSION OR NOT _pv STREQUAL PROJECT_VERSION)
-  message(FATAL_ERROR "version mismatch: CMake ${PROJECT_VERSION}, xksm.h ${_xv}, tui/Cargo.toml ${_tv}, plugin.json ${_pv}")
+file(STRINGS integrations/agy/plugin.json _av REGEX "\"version\"")
+string(REGEX REPLACE ".*\"version\": *\"([^\"]+)\".*" "\\1" _av "${_av}")
+if(NOT _xv STREQUAL PROJECT_VERSION OR NOT _tv STREQUAL PROJECT_VERSION OR NOT _pv STREQUAL PROJECT_VERSION OR NOT _av STREQUAL PROJECT_VERSION)
+  message(FATAL_ERROR "version mismatch: CMake ${PROJECT_VERSION}, xksm.h ${_xv}, tui/Cargo.toml ${_tv}, claude plugin ${_pv}, agy plugin ${_av}")
 endif()
 
 include(GNUInstallDirs)
@@ -251,6 +253,8 @@ install(TARGETS xksm_cli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(TARGETS xksm ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
 install(FILES include/xksm.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(DIRECTORY integrations/claude-code/ DESTINATION ${CMAKE_INSTALL_DATADIR}/xks-memory/claude-code
+        USE_SOURCE_PERMISSIONS)
+install(DIRECTORY integrations/agy/ DESTINATION ${CMAKE_INSTALL_DATADIR}/xks-memory/agy
         USE_SOURCE_PERMISSIONS)
 install(DIRECTORY integrations/omp/ DESTINATION ${CMAKE_INSTALL_DATADIR}/xks-memory/omp
         USE_SOURCE_PERMISSIONS OPTIONAL)

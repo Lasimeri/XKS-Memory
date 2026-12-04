@@ -50,7 +50,7 @@ Windows is not supported.
 ```
 git clone https://github.com/Lasimeri/XKS-Memory
 cd XKS-Memory
-git checkout v0.2.0              # a release, or stay on main
+git checkout v0.3.0              # a release, or stay on main
 tools/install.sh
 ```
 
@@ -63,7 +63,7 @@ again upgrades in place; the memories are never touched.
 Check the result:
 
 ```
-xksm version                     # xksm 0.2.0, schema 4
+xksm version                     # xksm 0.3.0, schema 4
 xksm sessions                    # recorded sessions (empty on a new machine)
 xksm verify                      # every SHA-256 of the store recomputed
 xksm-tui                         # the terminal interface
@@ -120,6 +120,9 @@ never at query time.
   `claude plugin install xks-memory@xks-memory`. After an upgrade:
   `claude plugin marketplace update xks-memory` and `claude plugin update xks-memory@xks-memory`,
   then restart Claude Code.
+- Antigravity CLI (`agy`): `tools/install.sh` installs `integrations/agy/` into
+  `~/.gemini/config/plugins/xks-memory/` (`--no-agy` skips it) and validates it with
+  `agy plugin validate --strict`. Backfill earlier sessions with `xksm transcripts --harness agy`.
 - omp: `ln -s ~/.local/share/xks-memory/omp/xks-memory.ts ~/.omp/agent/hooks/pre/` and copy
   `~/.local/share/xks-memory/omp/mcp.json` to `~/.omp/agent/mcp.json` (or the profile's
   `agent/` directory). Details: [AGENTS_INTEGRATION.md](AGENTS_INTEGRATION.md).
@@ -147,7 +150,7 @@ plugin manifest disagree.
 
 ```
 tools/release-check.sh                                                   # a clean clone of this checkout
-tools/release-check.sh --tag v0.2.0 https://github.com/Lasimeri/XKS-Memory   # the release tarball, no git
+tools/release-check.sh --tag v0.3.0 https://github.com/Lasimeri/XKS-Memory   # the release tarball, no git
 ```
 
 It installs into a scratch prefix and a scratch memory root, stores a turn, lists it, verifies

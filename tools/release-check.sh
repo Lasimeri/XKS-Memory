@@ -47,7 +47,7 @@ esac
 export XKSM_HOME="$work/home"
 unset XKSM_STORE
 t0=$(date +%s)
-sh "$tree/tools/install.sh" --prefix "$work/prefix" --no-claude
+sh "$tree/tools/install.sh" --prefix "$work/prefix" --no-claude --no-agy
 echo "== install from source: $(($(date +%s) - t0)) s"
 bin=$work/prefix/bin
 printf 'placeholder release-check turn' | "$bin/xksm" turn --harness release-check --session s1 --role user

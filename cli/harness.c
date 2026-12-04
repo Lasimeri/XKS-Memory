@@ -2,15 +2,22 @@
  * Every turn of a session is stored with its exact time, role and session, embedded with the
  * store's word-vector table, and recalled into the next prompt of the same harness.
  *
- *   xksm hook [--harness H]          Claude Code hook (stdin = hook JSON): UserPromptSubmit,
- *                                    Stop, SessionEnd, PreCompact. Default harness claude-code.
+ *   xksm hook [--harness H]          hook (stdin = hook JSON).
+ *                                    Claude Code: UserPromptSubmit, PostToolUse (both inject
+ *                                    additionalContext), Stop, SessionEnd, PreCompact.
+ *                                    AGY (camelCase hookEventName/conversationId or --harness agy):
+ *                                    SessionStart, PreInvocation (per agentic turn: injects
+ *                                    injectSteps.systemMessage), PostToolUse, PostInvocation, Stop.
+ *                                    Cursor (non-empty cursor_version -> harness "cursor"):
+ *                                    beforeSubmitPrompt (no stdout), postToolUse, stop,
+ *                                    sessionEnd, preCompact. Default harness claude-code. Exit 0.
  *   xksm turn --harness H --session S --role R [--cwd D] [--time-us T]
  *                                    store one turn read from stdin (any harness).
- *   xksm context --harness H [--session S] [--k N] [--chars N]
- *                                    print recalled turns for the prompt on stdin (any harness).
+ *   xksm context --harness H [--session S] [--turn] [--k N] [--chars N]
+ *                                    print recalled turns for the prompt/turn query on stdin.
  *   xksm transcripts [--harness H] [FILE...]
- *                                    backfill from Claude Code transcript JSONL (default: every
- *                                    top-level transcript under ~/.claude/projects).
+ *                                    backfill transcripts (default: ~/.claude/projects, or
+ *                                    ~/.gemini/antigravity-cli/brain for --harness agy).
  *   xksm sessions [HARNESS]          list sessions, most recent first.
  *   xksm forget HARNESS SESSION      delete every memory of a session.
  *   xksm pause HARNESS on|off        stop or resume logging for a harness.
@@ -168,6 +175,16 @@ static size_t env_size(const char *name, size_t def)
     char *end;
     unsigned long long v = strtoull(e, &end, 10);
     return *end ? def : (size_t)v;
+}
+
+static double env_double(const char *name, double def)
+{
+    const char *e = getenv(name);
+    if (!e || !*e)
+        return def;
+    char *end;
+    double v = strtod(e, &end);
+    return *end ? def : v;
 }
 
 static int pis(const char *p, size_t n, const char *s)
@@ -347,7 +364,7 @@ static void live_key(const hctx *h, const char *session, const char *role, const
     snprintf(key, cap, "%s:live:%s:%s:%s", h->harness, session ? session : "", role, hx);
 }
 
-/* ---- Claude Code transcript lines ------------------------------------------------------- */
+/* ---- Claude Code and AGY transcript lines ----------------------------------------------- */
 typedef struct block {
     char type[24];
     buf text, name, input, result, thinking;
@@ -361,6 +378,10 @@ typedef struct line {
     buf content; /* message.content when it is a string */
     block *b;
     size_t nb;
+    /* AGY transcript.jsonl fields: source, created_at, content */
+    char agy_source[24];
+    int64_t agy_ts;
+    buf agy_content;
 } line;
 
 static block *blk(line *L, size_t i)
@@ -383,6 +404,12 @@ static int line_cb(void *ctx, const char *path, size_t pl, int kind, const char 
     line *L = ctx;
     if (pis(path, pl, "type") && kind == XKSM_JSON_STRING) {
         snprintf(L->type, sizeof L->type, "%.*s", (int)vl, v);
+    } else if (pis(path, pl, "source") && kind == XKSM_JSON_STRING) {
+        snprintf(L->agy_source, sizeof L->agy_source, "%.*s", (int)vl, v);
+    } else if (pis(path, pl, "created_at") && kind == XKSM_JSON_STRING) {
+        L->agy_ts = parse_iso(v, vl);
+    } else if (pis(path, pl, "content") && kind == XKSM_JSON_STRING) {
+        return bput(&L->agy_content, v, vl);
     } else if (pis(path, pl, "isSidechain")) {
         L->sidechain = kind == XKSM_JSON_BOOL && v[0] == 't';
     } else if (pis(path, pl, "isMeta")) {
@@ -442,13 +469,40 @@ static void line_free(line *L)
     }
     free(L->b);
     free(L->content.p);
+    free(L->agy_content.p);
+}
+
+/* Strip AGY <USER_REQUEST>...</USER_REQUEST> envelope and trailing metadata blocks. */
+static void strip_agy_request(const char *s, size_t n, const char **out_p, size_t *out_n)
+{
+    const char *open = "<USER_REQUEST>", *close = "</USER_REQUEST>";
+    const char *p = s;
+    size_t len = n;
+    const char *a = len >= 14 ? strstr(p, open) : NULL;
+    if (a && (size_t)(a - p) < len) {
+        a += 14;
+        size_t rem = len - (size_t)(a - p);
+        const char *b = strstr(a, close);
+        if (b && (size_t)(b - a) <= rem) {
+            p = a;
+            len = (size_t)(b - a);
+        }
+    }
+    while (len && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t'))
+        ++p, --len;
+    while (len && (p[len - 1] == ' ' || p[len - 1] == '\n' || p[len - 1] == '\r' || p[len - 1] == '\t'))
+        --len;
+    *out_p = p;
+    *out_n = len;
 }
 
 /* harness plumbing in user text (reminders, slash-command echoes), not conversation */
 static int plumbing(const char *s, size_t n)
 {
     static const char *const pre[] = {"<system-reminder>", "<command-", "<local-command-",
-                                      "Caveat: The messages below", "[Request interrupted"};
+                                      "Caveat: The messages below", "[Request interrupted",
+                                      "The following is a <SYSTEM_MESSAGE>",
+                                      "XKS-Memory (local store"};
     while (n && (*s == ' ' || *s == '\n' || *s == '\t' || *s == '\r'))
         ++s, --n;
     for (size_t i = 0; i < sizeof pre / sizeof *pre; ++i)
@@ -461,7 +515,33 @@ typedef struct ingest_stats {
     size_t lines, bad_lines, dialogue, trace, skipped_live;
     char seen[64][33]; /* hashes of dialogue texts stored in this call (ring) */
     size_t nseen;
+    int compacted; /* 1 when a compaction checkpoint was seen in the transcript */
+    /* latest step / tool signal captured from newly ingested lines (for per-turn recall) */
+    char last_step[1024];
+    size_t last_step_n;
+    char last_tool[1024];
+    size_t last_tool_n;
 } ingest_stats;
+
+static void capture_tail(char dst[1024], size_t *dn, const char *s, size_t n)
+{
+    if (!s || !n)
+        return;
+    /* Keep the tail up to 1000 bytes on a UTF-8 boundary (recent errors/output sit at end). */
+    size_t max = 1000;
+    const char *p = s;
+    size_t len = n;
+    if (len > max) {
+        p = s + (len - max);
+        len = max;
+        while (len && (((unsigned char)*p & 0xC0) == 0x80))
+            ++p, --len;
+    }
+    size_t keep = utf8_cut(p, len, max);
+    memcpy(dst, p, keep);
+    dst[keep] = 0;
+    *dn = keep;
+}
 
 static int was_seen(const ingest_stats *st, const char *hx)
 {
@@ -528,6 +608,29 @@ static void ingest_line(const hctx *h, const char *s, size_t n, const char *fall
         return;
     }
     const char *sid = L.session[0] ? L.session : fallback_session;
+    if (L.agy_source[0]) { /* AGY transcript.jsonl line */
+        int64_t ts = L.agy_ts ? L.agy_ts : now_us();
+        if (!strcmp(L.type, "CHECKPOINT")) {
+            st->compacted = 1;
+        } else if (!strcmp(L.type, "USER_INPUT") && !strcmp(L.agy_source, "USER_EXPLICIT") &&
+                   L.agy_content.n) {
+            const char *up = NULL;
+            size_t un = 0;
+            strip_agy_request(L.agy_content.p, L.agy_content.n, &up, &un);
+            if (un && !plumbing(up, un))
+                dialogue(h, sid, cwd, "user", up, un, ts, st);
+        } else if (!strcmp(L.type, "PLANNER_RESPONSE") && !strcmp(L.agy_source, "MODEL") &&
+                   L.agy_content.n && !plumbing(L.agy_content.p, L.agy_content.n)) {
+            dialogue(h, sid, cwd, "assistant", L.agy_content.p, L.agy_content.n, ts, st);
+            capture_tail(st->last_step, &st->last_step_n, L.agy_content.p, L.agy_content.n);
+        } else if (!strcmp(L.type, "GENERIC") && !strcmp(L.agy_source, "MODEL") &&
+                   L.agy_content.n) {
+            trace(h, sid, cwd, "tool_result", L.agy_content.p, L.agy_content.n, ts, st);
+            capture_tail(st->last_tool, &st->last_tool_n, L.agy_content.p, L.agy_content.n);
+        }
+        line_free(&L);
+        return;
+    }
     int64_t ts = L.ts ? L.ts : now_us();
     int user = !strcmp(L.type, "user"), asst = !strcmp(L.type, "assistant");
     if ((user || asst) && !L.sidechain && !L.meta) {
@@ -537,14 +640,19 @@ static void ingest_line(const hctx *h, const char *s, size_t n, const char *fall
             block *B = &L.b[i];
             if (!strcmp(B->type, "text") && B->text.n && !plumbing(B->text.p, B->text.n)) {
                 dialogue(h, sid, cwd, user ? "user" : "assistant", B->text.p, B->text.n, ts, st);
+                if (asst)
+                    capture_tail(st->last_step, &st->last_step_n, B->text.p, B->text.n);
             } else if (!strcmp(B->type, "tool_use")) {
                 buf t = {0};
                 if (bputs(&t, "tool call: ") && bput(&t, bs(&B->name), B->name.n) &&
-                    bput(&t, "\n", 1) && bput(&t, bs(&B->input), B->input.n))
+                    bput(&t, "\n", 1) && bput(&t, bs(&B->input), B->input.n)) {
                     trace(h, sid, cwd, "tool_use", t.p, t.n, ts, st);
+                    capture_tail(st->last_tool, &st->last_tool_n, t.p, t.n);
+                }
                 free(t.p);
             } else if (!strcmp(B->type, "tool_result") && B->result.n) {
                 trace(h, sid, cwd, "tool_result", B->result.p, B->result.n, ts, st);
+                capture_tail(st->last_tool, &st->last_tool_n, B->result.p, B->result.n);
             } else if (!strcmp(B->type, "thinking") && B->thinking.n) {
                 trace(h, sid, cwd, "thinking", B->thinking.p, B->thinking.n, ts, st);
             }
@@ -657,9 +765,98 @@ static void uri_parts(const char *uri, char *harness, size_t hc, char *sid, size
     snprintf(role, rc, "%.*s", (int)(c ? c - b - 1 : (long)strlen(b + 1)), b + 1);
 }
 
-/* append up to k hits as lines "[time | harness | role | session | memory id] text" */
-static size_t format_hits(xksm *x, const xksm_id *ids, size_t n, const char *exclude_session,
-                          size_t k, size_t per_hit, size_t total_cap, int show_harness, buf *out)
+/* ---- per-session injected-memory tracking (prevents repeat bloat & restores on compact) - */
+typedef struct inj_entry {
+    int64_t id;
+    uint64_t turn;
+} inj_entry;
+
+enum { INJ_MAX = 256 };
+
+static void inj_key(const hctx *h, const char *sid, char *key, size_t cap)
+{
+    snprintf(key, cap, "%s:injected:%s", h->harness, sid && *sid ? sid : "unknown");
+}
+
+static size_t inj_load(const hctx *h, const char *sid, inj_entry out[INJ_MAX])
+{
+    char key[320];
+    size_t len = 0;
+    inj_key(h, sid, key, sizeof key);
+    if (xksm_kv_get(h->x, key, out, INJ_MAX * sizeof *out, &len) != XKSM_OK)
+        return 0;
+    size_t n = len / sizeof *out;
+    return n > INJ_MAX ? INJ_MAX : n;
+}
+
+static int inj_suppressed(const inj_entry *e, size_t n, xksm_id id, uint64_t turn, uint64_t cd)
+{
+    if (!cd)
+        return 0;
+    for (size_t i = 0; i < n; ++i)
+        if (e[i].id == id && turn >= e[i].turn && (turn - e[i].turn) < cd)
+            return 1;
+    return 0;
+}
+
+static void inj_record(const hctx *h, const char *sid, inj_entry e[INJ_MAX], size_t *np,
+                       const xksm_id *ids, size_t nid, uint64_t turn)
+{
+    if (!nid || !sid || !*sid)
+        return;
+    size_t n = *np;
+    for (size_t k = 0; k < nid; ++k) {
+        int found = 0;
+        for (size_t i = 0; i < n; ++i)
+            if (e[i].id == ids[k]) {
+                e[i].turn = turn;
+                found = 1;
+                break;
+            }
+        if (!found) {
+            if (n < INJ_MAX) {
+                e[n++] = (inj_entry){ids[k], turn};
+            } else { /* evict oldest turn */
+                size_t old = 0;
+                for (size_t i = 1; i < n; ++i)
+                    if (e[i].turn < e[old].turn)
+                        old = i;
+                e[old] = (inj_entry){ids[k], turn};
+            }
+        }
+    }
+    *np = n;
+    char key[320];
+    inj_key(h, sid, key, sizeof key);
+    xksm_kv_put(h->x, key, e, n * sizeof *e);
+}
+
+static void inj_clear(const hctx *h, const char *sid)
+{
+    if (!sid || !*sid)
+        return;
+    char key[320];
+    inj_key(h, sid, key, sizeof key);
+    xksm_kv_delete(h->x, key);
+}
+
+static uint64_t next_turn_seq(const hctx *h, const char *sid)
+{
+    if (!sid || !*sid)
+        return 1;
+    char key[320];
+    int64_t v = 1;
+    snprintf(key, sizeof key, "%s:turn_seq:%s", h->harness, sid);
+    if (xksm_kv_add(h->x, key, 1, &v) != XKSM_OK || v < 1)
+        return 1;
+    return (uint64_t)v;
+}
+
+/* Append up to k hits as lines "[time | harness | role | session | memory id] text";
+ * when shown_ids != NULL, stores the ids actually emitted (up to k). */
+static size_t format_hits_ids(xksm *x, const xksm_id *ids, size_t n, const char *exclude_session,
+                              size_t k, size_t per_hit, size_t total_cap, int show_harness,
+                              xksm_id *shown_ids, buf *out)
 {
     size_t shown = 0;
     for (size_t i = 0; i < n && shown < k; ++i) {
@@ -700,6 +897,8 @@ static size_t format_hits(xksm *x, const xksm_id *ids, size_t n, const char *exc
         ok = ok && (keep == bl || bputs(&ln, " [...]")) && bput(&ln, "\n", 1);
         if (ok && out->n + ln.n <= total_cap) {
             bput(out, ln.p, ln.n);
+            if (shown_ids)
+                shown_ids[shown] = m.id;
             ++shown;
         }
         free(ln.p);
@@ -708,6 +907,13 @@ static size_t format_hits(xksm *x, const xksm_id *ids, size_t n, const char *exc
             break;
     }
     return shown;
+}
+
+static size_t format_hits(xksm *x, const xksm_id *ids, size_t n, const char *exclude_session,
+                          size_t k, size_t per_hit, size_t total_cap, int show_harness, buf *out)
+{
+    return format_hits_ids(x, ids, n, exclude_session, k, per_hit, total_cap, show_harness, NULL,
+                           out);
 }
 
 static size_t recall_text(xksm *x, const char *query, const char *ns, const char *exclude_session,
@@ -731,44 +937,215 @@ static size_t recall_text(xksm *x, const char *query, const char *ns, const char
     return shown;
 }
 
-static size_t context_block(const hctx *h, const char *prompt, const char *session, buf *out)
+/* Strip noisy timestamp/delimiter lines when assembling a per-turn recall query. */
+static void append_query_clean(buf *q, const char *s, size_t n, size_t cap)
 {
-    size_t k = env_size("XKSM_RECALL_K", 4), cap = env_size("XKSM_CONTEXT_CHARS", 4000);
+    if (!s || !n || q->n >= cap)
+        return;
+    if (q->n && q->p[q->n - 1] != ' ')
+        bput(q, " ", 1);
+    size_t i = 0;
+    int prev_sp = 1;
+    while (i < n && q->n < cap) {
+        /* skip delimiter tokens "<•••>" / "</•••>" and boilerplate "Created At:" lines */
+        if (i + 11 <= n && !memcmp(s + i, "Created At:", 11)) {
+            while (i < n && s[i] != '\n')
+                ++i;
+            continue;
+        }
+        if (i + 13 <= n && !memcmp(s + i, "Completed At:", 13)) {
+            while (i < n && s[i] != '\n')
+                ++i;
+            continue;
+        }
+        unsigned char c = (unsigned char)s[i];
+        if (c == '\n' || c == '\r' || c == '\t' || c == ' ') {
+            if (!prev_sp) {
+                bput(q, " ", 1);
+                prev_sp = 1;
+            }
+            ++i;
+            continue;
+        }
+        /* copy a full UTF-8 sequence so we never split a code point at cap */
+        size_t cl = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : 4;
+        if (i + cl > n)
+            cl = n - i;
+        if (q->n + cl > cap)
+            break;
+        bput(q, s + i, cl);
+        prev_sp = 0;
+        i += cl;
+    }
+}
+
+static void build_turn_query(const char *prompt, size_t prompt_n, const char *tool_name,
+                             const char *tool_ctx, size_t tool_ctx_n, const ingest_stats *st,
+                             int is_mid_turn, buf *q)
+{
+    const char *pp = prompt;
+    size_t pn = prompt_n;
+    if (pp && pn)
+        strip_agy_request(pp, pn, &pp, &pn);
+    if (!is_mid_turn) {
+        append_query_clean(q, pp, pn, 2048);
+        return;
+    }
+    /* Mid-loop agentic turn: prioritize live tool/step signal, anchored by user prompt. */
+    if (tool_name && *tool_name)
+        append_query_clean(q, tool_name, strlen(tool_name), 1200);
+    if (tool_ctx && tool_ctx_n)
+        append_query_clean(q, tool_ctx, tool_ctx_n, 1200);
+    if (st && st->last_tool_n)
+        append_query_clean(q, st->last_tool, st->last_tool_n, 1400);
+    if (st && st->last_step_n)
+        append_query_clean(q, st->last_step, st->last_step_n, 1600);
+    if (pp && pn)
+        append_query_clean(q, pp, pn, 2048);
+}
+
+/* Per-turn vocab-vector recall with same-harness isolation, session cooldown dedup, and
+ * mid-loop relevance gating. */
+static size_t turn_context_block(const hctx *h, const char *query, const char *session,
+                                 uint64_t turn, int is_mid_turn, size_t k_override,
+                                 size_t cap_override, int track_session, buf *out)
+{
+    size_t k = k_override ? k_override
+                          : (is_mid_turn ? env_size("XKSM_TURN_RECALL_K", 3)
+                                         : env_size("XKSM_RECALL_K", 4));
+    size_t cap = cap_override ? cap_override
+                              : (is_mid_turn ? env_size("XKSM_TURN_CHARS", 2400)
+                                             : env_size("XKSM_CONTEXT_CHARS", 4000));
     if (cap > 9500)
-        cap = 9500; /* Claude Code caps a context string at 10,000 characters */
-    if (!k || !*prompt)
+        cap = 9500; /* stays under Claude Code's 10,000-character hook limit */
+    if (!k || !query || !*query)
         return 0;
-    bputs(out, "XKS-Memory (local store) recalled these earlier turns of this harness related to "
-               "the prompt; each shows when it happened:\n");
-    size_t base = out->n;
-    size_t shown = recall_text(h->x, prompt, h->ns, session, k, 600, base + cap, out);
-    if (!shown)
-        out->n = 0;
+    uint64_t cooldown = (uint64_t)env_size("XKSM_INJECT_COOLDOWN", 8);
+    double min_cos = env_double("XKSM_TURN_MIN_COS", 0.20);
+    inj_entry inj[INJ_MAX];
+    size_t ninj = (track_session && session && *session) ? inj_load(h, session, inj) : 0;
+
+    xksm_hybrid_opts ho = {0};
+    ho.ns = h->ns;
+    ho.limit = k * 6 + 24;
+    ho.depth = ho.limit > 50 ? ho.limit : 50;
+    xksm_hybrid_result r;
+    if (xksm_semantic_recall(h->x, query, NULL, &ho, &r) != XKSM_OK)
+        return 0;
+    int have_vec = xksm_semantic_dim(h->x) > 0;
+    xksm_id *cand = malloc(sizeof *cand * (r.count ? r.count : 1));
+    xksm_id *emitted = malloc(sizeof *emitted * k);
+    size_t ncand = 0, shown = 0;
+    if (cand && emitted) {
+        for (size_t i = 0; i < r.count; ++i) {
+            const xksm_hybrid_hit *hh = &r.hits[i];
+            if (track_session && inj_suppressed(inj, ninj, hh->id, turn, cooldown))
+                continue;
+            if (is_mid_turn) {
+                int vec_ok = hh->vector_rank > 0 && hh->vector_score >= min_cos;
+                int dual_ok = hh->vector_rank > 0 && hh->lexical_rank > 0;
+                int lex_ok = hh->lexical_rank > 0 &&
+                             (have_vec ? hh->lexical_rank <= 5 : hh->lexical_rank <= 8);
+                if (!vec_ok && !dual_ok && !lex_ok)
+                    continue;
+            }
+            cand[ncand++] = hh->id;
+        }
+        if (ncand) {
+            if (is_mid_turn) {
+                bputs(out, "XKS-Memory (local store, vocab-vector turn recall) surfaced these "
+                           "additional earlier-session turns of this harness relevant to the "
+                           "current step:\n");
+            } else {
+                bputs(out, "XKS-Memory (local store) recalled these earlier turns of this harness "
+                           "related to the prompt; each shows when it happened:\n");
+            }
+            size_t base = out->n;
+            shown = format_hits_ids(h->x, cand, ncand, session, k, 600, base + cap, 0, emitted, out);
+            if (!shown)
+                out->n = 0;
+            else if (track_session)
+                inj_record(h, session, inj, &ninj, emitted, shown, turn);
+        }
+    }
+    free(cand);
+    free(emitted);
+    xksm_hybrid_free(&r);
     return shown;
 }
 
-/* ---- Claude Code hook ------------------------------------------------------------------- */
+static size_t context_block(const hctx *h, const char *prompt, const char *session, buf *out)
+{
+    return turn_context_block(h, prompt, session, 1, 0, 0, 0, 0, out);
+}
+
+/* ---- Claude Code, AGY and Cursor hook --------------------------------------------------- */
 typedef struct hook_in {
-    buf event, session, transcript, prompt, last, cwd;
+    buf event, session, transcript, prompt, last, cwd, cursor_ver;
+    /* AGY camelCase fields + tool context for per-turn recall */
+    buf ev_camel, conv_id, tr_camel, last_user, tool_name, tool_ctx;
+    long invocation_num;
+    int is_agy_hint;
 } hook_in;
 
 static int hook_cb(void *ctx, const char *path, size_t pl, int kind, const char *v, size_t vl)
 {
     hook_in *h = ctx;
-    if (kind != XKSM_JSON_STRING)
+    if (pis(path, pl, "invocationNum") && kind == XKSM_JSON_NUMBER) {
+        h->invocation_num = strtol(v, NULL, 10);
+        h->is_agy_hint = 1;
         return 1;
-    if (pis(path, pl, "hook_event_name"))
-        return bput(&h->event, v, vl);
-    if (pis(path, pl, "session_id"))
-        return bput(&h->session, v, vl);
-    if (pis(path, pl, "transcript_path"))
-        return bput(&h->transcript, v, vl);
-    if (pis(path, pl, "prompt"))
-        return bput(&h->prompt, v, vl);
-    if (pis(path, pl, "last_assistant_message"))
-        return bput(&h->last, v, vl);
-    if (pis(path, pl, "cwd"))
-        return bput(&h->cwd, v, vl);
+    }
+    if (pis(path, pl, "conversationId") && kind == XKSM_JSON_STRING) {
+        h->is_agy_hint = 1;
+        return bput(&h->conv_id, v, vl);
+    }
+    if (pis(path, pl, "hookEventName") && kind == XKSM_JSON_STRING) {
+        h->is_agy_hint = 1;
+        return bput(&h->ev_camel, v, vl);
+    }
+    if (pis(path, pl, "transcriptPath") && kind == XKSM_JSON_STRING) {
+        h->is_agy_hint = 1;
+        return bput(&h->tr_camel, v, vl);
+    }
+    if (pis(path, pl, "lastUserInput") && kind == XKSM_JSON_STRING) {
+        h->is_agy_hint = 1;
+        return bput(&h->last_user, v, vl);
+    }
+    if (pis(path, pl, "artifactDirectoryPath") || pis(path, pl, "modelName")) {
+        h->is_agy_hint = 1;
+        return 1;
+    }
+    if (kind == XKSM_JSON_STRING) {
+        if (pis(path, pl, "hook_event_name"))
+            return bput(&h->event, v, vl);
+        if (pis(path, pl, "session_id"))
+            return bput(&h->session, v, vl);
+        if (pis(path, pl, "transcript_path"))
+            return bput(&h->transcript, v, vl);
+        if (pis(path, pl, "prompt"))
+            return bput(&h->prompt, v, vl);
+        if (pis(path, pl, "last_assistant_message"))
+            return bput(&h->last, v, vl);
+        if (pis(path, pl, "cwd"))
+            return bput(&h->cwd, v, vl);
+        if (pis(path, pl, "cursor_version"))
+            return bput(&h->cursor_ver, v, vl);
+        if (pis(path, pl, "tool_name") || pis(path, pl, "toolCall.name"))
+            return bput(&h->tool_name, v, vl);
+    }
+    /* Capture bounded tool input/response/error signal for mid-loop agentic turn recall. */
+    if (kind != XKSM_JSON_NULL && h->tool_ctx.n < 1500 &&
+        ((pl >= 10 && !memcmp(path, "tool_input", 10)) ||
+         (pl >= 13 && !memcmp(path, "tool_response", 13)) ||
+         (pl >= 13 && !memcmp(path, "toolCall.args", 13)) || pis(path, pl, "error"))) {
+        size_t take = vl;
+        if (h->tool_ctx.n + take > 1500)
+            take = utf8_cut(v, vl, 1500 - h->tool_ctx.n);
+        if (h->tool_ctx.n && !bput(&h->tool_ctx, " ", 1))
+            return 0;
+        return bput(&h->tool_ctx, v, take);
+    }
     return 1;
 }
 
@@ -811,6 +1188,32 @@ static void prof(const char *what, double *t)
     *t = n;
 }
 
+static void emit_claude_context(const char *event_name, const buf *ctx)
+{
+    buf o = {0};
+    bputs(&o, "{\"hookSpecificOutput\":{\"hookEventName\":\"");
+    bjson(&o, event_name, strlen(event_name));
+    bputs(&o, "\",\"additionalContext\":\"");
+    bjson(&o, ctx->p, ctx->n);
+    bputs(&o, "\"}}\n");
+    fwrite(o.p, 1, o.n, stdout);
+    free(o.p);
+}
+
+static void emit_agy_inject(const buf *ctx)
+{
+    if (!ctx || !ctx->n) {
+        fputs("{}\n", stdout);
+        return;
+    }
+    buf o = {0};
+    bputs(&o, "{\"injectSteps\":[{\"systemMessage\":{\"systemMessage\":\"");
+    bjson(&o, ctx->p, ctx->n);
+    bputs(&o, "\"}}]}\n");
+    fwrite(o.p, 1, o.n, stdout);
+    free(o.p);
+}
+
 int xksm_cli_hook(const char *harness)
 {
     buf in = {0};
@@ -818,52 +1221,171 @@ int xksm_cli_hook(const char *harness)
     hook_in hi = {0};
     if (!read_all(stdin, &in) || xksm__json_walk(in.p, in.n, hook_cb, &hi, NULL, NULL) != 1) {
         fprintf(stderr, "xksm hook: unreadable hook input\n");
+        if (harness && !strcmp(harness, "agy"))
+            fputs("{}\n", stdout);
         goto done; /* never break the session: exit 0 */
     }
+    /* Non-empty cursor_version: Cursor 3.30 puts that string on every hook payload.
+     * Harness stays "cursor" so a Claude recall does not surface Cursor turns. */
+    int is_cursor = hi.cursor_ver.n > 0;
+    int is_agy = !is_cursor && (hi.is_agy_hint || (harness && !strcmp(harness, "agy")));
+    if (is_cursor)
+        harness = "cursor";
+    else if (is_agy && !harness)
+        harness = "agy";
     xksm *x = open_store();
     hctx h;
-    if (!x)
+    if (!x) {
+        if (is_agy)
+            fputs("{}\n", stdout);
         goto done;
+    }
     if (!hctx_init(&h, x, harness ? harness : DEFAULT_HARNESS) || paused(&h)) {
+        if (is_agy) {
+            const char *ev0 = hi.event.n ? bs(&hi.event) : bs(&hi.ev_camel);
+            fputs(!strcmp(ev0, "Stop") ? "{\"decision\":\"allow\"}\n" : "{}\n", stdout);
+        }
         xksm_close(x);
         goto done;
     }
     prof("open", &pt);
-    const char *ev = bs(&hi.event), *sid = bs(&hi.session), *cwd = bs(&hi.cwd);
+    const char *ev = hi.event.n ? bs(&hi.event) : bs(&hi.ev_camel);
+    const char *sid = hi.session.n ? bs(&hi.session) : bs(&hi.conv_id);
+    const char *tr = hi.transcript.n ? bs(&hi.transcript) : bs(&hi.tr_camel);
+    const char *cwd = bs(&hi.cwd);
     ingest_stats st = {0};
-    if (!strcmp(ev, "UserPromptSubmit")) {
-        if (hi.transcript.n) /* the previous turn's tool calls and results, bounded */
-            ingest_transcript(&h, bs(&hi.transcript), sid, cwd,
-                              env_size("XKSM_INGEST_BUDGET", 8u << 20), &st);
+
+    if (is_agy) {
+        if (!strcmp(ev, "PreInvocation")) {
+            if (*tr)
+                ingest_transcript(&h, tr, sid, cwd, env_size("XKSM_INGEST_BUDGET", 8u << 20), &st);
+            if (st.compacted)
+                inj_clear(&h, sid);
+            prof("ingest", &pt);
+            /* AGY repeats lastUserInput across invocations of one user turn: store only when new */
+            const char *up = NULL;
+            size_t un = 0;
+            int prompt_changed = 0;
+            if (hi.last_user.n) {
+                strip_agy_request(hi.last_user.p, hi.last_user.n, &up, &un);
+                if (un && !plumbing(up, un)) {
+                    char hx[33], pk[256], prev[33] = {0};
+                    size_t pl = 0;
+                    hex16(up, un, hx);
+                    snprintf(pk, sizeof pk, "%s:agy_prompt:%s", h.harness, sid);
+                    if (xksm_kv_get(x, pk, prev, 32, &pl) != XKSM_OK || pl != 32 ||
+                        memcmp(prev, hx, 32)) {
+                        prompt_changed = 1;
+                        buf ub = {(char *)up, un, un};
+                        live(&h, sid, cwd, "user", &ub, &st);
+                        xksm_kv_put(x, pk, hx, 32);
+                    }
+                }
+            }
+            prof("store", &pt);
+            uint64_t turn = next_turn_seq(&h, sid);
+            int is_mid_turn = (hi.invocation_num > 1) || (turn > 1 && !prompt_changed && !st.compacted);
+            buf q = {0}, ctx = {0};
+            build_turn_query(up, un, bs(&hi.tool_name), bs(&hi.tool_ctx), hi.tool_ctx.n, &st,
+                             is_mid_turn, &q);
+            size_t shown = turn_context_block(&h, bs(&q), sid, turn, is_mid_turn, 0, 0, 1, &ctx);
+            prof("recall", &pt);
+            maintain(x, 0); /* embed newly ingested turns; rebuilds happen at Stop */
+            prof("embed", &pt);
+            emit_agy_inject(shown ? &ctx : NULL);
+            free(q.p);
+            free(ctx.p);
+        } else if (!strcmp(ev, "PostToolUse") || !strcmp(ev, "PostInvocation") ||
+                   !strcmp(ev, "SessionStart")) {
+            if (*tr)
+                ingest_transcript(&h, tr, sid, cwd, env_size("XKSM_INGEST_BUDGET", 8u << 20), &st);
+            if (st.compacted)
+                inj_clear(&h, sid);
+            maintain(x, 0);
+            fputs("{}\n", stdout);
+        } else if (!strcmp(ev, "Stop")) {
+            if (*tr)
+                ingest_transcript(&h, tr, sid, cwd, 0, &st);
+            if (st.compacted)
+                inj_clear(&h, sid);
+            maintain(x, 1);
+            fputs("{\"decision\":\"allow\"}\n", stdout);
+        } else {
+            fputs("{}\n", stdout);
+        }
+        xksm_close(x);
+        prof("close", &pt);
+        goto done;
+    }
+
+    int prompt_ev = !strcmp(ev, "UserPromptSubmit") ||
+                    (is_cursor && !strcmp(ev, "beforeSubmitPrompt"));
+    int post_ev = !strcmp(ev, "PostToolUse") || (is_cursor && !strcmp(ev, "postToolUse"));
+    int stop_ev = !strcmp(ev, "Stop") || (is_cursor && !strcmp(ev, "stop"));
+    int end_ev = !strcmp(ev, "SessionEnd") || (is_cursor && !strcmp(ev, "sessionEnd"));
+    int compact_ev = !strcmp(ev, "PreCompact") || (is_cursor && !strcmp(ev, "preCompact"));
+    if (prompt_ev) {
+        if (*tr) /* the previous turn's tool calls and results, bounded */
+            ingest_transcript(&h, tr, sid, cwd, env_size("XKSM_INGEST_BUDGET", 8u << 20), &st);
+        if (st.compacted)
+            inj_clear(&h, sid);
         prof("ingest", &pt);
+        uint64_t turn = next_turn_seq(&h, sid);
+        if (hi.prompt.n && *sid) { /* anchor subsequent PostToolUse turn recalls */
+            char pk[256];
+            size_t keep = utf8_cut(hi.prompt.p, hi.prompt.n, 800);
+            snprintf(pk, sizeof pk, "%s:cur_prompt:%s", h.harness, sid);
+            xksm_kv_put(x, pk, hi.prompt.p, keep);
+        }
         buf ctx = {0};
-        size_t shown = context_block(&h, bs(&hi.prompt), sid, &ctx);
+        size_t shown = turn_context_block(&h, bs(&hi.prompt), sid, turn, 0, 0, 0, 1, &ctx);
         prof("recall", &pt);
         live(&h, sid, cwd, "user", &hi.prompt, &st);
         prof("store", &pt);
         maintain(x, 0); /* embed now; table builds happen at Stop */
         prof("embed", &pt);
-        if (shown) {
-            buf o = {0};
-            bputs(&o, "{\"hookSpecificOutput\":{\"hookEventName\":\"UserPromptSubmit\","
-                      "\"additionalContext\":\"");
-            bjson(&o, ctx.p, ctx.n);
-            bputs(&o, "\"}}\n");
-            fwrite(o.p, 1, o.n, stdout);
-            free(o.p);
-        }
+        /* Cursor beforeSubmitPrompt accepts continue and user_message only.
+         * hookSpecificOutput is a Claude field; an empty stdout lets the prompt through. */
+        if (shown && !is_cursor)
+            emit_claude_context("UserPromptSubmit", &ctx);
         free(ctx.p);
-    } else if (!strcmp(ev, "PostToolUse")) {
-        /* during a turn: the tool call, its result and the text so far reach the store (and
-         * the session files, and any open viewer) after each tool, not only at Stop */
-        if (hi.transcript.n)
-            ingest_transcript(&h, bs(&hi.transcript), sid, cwd,
-                              env_size("XKSM_INGEST_BUDGET", 8u << 20), &st);
+    } else if (post_ev) {
+        /* during a turn: ingest tool activity, then run per-turn vocab-vector recall to
+         * surface fresh prior-session context relevant to the current agentic step */
+        if (*tr)
+            ingest_transcript(&h, tr, sid, cwd, env_size("XKSM_INGEST_BUDGET", 8u << 20), &st);
+        if (st.compacted)
+            inj_clear(&h, sid);
+        uint64_t turn = next_turn_seq(&h, sid);
+        char ap[801] = {0};
+        size_t apn = 0;
+        const char *qp = bs(&hi.prompt);
+        size_t qpn = hi.prompt.n;
+        if (!qpn && *sid) {
+            char pk[256];
+            snprintf(pk, sizeof pk, "%s:cur_prompt:%s", h.harness, sid);
+            if (xksm_kv_get(x, pk, ap, sizeof ap - 1, &apn) == XKSM_OK && apn) {
+                if (apn >= sizeof ap)
+                    apn = sizeof ap - 1;
+                ap[apn] = 0;
+                qp = ap;
+                qpn = apn;
+            }
+        }
+        buf q = {0}, ctx = {0};
+        build_turn_query(qp, qpn, bs(&hi.tool_name), bs(&hi.tool_ctx), hi.tool_ctx.n, &st, 1, &q);
+        size_t shown = turn_context_block(&h, bs(&q), sid, turn, 1, 0, 0, 1, &ctx);
         maintain(x, 0);
-    } else if (!strcmp(ev, "Stop") || !strcmp(ev, "SessionEnd") || !strcmp(ev, "PreCompact")) {
-        if (hi.transcript.n)
-            ingest_transcript(&h, bs(&hi.transcript), sid, cwd, 0, &st);
-        if (!strcmp(ev, "Stop")) /* the transcript may lag the final message */
+        if (shown && !is_cursor)
+            emit_claude_context("PostToolUse", &ctx);
+        free(q.p);
+        free(ctx.p);
+    } else if (stop_ev || end_ev || compact_ev) {
+        if (compact_ev)
+            inj_clear(&h, sid); /* compaction resets cooldown so next turn restores context */
+        if (*tr)
+            ingest_transcript(&h, tr, sid, cwd, 0, &st);
+        if (stop_ev) /* the transcript may lag the final message */
             live(&h, sid, cwd, "assistant", &hi.last, &st);
         maintain(x, 1);
     }
@@ -877,6 +1399,13 @@ done:
     free(hi.prompt.p);
     free(hi.last.p);
     free(hi.cwd.p);
+    free(hi.cursor_ver.p);
+    free(hi.ev_camel.p);
+    free(hi.conv_id.p);
+    free(hi.tr_camel.p);
+    free(hi.last_user.p);
+    free(hi.tool_name.p);
+    free(hi.tool_ctx.p);
     return 0;
 }
 
@@ -929,13 +1458,25 @@ int xksm_cli_turn(int argc, char **argv)
     return rc;
 }
 
+static int has_flag(int argc, char **argv, const char *name)
+{
+    for (int i = 0; i < argc; ++i)
+        if (!strcmp(argv[i], name))
+            return 1;
+    return 0;
+}
+
 int xksm_cli_context(int argc, char **argv)
 {
-    const char *har = opt(argc, argv, "--harness"), *sid = opt(argc, argv, "--session");
+    const char *har = opt(argc, argv, "--harness"), *sid = opt(argc, argv, "--session"),
+               *kopt = opt(argc, argv, "--k"), *copt = opt(argc, argv, "--chars");
+    int mid = has_flag(argc, argv, "--turn");
     if (!har) {
-        fprintf(stderr, "usage: xksm context --harness H [--session S] < prompt\n");
+        fprintf(stderr, "usage: xksm context --harness H [--session S] [--turn] [--k N] [--chars N] < prompt\n");
         return 2;
     }
+    size_t ko = kopt ? (size_t)strtoull(kopt, NULL, 10) : 0;
+    size_t co = copt ? (size_t)strtoull(copt, NULL, 10) : 0;
     buf in = {0};
     if (!read_all(stdin, &in))
         return 1;
@@ -944,7 +1485,16 @@ int xksm_cli_context(int argc, char **argv)
     int rc = 1;
     if (x && hctx_init(&h, x, har)) {
         buf out = {0};
-        if (context_block(&h, bs(&in), sid, &out))
+        size_t shown = 0;
+        if (mid) {
+            uint64_t turn = next_turn_seq(&h, sid);
+            shown = turn_context_block(&h, bs(&in), sid, turn, 1, ko, co, 1, &out);
+        } else if (ko || co) {
+            shown = turn_context_block(&h, bs(&in), sid, 1, 0, ko, co, 0, &out);
+        } else {
+            shown = context_block(&h, bs(&in), sid, &out);
+        }
+        if (shown)
             fwrite(out.p, 1, out.n, stdout);
         free(out.p);
         rc = 0;
@@ -979,6 +1529,28 @@ int xksm_cli_transcripts(int argc, char **argv)
     if (argc > first) {
         for (int i = first; i < argc; ++i, ++nf)
             ingest_transcript(&h, argv[i], "", NULL, 0, &st);
+    } else if (!strcmp(h.harness, "agy")) {
+        const char *home = getenv("HOME"), *ov = getenv("XKSM_AGY_BRAIN");
+        char root[4096];
+        if (ov && *ov)
+            snprintf(root, sizeof root, "%s", ov);
+        else
+            snprintf(root, sizeof root, "%s/.gemini/antigravity-cli/brain", home ? home : "");
+        DIR *d = opendir(root);
+        struct dirent *e;
+        while (d && (e = readdir(d))) {
+            if (e->d_name[0] == '.')
+                continue;
+            char p[4700];
+            snprintf(p, sizeof p, "%s/%s/.system_generated/logs/transcript.jsonl", root, e->d_name);
+            struct stat sb;
+            if (stat(p, &sb) == 0 && S_ISREG(sb.st_mode)) {
+                ingest_transcript(&h, p, e->d_name, NULL, 0, &st);
+                ++nf;
+            }
+        }
+        if (d)
+            closedir(d);
     } else {
         const char *home = getenv("HOME");
         char root[4096];

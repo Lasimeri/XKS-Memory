@@ -79,20 +79,66 @@ check "omp context finds omp" 1 "$(printf 'lattice cache eviction' | "$X" contex
 check "bad harness refused" 1 "$(printf 'x' | "$X" turn --harness 'Bad/Name' --session s --role user 2>/dev/null; echo $?)"
 check "sessions listed" 3 "$("$X" sessions | grep -c -E 'sess-one|sess-two|o1')"
 
-# PostToolUse during a turn: the tool call and its result are stored before the turn ends
+# PostToolUse during a turn: stores tool call/result mid-turn AND injects fresh prior-session
+# context relevant to the step when it matches an earlier session of the same harness
 T3=$D/cli_s3.jsonl
 cat > "$T3" <<'EOT'
 {"type":"user","sessionId":"sess-three","timestamp":"2026-11-05T15:00:00.000Z","message":{"role":"user","content":"placeholder question iota"}}
-{"type":"assistant","sessionId":"sess-three","timestamp":"2026-11-05T15:00:01.000Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"t3","name":"Bash","input":{"command":"placeholder kappa"}}]}}
+{"type":"assistant","sessionId":"sess-three","timestamp":"2026-11-05T15:00:01.000Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"t3","name":"Bash","input":{"command":"placeholder kappa lattice cache eviction"}}]}}
 {"type":"user","sessionId":"sess-three","timestamp":"2026-11-05T15:00:02.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t3","content":"placeholder output lambda"}]}}
 EOT
-printf '{"session_id":"sess-three","transcript_path":"%s","cwd":"/tmp/p3","hook_event_name":"PostToolUse","tool_name":"Bash"}' "$T3" | "$X" hook > /dev/null
+post_out=$(printf '{"session_id":"sess-three","transcript_path":"%s","cwd":"/tmp/p3","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"lattice cache eviction"}}' "$T3" | "$X" hook)
 check "post-tool-use exit" 0 $?
+check "post-tool-use injects prior-session context" 1 "$(printf '%s' "$post_out" | grep -c '"hookEventName":"PostToolUse".*additionalContext.*session sess-one')"
 check "tool call stored mid-turn" 1 "$(q "SELECT count(*) FROM memory WHERE namespace = 'claude-code-trace' AND text LIKE '%session sess-thr%placeholder kappa%'")"
 check "tool result stored mid-turn" 1 "$(q "SELECT count(*) FROM memory WHERE namespace = 'claude-code-trace' AND text LIKE '%session sess-thr%placeholder output lambda%'")"
-printf '{"session_id":"sess-three","transcript_path":"%s","cwd":"/tmp/p3","hook_event_name":"PostToolUse","tool_name":"Bash"}' "$T3" | "$X" hook > /dev/null
+post_out2=$(printf '{"session_id":"sess-three","transcript_path":"%s","cwd":"/tmp/p3","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"lattice cache eviction"}}' "$T3" | "$X" hook)
 check "a second PostToolUse stores nothing twice" 2 "$(q "SELECT count(*) FROM memory WHERE text LIKE '%session sess-thr%' AND (text LIKE '%kappa%' OR text LIKE '%lambda%')")"
+check "cooldown suppresses duplicate mid-turn injection" 0 "$(printf '%s' "$post_out2" | grep -c 'session sess-one')"
+# PreCompact resets cooldown so the next turn restores prior-session context
+printf '{"session_id":"sess-three","transcript_path":"%s","cwd":"/tmp/p3","hook_event_name":"PreCompact"}' "$T3" | "$X" hook > /dev/null
+post_out3=$(printf '{"session_id":"sess-three","transcript_path":"%s","cwd":"/tmp/p3","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"lattice cache eviction"}}' "$T3" | "$X" hook)
+check "PreCompact resets cooldown for re-injection" 1 "$(printf '%s' "$post_out3" | grep -c 'session sess-one')"
 check "mid-turn session file" 1 "$(find "$XKSM_HOME/claude-code" -path '*_sess-three/*_tool_result_*.md' | wc -l | tr -d ' ')"
+
+# AGY harness: transcript backfill, PreInvocation per-turn injectSteps, cooldown, CHECKPOINT reset, Stop allow, harness isolation
+BRAIN=$D/agy_brain
+mkdir -p "$BRAIN/agy-prev/.system_generated/logs"
+cat > "$BRAIN/agy-prev/.system_generated/logs/transcript.jsonl" <<'EOA'
+{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-05T16:00:00Z","content":"<USER_REQUEST>\nHow do we tune KNC MVEX vector tiles for Xeon Phi 7120A?\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nignore\n</ADDITIONAL_METADATA>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-05T16:00:02Z","content":"Use 16-vector dimension-major MVEX tiles with sint8 up-convert loads and resonant codeword cobalt-7120."}
+{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-11-05T16:00:03Z","content":"Command exited with code 0. STREAM bandwidth 172 GB/s"}
+{"step_index":3,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-11-05T16:00:04Z","content":"The following is a <SYSTEM_MESSAGE> never store this"}
+EOA
+XKSM_AGY_BRAIN="$BRAIN" "$X" transcripts --harness agy > /dev/null
+check "agy backfill exit" 0 $?
+check "agy dialogue stored" 2 "$(q "SELECT count(*) FROM memory WHERE namespace = 'agy'")"
+check "agy trace stored" 1 "$(q "SELECT count(*) FROM memory WHERE namespace = 'agy-trace'")"
+check "agy system message skipped" 0 "$(q "SELECT count(*) FROM memory WHERE text LIKE '%never store this%'")"
+check "agy isolated from claude-code" 0 "$(printf 'cobalt-7120 MVEX' | "$X" context --harness claude-code | grep -c 'cobalt-7120')"
+
+AT=$D/agy_cur.jsonl
+cat > "$AT" <<'EOA'
+{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-05T17:00:00Z","content":"<USER_REQUEST>\nStart a new AGY session about unrelated build flags\n</USER_REQUEST>"}
+EOA
+agy1=$(printf '{"conversationId":"agy-cur","transcriptPath":"%s","cwd":"/tmp/agy","hookEventName":"PreInvocation","invocationNum":1,"lastUserInput":"Inspect KNC MVEX tile tuning"}' "$AT" | "$X" hook --harness agy)
+check "agy PreInvocation turn 1 injects injectSteps" 1 "$(printf '%s' "$agy1" | grep -c '"injectSteps":\[{"systemMessage":{"systemMessage":".*cobalt-7120')"
+check "agy PreInvocation never recalls own session" 0 "$(printf '%s' "$agy1" | grep -c 'session agy-cur')"
+# Turn 2 with same topic: cooldown suppresses duplicate injection and emits valid empty JSON {}
+agy2=$(printf '{"conversationId":"agy-cur","transcriptPath":"%s","cwd":"/tmp/agy","hookEventName":"PreInvocation","invocationNum":2,"lastUserInput":"Inspect KNC MVEX tile tuning"}' "$AT" | "$X" hook --harness agy)
+check "agy PreInvocation turn 2 cooldown suppresses repeat" 1 "$(printf '%s' "$agy2" | grep -c '^{}$')"
+# Compaction CHECKPOINT in AGY transcript clears cooldown; next PreInvocation re-injects!
+printf '{"step_index":1,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","created_at":"2026-11-05T17:01:00Z","content":"# Resuming from a compaction"}\n' >> "$AT"
+agy3=$(printf '{"conversationId":"agy-cur","transcriptPath":"%s","cwd":"/tmp/agy","hookEventName":"PreInvocation","invocationNum":3,"lastUserInput":"Inspect KNC MVEX tile tuning"}' "$AT" | "$X" hook --harness agy)
+check "agy CHECKPOINT compaction resets cooldown and re-injects" 1 "$(printf '%s' "$agy3" | grep -c 'cobalt-7120')"
+check "agy repeated lastUserInput stored once" 1 "$(q "SELECT count(*) FROM memory WHERE namespace = 'agy' AND text LIKE '%Inspect KNC MVEX tile tuning%'")"
+agy_stop=$(printf '{"conversationId":"agy-cur","transcriptPath":"%s","cwd":"/tmp/agy","hookEventName":"Stop","terminationReason":"NO_TOOL_CALL"}' "$AT" | "$X" hook --harness agy)
+check "agy Stop emits allow decision" 1 "$(printf '%s' "$agy_stop" | grep -c '"decision":"allow"')"
+# Generic --turn context mode with session cooldown
+ctx_t1=$(printf 'cobalt-7120 MVEX tiles' | "$X" context --harness agy --session agy-cli-s --turn --k 2)
+ctx_t2=$(printf 'cobalt-7120 MVEX tiles' | "$X" context --harness agy --session agy-cli-s --turn --k 2)
+check "context --turn injects on first step" 1 "$(printf '%s' "$ctx_t1" | grep -c 'cobalt-7120')"
+check "context --turn suppresses repeat within cooldown" 0 "$(printf '%s' "$ctx_t2" | grep -c 'cobalt-7120')"
 
 # MCP over stdio
 mcp=$(printf '%s\n' \

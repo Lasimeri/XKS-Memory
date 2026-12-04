@@ -4,35 +4,35 @@
     "UserPromptSubmit": [
       {
         "hooks": [
-          { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/xksm-run", "args": ["hook", "--harness", "claude-code"], "timeout": 20 }
+          { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/xksm-hook", "timeout": 20 }
         ]
       }
     ],
     "PostToolUse": [
       {
         "hooks": [
-          { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/xksm-run", "args": ["hook", "--harness", "claude-code"], "async": true, "timeout": 60 }
+          { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/xksm-hook", "timeout": 20 }
         ]
       }
     ],
     "Stop": [
       {
         "hooks": [
-          { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/xksm-run", "args": ["hook", "--harness", "claude-code"], "async": true, "timeout": 300 }
+          { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/xksm-hook", "async": true, "timeout": 300 }
         ]
       }
     ],
     "PreCompact": [
       {
         "hooks": [
-          { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/xksm-run", "args": ["hook", "--harness", "claude-code"], "async": true, "timeout": 300 }
+          { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/xksm-hook", "async": true, "timeout": 300 }
         ]
       }
     ],
     "SessionEnd": [
       {
         "hooks": [
-          { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/xksm-run", "args": ["hook", "--harness", "claude-code"], "timeout": 10 }
+          { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/xksm-hook", "timeout": 10 }
         ]
       }
     ]

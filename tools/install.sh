@@ -3,16 +3,18 @@
 # separate from this repository. Works from a fresh clone; nothing pre-compiled is used.
 # Memories live in ~/XKS-memories ($XKSM_HOME): .index/agents.xksm (the search index) and one
 # folder per session with a file per turn; never in the repository or the install prefix.
-#   tools/install.sh [--prefix DIR] [--no-claude] [--no-test] [--port FILE] [--backfill] [--check]
+#   tools/install.sh [--prefix DIR] [--no-claude] [--no-agy] [--no-test] [--port FILE] [--backfill] [--check]
 #     --prefix DIR   install prefix (default ~/.local): DIR/bin/xksm, DIR/bin/xksm-tui, ...
 #     --no-claude    do not register the Claude Code plugin
+#     --no-agy       do not install the AGY plugin (~/.gemini/config/plugins/xks-memory)
 #     --no-test      skip the test suite (it runs before anything is installed)
 #     --port FILE    record a semantic port (tools/port_build output) in the store
-#     --backfill     import the existing Claude Code transcripts (~/.claude/projects)
+#     --backfill     import the existing Claude Code (and AGY if present) transcripts
 #     --check        only check the build requirements and exit
 set -eu
 prefix="$HOME/.local"
 claude_reg=1
+agy_reg=1
 run_tests=1
 port=""
 backfill=0
@@ -21,11 +23,12 @@ while [ $# -gt 0 ]; do
     case "$1" in
     --prefix) prefix=$2; shift 2 ;;
     --no-claude) claude_reg=0; shift ;;
+    --no-agy) agy_reg=0; shift ;;
     --no-test) run_tests=0; shift ;;
     --port) port=$2; shift 2 ;;
     --backfill) backfill=1; shift ;;
     --check) check_only=1; shift ;;
-    -h | --help) sed -n '2,13p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,14p' "$0"; exit 0 ;;
     *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
     esac
 done
@@ -150,9 +153,24 @@ elif [ "$claude_reg" = 1 ]; then
     echo "  claude plugin marketplace add $prefix/share/xks-memory/claude-code"
     echo "  claude plugin install xks-memory@xks-memory"
 fi
+if [ "$agy_reg" = 1 ] && { have agy || [ -d "$HOME/.gemini/config" ]; }; then
+    echo "== install the AGY plugin (~/.gemini/config/plugins/xks-memory)"
+    agy_dst="$HOME/.gemini/config/plugins/xks-memory"
+    mkdir -p "$HOME/.gemini/config/plugins"
+    rm -rf "$agy_dst"
+    cp -a "$prefix/share/xks-memory/agy" "$agy_dst"
+    chmod +x "$agy_dst/scripts/xksm-agy-hook"
+    if have agy; then
+        agy plugin validate "$agy_dst" --strict > /dev/null || echo "note: agy plugin validate reported warnings for $agy_dst" >&2
+    fi
+fi
 if [ "$backfill" = 1 ]; then
     echo "== backfill Claude Code transcripts"
     "$bin" transcripts
+    if [ -d "$HOME/.gemini/antigravity-cli/brain" ]; then
+        echo "== backfill AGY transcripts"
+        "$bin" transcripts --harness agy
+    fi
 fi
 case ":$PATH:" in *":$prefix/bin:"*) ;; *) echo "note: $prefix/bin is not on PATH" ;; esac
 echo "== done: application in $prefix/share/xks-memory, memories in $root (private, 700)"
