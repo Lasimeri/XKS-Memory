@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+## 0.4.1 - 2026-12-04
+
+Precision recall gating and bounded dynamic per-turn memory recall scaling across all agent
+harnesses (`claude-code`, `agy`, `omp`, `cursor`, and CLI `xksm context`).
+
+- **Dynamic per-turn recall sizing**: replaced static hit and character caps in
+  `turn_context_block()` with bounded monotonic scaling relative to eligible gate-passing
+  recalled memory count (`ncand`, after active-session exclusion):
+  - Mid-turn defaults: `[XKSM_TURN_K_MIN=1..XKSM_TURN_K_MAX=8]` hits and
+    `[900..XKSM_TURN_CHARS=4800]` chars.
+  - Prompt-turn defaults: `[XKSM_RECALL_K_MIN=1..XKSM_RECALL_K_MAX=10]` hits and
+    `[1200..XKSM_CONTEXT_CHARS=6000]` chars (clamped `<= 9500`).
+  - Explicit `--k N` or `XKSM_TURN_RECALL_K` / `XKSM_RECALL_K` pins `k_min = k_max` for
+    backward compatibility.
+- **Corpus-scaled cosine + BM25 relevance gate**: enforced on both prompt turns
+  (`XKSM_PROMPT_MIN_COS=0.50`) and mid-turns (`XKSM_TURN_MIN_COS=0.55`, pure-vector override
+  `XKSM_TURN_HI_COS=0.78`, `XKSM_TURN_MIN_BM25` auto-scaled `15.0 / 6.0 / 0.0` by
+  `built_memories`), removing unconditional BM25 bypass when vector embeddings exist.
+- **Opt-in cooldown & signal cleanup**: disabled per-session injection cooldown by default
+  (`XKSM_INJECT_COOLDOWN=0`, set `> 0` to opt in), stripped generic tool scaffolding/names/line
+  numbers from `build_turn_query()`, and added same-project `cwd` affinity boost (`+0.06`
+  cosine, excluding `/`, `/tmp`, and plain `$HOME`).
+
 ## 0.4.0 - 2026-12-04
 
 Pure host-CPU SIMD engine, live-safe backup/restore/merge & enforced-private GitHub backup,

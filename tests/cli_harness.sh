@@ -201,7 +201,7 @@ check "garbage hook input exit 0" 0 "$(printf 'garbage' | "$X" hook 2>/dev/null;
 # v0.4.0 checks: --version, --help, xksm info /nonexistent must not create a file
 ver_out=$("$X" --version)
 check "--version exit 0" 0 $?
-check "--version format" 1 "$(printf '%s' "$ver_out" | grep -c 'xksm 0\.4\.0, schema 4, simd ')"
+check "--version format" 1 "$(printf '%s' "$ver_out" | grep -cE '^xksm [0-9]+\.[0-9]+\.[0-9]+, schema [0-9]+, simd (avx2\+fma|ssse3\+sse3|scalar)$')"
 check "--help exit 0" 0 "$("$X" --help > /dev/null; echo $?)"
 NONEX="$D/does_not_exist.xksm"
 rm -f "$NONEX"

@@ -12,7 +12,7 @@ extern "C" {
 
 #define XKSM_VERSION_MAJOR 0
 #define XKSM_VERSION_MINOR 4
-#define XKSM_VERSION_PATCH 0
+#define XKSM_VERSION_PATCH 1
 
 /* Schema version written to PRAGMA user_version by the newest migration. */
 #define XKSM_SCHEMA_VERSION 4
@@ -51,7 +51,7 @@ typedef enum xksm_state {
     /* Deleted memories are removed, not stored with a state. */
 } xksm_state;
 
-/* Library version string, e.g. "0.4.0". */
+/* Library version string, e.g. "0.4.1". */
 const char *xksm_version(void);
 
 /* Active host-CPU SIMD kernel tier selected at runtime via CPUID:
