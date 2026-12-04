@@ -54,10 +54,17 @@ static int ends_with(const char *s, const char *suf)
 
 static int looks_like_store_arg(const char *arg)
 {
-    if (!strcmp(arg, ":memory:") || ends_with(arg, ".xksm"))
+    if (!strcmp(arg, ":memory:") || ends_with(arg, ".art") || ends_with(arg, ".xksm"))
         return 1;
     struct stat sb;
-    return stat(arg, &sb) == 0 && S_ISREG(sb.st_mode);
+    if (stat(arg, &sb) != 0)
+        return 0;
+    if (S_ISDIR(sb.st_mode)) {
+        char probe[4200];
+        int n = snprintf(probe, sizeof probe, "%s/super.0", arg);
+        return n > 0 && (size_t)n < sizeof probe && stat(probe, &sb) == 0;
+    }
+    return S_ISREG(sb.st_mode);
 }
 
 static int file_exists_or_mem(const char *path)
@@ -230,8 +237,10 @@ int main(int argc, char **argv)
 
     const char *cmd = argv[1];
     if (argc == 2 && (!strcmp(cmd, "version") || !strcmp(cmd, "--version") || !strcmp(cmd, "-V"))) {
-        printf("xksm %s, schema %d, simd %s\n", xksm_version(), XKSM_SCHEMA_VERSION,
-               xksm_simd_name());
+        int rt = 0, et = 0;
+        xksm_auto_threads(&rt, &et);
+        printf("xksm %s (artichoke-v1, zero-sqlite), schema %d, simd %s, auto-threads %d/%d (max %d)\n",
+               xksm_version(), XKSM_SCHEMA_VERSION, xksm_simd_name(), rt, et, XKSM_THREADS_MAX);
         return 0;
     }
     if (argc == 2 && (!strcmp(cmd, "--help") || !strcmp(cmd, "-h") || !strcmp(cmd, "help")))
@@ -291,9 +300,14 @@ int main(int argc, char **argv)
             return 1;
         xksm_cache_info ci;
         xksm_cache_stats(x, &ci);
-        printf("store %s: schema %d (library %s, simd %s), %lld memories, RAM cache capacity %u\n",
-               sp, xksm_schema_version(x), xksm_version(), xksm_simd_name(), (long long)ci.records,
-               ci.capacity);
+        xksm_engine_info ei;
+        xksm_engine_stats(x, &ei);
+        printf("store %s: engine %s, schema %d (library %s, simd %s), %lld memories, "
+               "vectors %llu (%.2f MiB F16), threads %d/%d, RAM cache capacity %u\n",
+               sp, ei.engine, xksm_schema_version(x), xksm_version(), ei.simd,
+               (long long)ci.records, (unsigned long long)ei.vec_count,
+               (double)ei.vec_slab_bytes / (1024.0 * 1024.0), xksm_get_threads(x),
+               xksm_get_embed_threads(x), ci.capacity);
         xksm_close(x);
         return 0;
     }
@@ -307,9 +321,17 @@ int main(int argc, char **argv)
             return 1;
         xksm_cache_info ci;
         xksm_cache_stats(x, &ci);
-        printf("store %s: schema %d (library %s, simd %s), %lld memories, RAM cache capacity %u\n",
-               sp, xksm_schema_version(x), xksm_version(), xksm_simd_name(), (long long)ci.records,
-               ci.capacity);
+        xksm_engine_info ei;
+        xksm_engine_stats(x, &ei);
+        printf("store %s: engine %s, schema %d (library %s, simd %s), %lld memories, "
+               "vectors %llu (%.2f MiB F16), vocab %llu, lex %.2f MiB, disk %.2f MiB, "
+               "threads %d/%d, RAM cache capacity %u\n",
+               sp, ei.engine, xksm_schema_version(x), xksm_version(), ei.simd,
+               (long long)ci.records, (unsigned long long)ei.vec_count,
+               (double)ei.vec_slab_bytes / (1024.0 * 1024.0), (unsigned long long)ei.vocab_words,
+               (double)ei.lex_bytes / (1024.0 * 1024.0),
+               (double)ei.total_disk_bytes / (1024.0 * 1024.0), xksm_get_threads(x),
+               xksm_get_embed_threads(x), ci.capacity);
         xksm_close(x);
         return 0;
     }

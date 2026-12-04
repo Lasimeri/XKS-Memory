@@ -1,6 +1,7 @@
 /* test_backup.c: live concurrent WAL writer during xksm_backup, SHA-256 + mode 0600 check,
  * overwrite refusal, and idempotent xksm_merge_from verification. */
 #define _POSIX_C_SOURCE 200809L
+#include "../src/artichoke/artichoke.h"
 #include "test.h"
 
 #include <pthread.h>
@@ -13,14 +14,7 @@
 
 static void cleanup_db(const char *path)
 {
-    char p[512];
-    remove(path);
-    snprintf(p, sizeof p, "%s-wal", path);
-    remove(p);
-    snprintf(p, sizeof p, "%s-shm", path);
-    remove(p);
-    snprintf(p, sizeof p, "%s.ptgt", path);
-    remove(p);
+    test_remove_db(path);
 }
 
 typedef struct writer_arg {
@@ -103,13 +97,19 @@ int main(int argc, char **argv)
     /* 3. Overwriting an existing dest_path must be refused cleanly. */
     CHECK(xksm_backup(src, bak_path, &br) != XKSM_OK);
 
+    /* 3b. Restore .art archive into a directory and verify every SHA-256 + SHA3-512 hash. */
+    char bak_dir[600];
+    snprintf(bak_dir, sizeof bak_dir, "%s.restored", bak_path);
+    test_remove_db(bak_dir);
+    CHECK(art_restore_archive(bak_path, bak_dir) == XKSM_OK);
     xksm *bak = NULL;
-    CHECK(xksm_open(bak_path, &bak) == XKSM_OK);
+    CHECK(xksm_open(bak_dir, &bak) == XKSM_OK);
     xksm_verify_report vr = {0};
     CHECK(xksm_verify(bak, NULL, &vr) == XKSM_OK);
     CHECK(vr.memories >= 20 && vr.memory_bad == 0 && vr.source_bad == 0);
     size_t bak_count = vr.memories;
     xksm_close(bak);
+    test_remove_db(bak_dir);
 
     /* 4. Idempotent xksm_merge_from into a second store with pre-existing unique record. */
     xksm *dst = NULL;

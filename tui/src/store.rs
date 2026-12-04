@@ -1,8 +1,11 @@
-//! Safe wrapper over the libxksm C API: every C allocation is copied into owned Rust values
-//! and released in the same function, so no raw pointer leaves this module.
+//! Safe wrapper over the libxksm C API plus sibling CLI (`xksm` / `artichoke`) helpers:
+//! every C allocation is copied into owned Rust values and released in the same function, so
+//! no raw pointer leaves this module.
 use crate::ffi::*;
 use std::ffi::{CStr, CString};
-use std::os::raw::c_char;
+use std::os::raw::{c_char, c_int};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::ptr;
 
 pub struct Store {
@@ -29,6 +32,7 @@ pub struct Memory {
     pub uri: String,
     pub source_id: i64,
     pub checksum: [u8; 32], // SHA-256 of the text, as stored
+    pub sha3_512: [u8; 64], // SHA3-512 (FIPS 202) of the text, as stored
 }
 
 #[derive(Clone)]
@@ -60,6 +64,7 @@ pub struct BuildReport {
 pub struct BackupReport {
     pub bytes: u64,
     pub sha256: [u8; 32],
+    pub sha3_512: [u8; 64],
     pub seconds: f64,
 }
 
@@ -72,11 +77,140 @@ pub struct CacheInfo {
     pub percent: i32,
 }
 
+#[derive(Clone, Default)]
+pub struct EngineInfo {
+    pub generation: u64,
+    pub memories_active: u64,
+    pub memories_slots: u64,
+    pub sources_count: u64,
+    pub vec_count: u64,
+    pub vec_dim: u32,
+    pub vec_stride_u16: u32,
+    pub vec_slab_bytes: u64,
+    pub meta_hot_bytes: u64,
+    pub text_slab_bytes: u64,
+    pub vocab_words: u64,
+    pub vocab_bytes: u64,
+    pub lex_bytes: u64,
+    pub lex_indexed_slots: u64,
+    pub lex_tail_slots: u64,
+    pub total_disk_bytes: u64,
+    pub engine: String,
+    pub simd: String,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct Config {
+    pub turn_recall_min: i32,
+    pub turn_recall_max: i32,
+    pub turn_recall_k: i32,
+    pub turn_recall_budget: i32,
+    pub turn_recall_floor: f64,
+    pub turn_recall_cooldown: i32,
+    pub max_per_session: i32,
+    pub mmr_max_cos: f64,
+    pub recency_days: f64,
+    pub cross_harness: String,
+    pub recall_code: i32,
+    pub threads: i32,
+    pub embed_threads: i32,
+    pub cache_percent: i32,
+    pub auto_rebuild_threshold: i32,
+    pub github_repo: String,
+    pub backup_schedule: String,
+}
+
+impl Config {
+    fn from_c(raw: &xksm_config) -> Config {
+        Config {
+            turn_recall_min: raw.turn_recall_min,
+            turn_recall_max: raw.turn_recall_max,
+            turn_recall_k: raw.turn_recall_k,
+            turn_recall_budget: raw.turn_recall_budget,
+            turn_recall_floor: raw.turn_recall_floor,
+            turn_recall_cooldown: raw.turn_recall_cooldown,
+            max_per_session: raw.max_per_session,
+            mmr_max_cos: raw.mmr_max_cos,
+            recency_days: raw.recency_days,
+            cross_harness: cbuf_to_string(&raw.cross_harness),
+            recall_code: raw.recall_code,
+            threads: raw.threads,
+            embed_threads: raw.embed_threads,
+            cache_percent: raw.cache_percent,
+            auto_rebuild_threshold: raw.auto_rebuild_threshold,
+            github_repo: cbuf_to_string(&raw.github_repo),
+            backup_schedule: cbuf_to_string(&raw.backup_schedule),
+        }
+    }
+
+    fn to_c(&self) -> xksm_config {
+        let mut raw: xksm_config = unsafe { std::mem::zeroed() };
+        raw.turn_recall_min = self.turn_recall_min;
+        raw.turn_recall_max = self.turn_recall_max;
+        raw.turn_recall_k = self.turn_recall_k;
+        raw.turn_recall_budget = self.turn_recall_budget;
+        raw.turn_recall_floor = self.turn_recall_floor;
+        raw.turn_recall_cooldown = self.turn_recall_cooldown;
+        raw.max_per_session = self.max_per_session;
+        raw.mmr_max_cos = self.mmr_max_cos;
+        raw.recency_days = self.recency_days;
+        write_cbuf(&mut raw.cross_harness, &self.cross_harness);
+        raw.recall_code = self.recall_code;
+        raw.threads = self.threads;
+        raw.embed_threads = self.embed_threads;
+        raw.cache_percent = self.cache_percent;
+        raw.auto_rebuild_threshold = self.auto_rebuild_threshold;
+        write_cbuf(&mut raw.github_repo, &self.github_repo);
+        write_cbuf(&mut raw.backup_schedule, &self.backup_schedule);
+        raw
+    }
+}
+
+#[derive(Clone)]
+pub struct HarnessProbe {
+    pub name: &'static str,
+    pub setup_arg: &'static str,
+    pub detected: bool,
+    pub wired: bool,
+    pub mcp_wired: bool,
+    pub detail: String,
+    pub dialogue: i64,
+    pub trace: i64,
+    pub paused: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct PqStatus {
+    pub pub_path: String,
+    pub key_path: String,
+    pub has_pub: bool,
+    pub has_key: bool,
+    pub key_mode: u32,
+    pub cached_keys: Vec<String>,
+}
+
 fn cstr(p: *const c_char) -> String {
     if p.is_null() {
         String::new()
     } else {
         unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+    }
+}
+
+fn cbuf_to_string(buf: &[c_char]) -> String {
+    let bytes: Vec<u8> = buf
+        .iter()
+        .take_while(|&&b| b != 0)
+        .map(|&b| b as u8)
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn write_cbuf(dst: &mut [c_char], src: &str) {
+    dst.fill(0);
+    let max = dst.len().saturating_sub(1);
+    for (slot, &b) in dst.iter_mut().take(max).zip(src.as_bytes().iter()) {
+        *slot = if b == 0 { b' ' as c_char } else { b as c_char };
     }
 }
 
@@ -97,13 +231,277 @@ pub fn uri_parts(uri: &str) -> (String, String, String) {
     (h, s, r)
 }
 
+pub fn home_dir() -> String {
+    std::env::var("HOME").unwrap_or_default()
+}
+
+pub fn memory_root_dir() -> String {
+    match std::env::var("XKSM_HOME") {
+        Ok(p) if !p.is_empty() => p,
+        _ => format!("{}/XKS-memories", home_dir()),
+    }
+}
+
+/// Resolve the default store path:
+/// 1. $XKSM_STORE when set and non-empty
+/// 2. ROOT/.index/agents.art (Artichoke native store; preferred if present or for new stores)
+/// 3. Falls back to ROOT/.index/agents.xksm only if agents.art does not exist and agents.xksm is an Artichoke dir
+pub fn default_store_path() -> String {
+    if let Ok(p) = std::env::var("XKSM_STORE") {
+        if !p.is_empty() {
+            return p;
+        }
+    }
+    let root = memory_root_dir();
+    let art = format!("{root}/.index/agents.art");
+    if Path::new(&art).exists() {
+        return art;
+    }
+    let legacy = format!("{root}/.index/agents.xksm");
+    if Path::new(&legacy).is_dir() {
+        return legacy;
+    }
+    art
+}
+
+pub fn config_dir() -> String {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return format!("{xdg}/xks-memory");
+        }
+    }
+    format!("{}/.config/xks-memory", home_dir())
+}
+
+pub fn pq_default_prefix() -> String {
+    format!("{}/pq", config_dir())
+}
+
+pub fn have_bin_on_path(name: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(name);
+        if cand.is_file() {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(m) = std::fs::metadata(&cand) {
+                if (m.permissions().mode() & 0o111) != 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Locate a sibling CLI binary (`xksm` or `artichoke`) next to `current_exe()`, via env
+/// (`XKSM_CLI` / `XKSM_ARTICHOKE` / `XKSM_LIB_DIR`), in repo `build/`, or on `PATH`.
+pub fn find_sibling_bin(name: &str) -> PathBuf {
+    if name == "xksm" {
+        if let Ok(p) = std::env::var("XKSM_CLI") {
+            if !p.is_empty() && Path::new(&p).is_file() {
+                return PathBuf::from(p);
+            }
+        }
+    } else if name == "artichoke" {
+        if let Ok(p) = std::env::var("XKSM_ARTICHOKE") {
+            if !p.is_empty() && Path::new(&p).is_file() {
+                return PathBuf::from(p);
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let direct = dir.join(name);
+            if direct.is_file() {
+                return direct;
+            }
+            for rel in ["../../../build", "../../build", "../build"] {
+                let cand = dir.join(rel).join(name);
+                if cand.is_file() {
+                    return cand;
+                }
+            }
+        }
+    }
+    if let Ok(lib_dir) = std::env::var("XKSM_LIB_DIR") {
+        let cand = Path::new(&lib_dir).join(name);
+        if cand.is_file() {
+            return cand;
+        }
+    }
+    PathBuf::from(name)
+}
+
+fn run_bin(bin: &Path, args: &[&str], store_env: Option<&str>) -> Result<String, String> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(st) = store_env {
+        cmd.env("XKSM_STORE", st);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to run {}: {e}", bin.display()))?;
+    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+    let err_s = String::from_utf8_lossy(&out.stderr);
+    if !err_s.is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&err_s);
+    }
+    if out.status.success() {
+        Ok(combined)
+    } else {
+        let code = out.status.code().unwrap_or(-1);
+        if combined.trim().is_empty() {
+            Err(format!("{} exited with status {code}", bin.display()))
+        } else {
+            Err(combined)
+        }
+    }
+}
+
+pub fn probe_pq_status() -> PqStatus {
+    let prefix = pq_default_prefix();
+    let pub_path = format!("{prefix}.pub");
+    let key_path = format!("{prefix}.key");
+    let has_pub = std::fs::metadata(&pub_path).is_ok_and(|m| m.len() == 1568);
+    let (has_key, key_mode) = match std::fs::metadata(&key_path) {
+        Ok(m) => {
+            use std::os::unix::fs::PermissionsExt;
+            (m.len() == 3168, m.permissions().mode() & 0o777)
+        }
+        Err(_) => (false, 0),
+    };
+    let mut cached_keys = Vec::new();
+    let kdir = format!("{}/.keys", memory_root_dir());
+    if let Ok(rd) = std::fs::read_dir(&kdir) {
+        for ent in rd.flatten() {
+            if let Some(name) = ent.file_name().to_str() {
+                if name.ends_with(".mlkem1024.key") {
+                    cached_keys.push(name.to_string());
+                }
+            }
+        }
+    }
+    cached_keys.sort();
+    PqStatus { pub_path, key_path, has_pub, has_key, key_mode, cached_keys }
+}
+
+pub fn probe_harnesses(st: &Store) -> Vec<HarnessProbe> {
+    let h = home_dir();
+    let file_contains = |p: &str, needle: &str| -> bool {
+        std::fs::read_to_string(p).is_ok_and(|s| s.contains(needle))
+    };
+
+    // 1. Claude Code
+    let claude_dir = format!("{h}/.claude");
+    let claude_reg = format!("{h}/.claude/plugins/installed_plugins.json");
+    let claude_settings = format!("{h}/.claude/settings.json");
+    let claude_det = have_bin_on_path("claude") || Path::new(&claude_dir).is_dir();
+    let claude_wired = Path::new(&claude_reg).is_file()
+        || file_contains(&claude_settings, "xksm")
+        || file_contains(&claude_reg, "xks-memory");
+    let claude_mcp = file_contains(&claude_reg, "xks-memory") || file_contains(&claude_settings, "xks-memory");
+
+    // 2. AGY (Antigravity)
+    let agy_dir = format!("{h}/.gemini");
+    let agy_plugin = format!("{h}/.gemini/config/plugins/xks-memory/plugin.json");
+    let agy_hook = format!("{h}/.gemini/config/plugins/xks-memory/scripts/xksm-agy-hook");
+    let agy_det = have_bin_on_path("agy") || Path::new(&agy_dir).is_dir();
+    let agy_wired = Path::new(&agy_plugin).is_file() && Path::new(&agy_hook).is_file();
+    let agy_mcp = file_contains(&agy_plugin, "mcp") || agy_wired;
+
+    // 3. omp
+    let omp_dir = format!("{h}/.omp");
+    let omp_ext = format!("{h}/.omp/agent/extensions/xks-memory.ts");
+    let omp_pre = format!("{h}/.omp/agent/hooks/pre/xks-memory.ts");
+    let omp_mcp_file = format!("{h}/.omp/agent/mcp.json");
+    let omp_det = have_bin_on_path("omp") || Path::new(&omp_dir).is_dir();
+    let omp_wired = Path::new(&omp_ext).is_file() || Path::new(&omp_pre).is_file();
+    let omp_mcp = file_contains(&omp_mcp_file, "xks-memory");
+
+    // 4. Cursor
+    let cur_dir = format!("{h}/.cursor");
+    let cur_hooks = format!("{h}/.cursor/hooks.json");
+    let cur_mcp_file = format!("{h}/.cursor/mcp.json");
+    let cur_det = have_bin_on_path("cursor") || Path::new(&cur_dir).is_dir();
+    let cur_wired = Path::new(&cur_hooks).is_file();
+    let cur_mcp = file_contains(&cur_mcp_file, "xks-memory");
+
+    let specs: [(&'static str, &'static str, bool, bool, bool, String); 4] = [
+        (
+            "claude-code",
+            "claude",
+            claude_det,
+            claude_wired,
+            claude_mcp,
+            if claude_wired { claude_reg } else { "~/.claude/plugins/installed_plugins.json".into() },
+        ),
+        (
+            "agy",
+            "agy",
+            agy_det,
+            agy_wired,
+            agy_mcp,
+            if agy_wired { agy_plugin } else { "~/.gemini/config/plugins/xks-memory/plugin.json".into() },
+        ),
+        (
+            "omp",
+            "omp",
+            omp_det,
+            omp_wired,
+            omp_mcp,
+            if Path::new(&omp_ext).is_file() {
+                omp_ext
+            } else if Path::new(&omp_pre).is_file() {
+                omp_pre
+            } else {
+                "~/.omp/agent/extensions/xks-memory.ts".into()
+            },
+        ),
+        (
+            "cursor",
+            "cursor",
+            cur_det,
+            cur_wired,
+            cur_mcp,
+            if cur_wired { cur_hooks } else { "~/.cursor/hooks.json".into() },
+        ),
+    ];
+
+    specs
+        .into_iter()
+        .map(|(name, setup_arg, detected, wired, mcp_wired, detail)| HarnessProbe {
+            name,
+            setup_arg,
+            detected,
+            wired,
+            mcp_wired,
+            detail,
+            dialogue: st.count(Some(name)).max(0),
+            trace: st.count(Some(&format!("{name}-trace"))).max(0),
+            paused: st.paused(name),
+        })
+        .collect()
+}
+
 impl Store {
     pub fn open(path: &str) -> Result<Store, String> {
         let cp = c(path);
         let mut db: *mut xksm = ptr::null_mut();
         let rc = unsafe { xksm_open(cp.as_ptr(), &mut db) };
         if rc != XKSM_OK {
-            let msg = if db.is_null() { format!("status {rc}") } else { cstr(unsafe { xksm_errmsg(db) }) };
+            let msg = if db.is_null() {
+                format!("status {rc}")
+            } else {
+                cstr(unsafe { xksm_errmsg(db) })
+            };
             unsafe { xksm_close(db) };
             return Err(format!("{path}: {msg}"));
         }
@@ -115,7 +513,11 @@ impl Store {
     }
 
     fn check(&self, rc: xksm_status) -> Result<(), String> {
-        if rc == XKSM_OK { Ok(()) } else { Err(self.err()) }
+        if rc == XKSM_OK {
+            Ok(())
+        } else {
+            Err(self.err())
+        }
     }
 
     pub fn version() -> String {
@@ -128,6 +530,98 @@ impl Store {
 
     pub fn schema(&self) -> i32 {
         unsafe { xksm_schema_version(self.db) }
+    }
+
+    pub fn threads(&self) -> (i32, i32) {
+        unsafe { (xksm_get_threads(self.db), xksm_get_embed_threads(self.db)) }
+    }
+
+    pub fn set_threads(&self, recall: i32, embed: i32) -> (i32, i32) {
+        unsafe {
+            (
+                xksm_set_threads(self.db, recall as c_int),
+                xksm_set_embed_threads(self.db, embed as c_int),
+            )
+        }
+    }
+
+    pub fn set_cache_percent(&self, percent: i32) -> i32 {
+        unsafe { xksm_cache_set_percent(self.db, percent as c_int) }
+    }
+
+    pub fn auto_threads() -> (i32, i32) {
+        let (mut r, mut e): (c_int, c_int) = (4, 4);
+        unsafe { xksm_auto_threads(&mut r, &mut e) };
+        (r, e)
+    }
+
+    pub fn config_path() -> String {
+        let mut buf = [0 as c_char; 4096];
+        if unsafe { xksm_config_path(buf.as_mut_ptr(), buf.len()) } == XKSM_OK {
+            cstr(buf.as_ptr())
+        } else {
+            format!("{}/config.ini", config_dir())
+        }
+    }
+
+    pub fn default_config() -> Config {
+        let mut raw: xksm_config = unsafe { std::mem::zeroed() };
+        unsafe { xksm_config_defaults(&mut raw) };
+        Config::from_c(&raw)
+    }
+
+    pub fn load_config() -> Result<Config, String> {
+        let mut raw: xksm_config = unsafe { std::mem::zeroed() };
+        let rc = unsafe { xksm_config_load_file(&mut raw) };
+        if rc != XKSM_OK {
+            return Err(format!("xksm_config_load_file failed (status {rc})"));
+        }
+        Ok(Config::from_c(&raw))
+    }
+
+    pub fn save_config(cfg: &Config) -> Result<(), String> {
+        let raw = cfg.to_c();
+        let rc = unsafe { xksm_config_save(&raw) };
+        if rc != XKSM_OK {
+            return Err(format!("xksm_config_save failed (status {rc})"));
+        }
+        Ok(())
+    }
+
+    pub fn engine_stats(&self) -> Result<EngineInfo, String> {
+        let mut raw: xksm_engine_info = unsafe { std::mem::zeroed() };
+        self.check(unsafe { xksm_engine_stats(self.db, &mut raw) })?;
+        Ok(EngineInfo {
+            generation: raw.generation,
+            memories_active: raw.memories_active,
+            memories_slots: raw.memories_slots,
+            sources_count: raw.sources_count,
+            vec_count: raw.vec_count,
+            vec_dim: raw.vec_dim,
+            vec_stride_u16: raw.vec_stride_u16,
+            vec_slab_bytes: raw.vec_slab_bytes,
+            meta_hot_bytes: raw.meta_hot_bytes,
+            text_slab_bytes: raw.text_slab_bytes,
+            vocab_words: raw.vocab_words,
+            vocab_bytes: raw.vocab_bytes,
+            lex_bytes: raw.lex_bytes,
+            lex_indexed_slots: raw.lex_indexed_slots,
+            lex_tail_slots: raw.lex_tail_slots,
+            total_disk_bytes: raw.total_disk_bytes,
+            engine: cbuf_to_string(&raw.engine),
+            simd: cbuf_to_string(&raw.simd),
+        })
+    }
+
+    pub fn lex_rebuild(&self) -> Result<(), String> {
+        self.check(unsafe { xksm_lex_rebuild(self.db) })
+    }
+
+    pub fn mirror_rebuild(&self, root: &str) -> Result<usize, String> {
+        let cr = c(root);
+        let mut written = 0usize;
+        self.check(unsafe { xksm_mirror_rebuild(self.db, cr.as_ptr(), &mut written) })?;
+        Ok(written)
     }
 
     pub fn sessions(&self, harness: Option<&str>) -> Result<Vec<Session>, String> {
@@ -194,6 +688,7 @@ impl Store {
             uri: cstr(uri.as_ptr()),
             source_id: m.source_id,
             checksum: m.checksum,
+            sha3_512: m.sha3_512,
         };
         unsafe { xksm_memory_free(&mut m) };
         Some(out)
@@ -210,7 +705,15 @@ impl Store {
         Ok(())
     }
 
-    pub fn recall(&self, q: &str, ns: Option<&str>, limit: usize) -> Result<Vec<Hit>, String> {
+    pub fn recall_opts(
+        &self,
+        q: &str,
+        ns: Option<&str>,
+        limit: usize,
+        after_us: i64,
+        before_us: i64,
+        recency_days: f64,
+    ) -> Result<Vec<Hit>, String> {
         let cq = c(q);
         let cns = ns.map(c);
         let ho = xksm_hybrid_opts {
@@ -222,9 +725,9 @@ impl Store {
             k: 0.0,
             w_lexical: 0.0,
             w_vector: 0.0,
-            after_us: 0,
-            before_us: 0,
-            recency_half_life_days: 0.0,
+            after_us,
+            before_us,
+            recency_half_life_days: recency_days,
         };
         let mut r = xksm_hybrid_result { hits: ptr::null_mut(), count: 0 };
         self.check(unsafe { xksm_semantic_recall(self.db, cq.as_ptr(), ptr::null(), &ho, &mut r) })?;
@@ -349,6 +852,13 @@ impl Store {
         out
     }
 
+    /// SHA3-512 (FIPS 202) through the library
+    pub fn sha3_512(data: &[u8]) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        unsafe { xksm_sha3_512_digest(data.as_ptr(), data.len(), out.as_mut_ptr()) };
+        out
+    }
+
     /// the recorded SHA-256 and size of a source
     pub fn source_sha256(&self, source: i64) -> Option<([u8; 32], i64)> {
         let mut out = [0u8; 32];
@@ -389,12 +899,106 @@ impl Store {
         Ok(rep)
     }
 
-    /// write a live-safe, atomic, WAL-free snapshot of the store to dest_path (mode 0600)
+    /// verify either an Artichoke directory or a single-file ARTARC01 backup archive
+    /// (checks outer SHA3-512 trailer + unpacks into private temp dir + runs full xksm_verify)
+    pub fn verify_backup_path(bpath: &str) -> Result<xksm_verify_report, String> {
+        let p = Path::new(bpath);
+        if p.is_dir() {
+            return Store::open(bpath)?.verify(None);
+        }
+        let bytes = std::fs::read(p).map_err(|e| format!("{bpath}: {e}"))?;
+        if bytes.len() < 80 || &bytes[..8] != b"ARTARC01" {
+            return Err(format!("{bpath}: not a valid ARTARC01 backup archive"));
+        }
+        let body_len = bytes.len() - 64;
+        let expected_sha3 = &bytes[body_len..];
+        let actual_sha3 = Store::sha3_512(&bytes[..body_len]);
+        if actual_sha3.as_slice() != expected_sha3 {
+            return Err(format!("{bpath}: ARTARC01 SHA3-512 trailer MISMATCH (corrupt archive)"));
+        }
+        let ver = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        if ver != 1 {
+            return Err(format!("{bpath}: unsupported ARTARC01 version {ver}"));
+        }
+        let file_count = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let pid = std::process::id();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!("xksm-tui-verify-{pid}-{stamp}"));
+        std::fs::create_dir_all(&tmp).map_err(|e| format!("temp dir: {e}"))?;
+        let guard = TempDirGuard(tmp);
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&guard.0, std::fs::Permissions::from_mode(0o700));
+        }
+
+        let mut off = 16usize;
+        for _ in 0..file_count {
+            if off + 4 > body_len {
+                return Err(format!("{bpath}: truncated archive header"));
+            }
+            let nlen = u32::from_le_bytes([
+                bytes[off],
+                bytes[off + 1],
+                bytes[off + 2],
+                bytes[off + 3],
+            ]) as usize;
+            off += 4;
+            if nlen == 0 || nlen > 128 || off + nlen + 8 > body_len {
+                return Err(format!("{bpath}: invalid archive entry name length"));
+            }
+            let name = std::str::from_utf8(&bytes[off..off + nlen])
+                .map_err(|_| format!("{bpath}: non-UTF8 archive entry name"))?;
+            if name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+                return Err(format!("{bpath}: unsafe archive entry `{name}`"));
+            }
+            off += nlen;
+            let flen = u64::from_le_bytes([
+                bytes[off],
+                bytes[off + 1],
+                bytes[off + 2],
+                bytes[off + 3],
+                bytes[off + 4],
+                bytes[off + 5],
+                bytes[off + 6],
+                bytes[off + 7],
+            ]) as usize;
+            off += 8;
+            if off + flen > body_len {
+                return Err(format!("{bpath}: truncated archive payload for `{name}`"));
+            }
+            let dst = guard.0.join(name);
+            std::fs::write(&dst, &bytes[off..off + flen])
+                .map_err(|e| format!("unpack {name}: {e}"))?;
+            off += flen;
+        }
+        if off != body_len {
+            return Err(format!("{bpath}: unexpected trailing bytes in archive"));
+        }
+        let dir_str = guard.0.to_string_lossy().into_owned();
+        Store::open(&dir_str)?.verify(None)
+    }
+
+    /// write a live-safe, atomic snapshot of the store to dest_path (mode 0600)
     pub fn backup(&self, dest_path: &str) -> Result<BackupReport, String> {
         let p = c(dest_path);
         let mut rep: xksm_backup_report = unsafe { std::mem::zeroed() };
         self.check(unsafe { xksm_backup(self.db, p.as_ptr(), &mut rep) })?;
-        Ok(BackupReport { bytes: rep.bytes, sha256: rep.sha256, seconds: rep.seconds })
+        Ok(BackupReport {
+            bytes: rep.bytes,
+            sha256: rep.sha256,
+            sha3_512: rep.sha3_512,
+            seconds: rep.seconds,
+        })
     }
 
     /// merge active memories (dedup by namespace + sha256) from another store file
@@ -484,10 +1088,148 @@ impl Store {
         let v = if on { b"1" } else { b"0" };
         self.check(unsafe { xksm_kv_put(self.db, k.as_ptr(), v.as_ptr(), 1) })
     }
+
+    // ---- sibling CLI subprocess helpers (`xksm` & `artichoke`) ---------------------------------
+    pub fn run_xksm_for_store(store_path: &str, args: &[&str]) -> Result<String, String> {
+        let bin = find_sibling_bin("xksm");
+        run_bin(&bin, args, Some(store_path))
+    }
+
+    pub fn run_artichoke(args: &[&str]) -> Result<String, String> {
+        let bin = find_sibling_bin("artichoke");
+        run_bin(&bin, args, None)
+    }
+
+    pub fn cli_explain(
+        store_path: &str,
+        harness: Option<&str>,
+        cross: &str,
+        since: Option<&str>,
+        query: &str,
+    ) -> Result<String, String> {
+        let mut args: Vec<&str> = vec!["explain", "--cross-harness", cross];
+        if let Some(h) = harness {
+            args.push("--harness");
+            args.push(h);
+        }
+        if let Some(s) = since {
+            args.push("--since");
+            args.push(s);
+        }
+        args.push(query);
+        Self::run_xksm_for_store(store_path, &args)
+    }
+
+    pub fn cli_doctor(store_path: &str) -> Result<String, String> {
+        Self::run_xksm_for_store(store_path, &["doctor"])
+    }
+
+    pub fn cli_setup(store_path: &str, target: &str) -> Result<String, String> {
+        Self::run_xksm_for_store(store_path, &["setup", target])
+    }
+
+    pub fn cli_pause(store_path: &str, harness: &str, on: bool) -> Result<String, String> {
+        Self::run_xksm_for_store(store_path, &["pause", harness, if on { "on" } else { "off" }])
+    }
+
+    pub fn cli_backup(store_path: &str, extra_args: &[&str]) -> Result<String, String> {
+        let mut args = Vec::with_capacity(extra_args.len() + 1);
+        args.push("backup");
+        args.extend_from_slice(extra_args);
+        Self::run_xksm_for_store(store_path, &args)
+    }
+
+    pub fn cli_restore(store_path: &str, extra_args: &[&str]) -> Result<String, String> {
+        let mut args = Vec::with_capacity(extra_args.len() + 1);
+        args.push("restore");
+        args.extend_from_slice(extra_args);
+        Self::run_xksm_for_store(store_path, &args)
+    }
+
+    pub fn cli_merge(store_path: &str, extra_args: &[&str]) -> Result<String, String> {
+        let mut args = Vec::with_capacity(extra_args.len() + 1);
+        args.push("merge");
+        args.extend_from_slice(extra_args);
+        Self::run_xksm_for_store(store_path, &args)
+    }
+
+    pub fn cli_sync(store_path: &str, extra_args: &[&str]) -> Result<String, String> {
+        let mut args = Vec::with_capacity(extra_args.len() + 1);
+        args.push("sync");
+        args.extend_from_slice(extra_args);
+        Self::run_xksm_for_store(store_path, &args)
+    }
+
+    pub fn cli_export(store_path: &str, extra_args: &[&str]) -> Result<String, String> {
+        let mut args = Vec::with_capacity(extra_args.len() + 1);
+        args.push("export");
+        args.extend_from_slice(extra_args);
+        Self::run_xksm_for_store(store_path, &args)
+    }
+
+    pub fn cli_artichoke_port(src_sqlite: &str, dst_art: &str) -> Result<String, String> {
+        Self::run_artichoke(&["port", src_sqlite, dst_art])
+    }
+
+    pub fn cli_artichoke_verify_parity(
+        src_sqlite: &str,
+        dst_art: &str,
+        queries: usize,
+    ) -> Result<String, String> {
+        let qs = queries.to_string();
+        Self::run_artichoke(&["verify-parity", src_sqlite, dst_art, "--queries", &qs])
+    }
+
+    pub fn cli_artichoke_bench(
+        store_path: &str,
+        queries: usize,
+        threads: i32,
+    ) -> Result<String, String> {
+        let qs = queries.to_string();
+        let ts = threads.max(1).to_string();
+        Self::run_artichoke(&["bench", store_path, "--queries", &qs, "--threads", &ts])
+    }
 }
 
 impl Drop for Store {
     fn drop(&mut self) {
         unsafe { xksm_close(self.db) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_c_roundtrip_preserves_all_17_fields() {
+        let mut cfg = Store::default_config();
+        cfg.turn_recall_min = 3;
+        cfg.turn_recall_max = 12;
+        cfg.turn_recall_k = 5;
+        cfg.turn_recall_budget = 6400;
+        cfg.turn_recall_floor = 0.0125;
+        cfg.turn_recall_cooldown = 7;
+        cfg.max_per_session = 4;
+        cfg.mmr_max_cos = 0.85;
+        cfg.recency_days = 45.0;
+        cfg.cross_harness = "project".into();
+        cfg.recall_code = 0;
+        cfg.threads = 6;
+        cfg.embed_threads = 12;
+        cfg.cache_percent = 35;
+        cfg.auto_rebuild_threshold = 750;
+        cfg.github_repo = "owner/private-mem".into();
+        cfg.backup_schedule = "daily".into();
+
+        let raw = cfg.to_c();
+        let back = Config::from_c(&raw);
+        assert!(cfg == back);
+    }
+
+    #[test]
+    fn sha3_512_helper_matches_fips_202() {
+        let h = Store::sha3_512(b"");
+        assert_eq!(&h[..4], &[0xa6, 0x9f, 0x73, 0xcc]);
     }
 }

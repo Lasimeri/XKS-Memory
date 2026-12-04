@@ -1,23 +1,36 @@
-//! xksm-tui: terminal management interface for XKS-Memory (std only: term.rs + termshim.c is
-//! the whole terminal layer, no terminal crates).
-//! Views: 1 Sessions (per harness, their turns), 2 Search (recall or words, three scopes),
-//! 3 Memories (every namespace, newest first), 4 Embedding (word-vector table, port,
-//! coverage), 5 Store (file, SIMD tier, cache, logging per harness), 6 Backup (local live-safe
-//! snapshot, verify, merge, session export, private GitHub backup guidance).
-//! Live: the store's change counter is polled every 200 ms and everything on screen reloads
-//! when an agent or another process commits. `--script` runs a key script headless
-//! (tests/tui_golden.sh).
-//! Store: argv[1], else $XKSM_STORE, else ROOT/.index/agents.xksm with ROOT = $XKSM_HOME or
-//! ~/XKS-memories (as the xksm CLI); session files live under ROOT.
+//! xksm-tui: complete, self-sufficient 8-tab terminal control center for XKS-Memory
+//! (Rust std only: term.rs + termshim.c is the whole terminal layer, zero external crates).
+//! Views:
+//!   1 Sessions   - per-harness sessions and turns viewer, forget, export
+//!   2 Recall     - hybrid BM25 + F16 VEX vector search, time/cross-harness filters, E explain
+//!   3 Memories   - chronological namespace browser, SHA-256 + SHA3-512 detail, import, delete
+//!   4 Engine     - Artichoke F16 VEX engine stats, L3 residency, build/update/lex/port/bench
+//!   5 Store      - health, SHA-256 + SHA3-512 verify, mirror rebuild, doctor, SQLite->Artichoke wizard
+//!   6 Backup     - CNSA 2.0 ML-KEM-1024 + AES-256-GCM backups, GitHub sync, export, keygen, restore/merge
+//!   7 Harnesses  - Claude Code, AGY, omp, Cursor detection, hook/MCP wiring, pause, doctor
+//!   8 Config     - interactive 17-field ~/.config/xks-memory/config.ini editor with auto-threads
+//!
+//! Store resolution: argv[1], else $XKSM_STORE, else ROOT/.index/agents.art
+//! (with ROOT = $XKSM_HOME or ~/XKS-memories).
+mod config_ui;
 mod ffi;
 mod store;
 mod term;
 
+use config_ui::{
+    apply_field_text, field_changed, format_field, is_text_field, is_toggle_or_enum,
+    raw_value_for_edit, step_field, BACKUP_SCHEDULE_VALS, CONFIG_FIELDS, CONFIG_FIELD_COUNT,
+    CROSS_HARNESS_VALS,
+};
 use ffi::xksm_verify_report;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
-use store::{uri_parts, BackupReport, BuildReport, Hit, Memory, NsCount, Session, Store};
+use store::{
+    config_dir, default_store_path, have_bin_on_path, home_dir, memory_root_dir, pq_default_prefix,
+    probe_harnesses, probe_pq_status, uri_parts, BackupReport, BuildReport, Config, EngineInfo,
+    HarnessProbe, Hit, Memory, NsCount, PqStatus, Session, Store,
+};
 use term::{
     list, paragraph, paragraph_height, str_width, InputReader, Item, Key, Rect, Screen, Sel, Style,
     CYAN, DARK, GRAY, GREEN, MAGENTA, RED, YELLOW,
@@ -26,8 +39,9 @@ use term::{
 const PAGE: usize = 200;
 const POLL_MS: i32 = 200; /* key wait per loop = the longest a store change waits to show */
 const TUI_VERSION: &str = env!("CARGO_PKG_VERSION");
+const L3_RESIDENCY_BYTES: u64 = 32 * 1024 * 1024;
 
-/// test mode (--script): measured durations print as # so screen snapshots are exact
+/// test mode (--script / --dump-tab): measured durations print as # so snapshots are exact
 static DETERMINISTIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn is_deterministic() -> bool {
@@ -48,6 +62,10 @@ fn fmt_s(s: f64) -> String {
     } else {
         format!("{s:.3} s")
     }
+}
+
+fn fmt_mib(bytes: u64) -> String {
+    format!("{:.2} MiB", bytes as f64 / (1024.0 * 1024.0))
 }
 
 fn fmt_time(us: i64) -> String {
@@ -144,24 +162,8 @@ fn one_line(s: &str, max: usize) -> String {
     out
 }
 
-fn home() -> String {
-    std::env::var("HOME").unwrap_or_default()
-}
-
-/// the memory root: $XKSM_HOME, else ~/XKS-memories (as the xksm CLI)
 fn memory_root() -> String {
-    match std::env::var("XKSM_HOME") {
-        Ok(p) if !p.is_empty() => p,
-        _ => format!("{}/XKS-memories", home()),
-    }
-}
-
-/// the index: $XKSM_STORE, else ROOT/.index/agents.xksm
-fn default_store() -> String {
-    match std::env::var("XKSM_STORE") {
-        Ok(p) if !p.is_empty() => p,
-        _ => format!("{}/.index/agents.xksm", memory_root()),
-    }
+    memory_root_dir()
 }
 
 fn backups_dir() -> String {
@@ -184,7 +186,7 @@ fn ensure_private_dir(dir: &str) -> std::io::Result<()> {
 /// ~ at the start of a typed path means the home directory
 fn expand(p: &str) -> String {
     match p.strip_prefix("~/") {
-        Some(rest) => format!("{}/{rest}", home()),
+        Some(rest) => format!("{}/{rest}", home_dir()),
         None => p.to_string(),
     }
 }
@@ -223,32 +225,104 @@ fn next_char_boundary(s: &str, cur: usize) -> usize {
     s[c..].chars().next().map_or(s.len(), |ch| c + ch.len_utf8())
 }
 
+fn detect_legacy_sqlite() -> Option<String> {
+    let cand = format!("{}/.index/agents.xksm", memory_root());
+    if Path::new(&cand).is_file() {
+        return Some(cand);
+    }
+    None
+}
+
+fn copy_text_to_clipboard(text: &str) -> String {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    for (bin, args) in [
+        ("wl-copy", &[][..]),
+        ("xclip", &["-selection", "clipboard"][..]),
+        ("xsel", &["--clipboard", "--input"][..]),
+    ] {
+        if have_bin_on_path(bin) {
+            if let Ok(mut child) = Command::new(bin)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                if child.wait().is_ok_and(|s| s.success()) {
+                    return format!("copied {} bytes to clipboard via {bin}", text.len());
+                }
+            }
+        }
+    }
+    let fallback_dir = format!("{}/.cache/xks-memory", home_dir());
+    let _ = ensure_private_dir(&fallback_dir);
+    let fallback = format!("{fallback_dir}/copied.txt");
+    use std::os::unix::fs::OpenOptionsExt;
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&fallback)
+        .and_then(|mut f| f.write_all(text.as_bytes()))
+    {
+        Ok(()) => format!("saved {} bytes to {fallback} (no wl-copy/xclip/xsel)", text.len()),
+        Err(e) => format!("copy failed: {e}"),
+    }
+}
+
 // ---- application state -----------------------------------------------------------------------
-#[derive(PartialEq, Clone, Copy)]
+#[derive(PartialEq, Clone, Copy, Debug)]
 enum Tab {
     Sessions,
-    Search,
+    Recall,
     Memories,
-    Embedding,
+    Engine,
     Store,
     Backup,
+    Harnesses,
+    Config,
 }
-const TABS: [Tab; 6] = [
+
+const TABS: [Tab; 8] = [
     Tab::Sessions,
-    Tab::Search,
+    Tab::Recall,
     Tab::Memories,
-    Tab::Embedding,
+    Tab::Engine,
     Tab::Store,
     Tab::Backup,
+    Tab::Harnesses,
+    Tab::Config,
 ];
-const TAB_NAMES: [&str; 6] = [
+
+const TAB_NAMES: [&str; 8] = [
     "1 Sessions",
-    "2 Search",
+    "2 Recall",
     "3 Memories",
-    "4 Embedding",
+    "4 Engine",
     "5 Store",
     "6 Backup",
+    "7 Harnesses",
+    "8 Config",
 ];
+
+fn parse_tab_name(s: &str) -> Option<Tab> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "1" | "sessions" | "session" => Some(Tab::Sessions),
+        "2" | "recall" | "search" => Some(Tab::Recall),
+        "3" | "memories" | "memory" => Some(Tab::Memories),
+        "4" | "engine" | "embedding" | "semantic" => Some(Tab::Engine),
+        "5" | "store" | "health" => Some(Tab::Store),
+        "6" | "backup" | "sync" | "cnsa" => Some(Tab::Backup),
+        "7" | "harnesses" | "harness" | "setup" => Some(Tab::Harnesses),
+        "8" | "config" | "settings" => Some(Tab::Config),
+        _ => None,
+    }
+}
 
 #[derive(PartialEq, Clone, Copy)]
 enum SearchMode {
@@ -263,6 +337,58 @@ enum Scope {
     Everything,
 }
 
+#[derive(PartialEq, Clone, Copy)]
+enum TimeRange {
+    All,
+    Last24h,
+    Last7d,
+    Last30d,
+    Last90d,
+}
+
+impl TimeRange {
+    fn next(self) -> TimeRange {
+        match self {
+            TimeRange::All => TimeRange::Last24h,
+            TimeRange::Last24h => TimeRange::Last7d,
+            TimeRange::Last7d => TimeRange::Last30d,
+            TimeRange::Last30d => TimeRange::Last90d,
+            TimeRange::Last90d => TimeRange::All,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            TimeRange::All => "all time",
+            TimeRange::Last24h => "24h",
+            TimeRange::Last7d => "7d",
+            TimeRange::Last30d => "30d",
+            TimeRange::Last90d => "90d",
+        }
+    }
+
+    fn since_arg(self) -> Option<&'static str> {
+        match self {
+            TimeRange::All => None,
+            TimeRange::Last24h => Some("24h"),
+            TimeRange::Last7d => Some("7d"),
+            TimeRange::Last30d => Some("30d"),
+            TimeRange::Last90d => Some("90d"),
+        }
+    }
+
+    fn after_us(self, now: i64) -> i64 {
+        const DAY_US: i64 = 86_400 * 1_000_000;
+        match self {
+            TimeRange::All => 0,
+            TimeRange::Last24h => now.saturating_sub(DAY_US),
+            TimeRange::Last7d => now.saturating_sub(7 * DAY_US),
+            TimeRange::Last30d => now.saturating_sub(30 * DAY_US),
+            TimeRange::Last90d => now.saturating_sub(90 * DAY_US),
+        }
+    }
+}
+
 #[derive(PartialEq)]
 enum Input {
     None,
@@ -271,6 +397,13 @@ enum Input {
     Note,
     Import,
     Merge,
+    Restore,
+    ExportSpec,
+    GithubBackup,
+    GithubSync,
+    MigrateSrc,
+    MigrateDst,
+    ConfigVal(usize),
 }
 
 enum Confirm {
@@ -279,12 +412,22 @@ enum Confirm {
     DeleteMemory { id: i64, ns: String },
 }
 
-/// background job for slow store operations so the UI stays responsive with live elapsed time
+struct OutputOverlay {
+    title: String,
+    text: String,
+    scroll: u16,
+    is_err: bool,
+}
+
+/// background job for slow store / CLI operations so the UI stays responsive with live elapsed time
 enum BgResult {
     Build(Result<BuildReport, String>),
+    LexRebuild(Result<(), String>),
+    MirrorRebuild(Result<usize, String>),
     VerifyStore(Result<(i64, xksm_verify_report), String>),
     VerifyBackup(String, Result<(i64, xksm_verify_report), String>),
     Backup(String, Result<BackupReport, String>),
+    CliOverlay { title: String, refresh: bool, res: Result<String, String> },
 }
 
 struct BgJob {
@@ -298,6 +441,8 @@ struct BackupFile {
     path: String,
     size: u64,
     mode: u32,
+    is_dir: bool,
+    encrypted: bool,
 }
 
 /// one line of a memory list (session turns, namespace browser)
@@ -319,17 +464,20 @@ struct Result_ {
     new: bool,
 }
 
-/// figures shown in the header and the Embedding / Store views, read once per store change
-/// (not once per frame)
+/// figures shown in the header and Engine / Store / Backup views, read once per store change
 #[derive(Default)]
 struct Snap {
     total: i64,
     built: usize,
     dim: usize,
     port: String,
-    harness: Vec<(String, i64, i64, bool)>, // name, dialogue, trace, paused
     size: u64,
     mode: u32,
+    engine: EngineInfo,
+    threads: (i32, i32),
+    auto_threads: (i32, i32),
+    pq: PqStatus,
+    legacy_sqlite: Option<String>,
 }
 
 struct App {
@@ -353,10 +501,12 @@ struct App {
     turns_of: Option<(String, String)>, // the session whose turns are shown
     turn_state: Sel,
     turns_focus: bool,
-    // search
+    // recall / search
     query: String,
     mode: SearchMode,
     scope: Scope,
+    time_range: TimeRange,
+    cross_harness: String,
     results: Vec<Result_>,
     res_state: Sel,
     // memories (namespace browser)
@@ -367,15 +517,26 @@ struct App {
     mem_state: Sel,
     mems_focus: bool,
     mems_done: bool, // every memory of the namespace is loaded
+    // store / migration wizard
+    migrate_src: String,
     // backup tab
     backups: Vec<BackupFile>,
     backup_state: Sel,
     last_backup: Option<(String, BackupReport)>,
     backup_verified: Option<(String, i64, xksm_verify_report)>,
-    // detail, input, confirm, background job
+    // harnesses tab (all 4 harnesses)
+    harness_probes: Vec<HarnessProbe>,
+    harness_probe_state: Sel,
+    // config tab (all 17 fields)
+    config: Config,
+    saved_config: Config,
+    config_path: String,
+    config_state: Sel,
+    // detail, overlay, input, confirm, background job
     detail: Option<Memory>,
     detail_gone: bool, // deleted by another process while open
     detail_hash: Option<HashInfo>,
+    overlay: Option<OutputOverlay>,
     verified: Option<(i64, xksm_verify_report)>, // last integrity check: when, result
     sort_new: bool,                              // search results newest first instead of by relevance
     detail_scroll: u16,
@@ -383,7 +544,6 @@ struct App {
     buf: String,
     cursor: usize,
     confirm: Confirm,
-    harness_state: Sel,
     bg_job: Option<BgJob>,
 }
 
@@ -400,8 +560,10 @@ fn row_of(m: &Memory) -> Row_ {
 
 /// the hashes of an open memory, recomputed when it is opened (and at every live update)
 struct HashInfo {
-    text: String,                            // the stored checksum, hex
-    text_ok: bool,                           // the text as read now hashes to it
+    sha256: String,
+    sha256_ok: bool,
+    sha3_512: String,
+    sha3_ok: bool,
     source: Option<(String, i64)>,           // the source's SHA-256 (hex) and size
     file: Option<(String, Result<bool, ()>)>, // session file (relative to the root): matches the source?
 }
@@ -425,9 +587,14 @@ fn hash_info(st: &Store, m: &Memory) -> HashInfo {
         }
         _ => None,
     };
+    let recomputed_sha3 = Store::sha3_512(m.text.as_bytes());
+    let stored_sha3_zero = m.sha3_512.iter().all(|&b| b == 0);
+    let sha3_bytes = if stored_sha3_zero { recomputed_sha3 } else { m.sha3_512 };
     HashInfo {
-        text: hex(&m.checksum),
-        text_ok: Store::sha256(m.text.as_bytes()) == m.checksum,
+        sha256: hex(&m.checksum),
+        sha256_ok: Store::sha256(m.text.as_bytes()) == m.checksum,
+        sha3_512: hex(&sha3_bytes),
+        sha3_ok: stored_sha3_zero || recomputed_sha3 == m.sha3_512,
         source: src.map(|(sha, n)| (hex(&sha), n)),
         file,
     }
@@ -450,8 +617,8 @@ fn now_us() -> i64 {
 }
 
 /// a list reloaded by a live update: rows absent before are marked new (unless the list was
-/// empty), the selection stays on the same memory id; a selection on the newest end (the last
-/// row with `follow_tail`, else the first) stays on that end as rows arrive
+/// empty), the selection stays on the same memory id; a selection on the newest end stays on
+/// that end as rows arrive
 fn merge_rows(old: &[Row_], mut new: Vec<Row_>, sel: &mut Sel, follow_tail: bool) -> Vec<Row_> {
     let was: std::collections::HashSet<i64> = old.iter().map(|r| r.id).collect();
     let sel_id = sel.selected().and_then(|i| old.get(i)).map(|r| r.id);
@@ -485,12 +652,39 @@ fn merge_rows(old: &[Row_], mut new: Vec<Row_>, sel: &mut Sel, follow_tail: bool
     new
 }
 
+fn dir_size_bytes(p: &Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(rd) = std::fs::read_dir(p) {
+        for ent in rd.flatten() {
+            if let Ok(meta) = ent.metadata() {
+                if meta.is_file() {
+                    total = total.saturating_add(meta.len());
+                } else if meta.is_dir() {
+                    total = total.saturating_add(dir_size_bytes(&ent.path()));
+                }
+            }
+        }
+    }
+    total
+}
+
 impl App {
     fn new(st: Store) -> App {
+        let cfg = Store::load_config().unwrap_or_else(|_| Store::default_config());
+        let cross_init = if CROSS_HARNESS_VALS.contains(&cfg.cross_harness.as_str()) {
+            cfg.cross_harness.clone()
+        } else {
+            "off".into()
+        };
+        let mut cfg_sel = Sel::default();
+        cfg_sel.select(Some(0));
+        let mut hp_sel = Sel::default();
+        hp_sel.select(Some(0));
+
         let mut a = App {
             st,
             tab: Tab::Sessions,
-            status: "? help  q quit  Tab or 1-6 views  Enter open  a live updates on/off".into(),
+            status: "? help  q quit  Tab or 1-8 views  Enter open  a live updates on/off".into(),
             help: false,
             live: true,
             change: 0,
@@ -509,6 +703,8 @@ impl App {
             query: String::new(),
             mode: SearchMode::Recall,
             scope: Scope::Dialogue,
+            time_range: TimeRange::All,
+            cross_harness: cross_init,
             results: vec![],
             res_state: Sel::default(),
             nss: vec![],
@@ -518,13 +714,21 @@ impl App {
             mem_state: Sel::default(),
             mems_focus: false,
             mems_done: false,
+            migrate_src: String::new(),
             backups: vec![],
             backup_state: Sel::default(),
             last_backup: None,
             backup_verified: None,
+            harness_probes: vec![],
+            harness_probe_state: hp_sel,
+            saved_config: cfg.clone(),
+            config: cfg,
+            config_path: Store::config_path(),
+            config_state: cfg_sel,
             detail: None,
             detail_gone: false,
             detail_hash: None,
+            overlay: None,
             verified: None,
             sort_new: false,
             detail_scroll: 0,
@@ -532,7 +736,6 @@ impl App {
             buf: String::new(),
             cursor: 0,
             confirm: Confirm::None,
-            harness_state: Sel::default(),
             bg_job: None,
         };
         a.change = a.st.change_counter();
@@ -540,8 +743,7 @@ impl App {
         a.reload_ns();
         a.reload_snap();
         a.reload_backups();
-        /* the screen shows memories from the start: the newest session's turns and the first
-         * namespace's memories, newest first, without a key pressed */
+        a.reload_harness_probes();
         a.load_turns(true);
         a.load_mems(true);
         a
@@ -561,8 +763,16 @@ impl App {
         }
     }
 
-    /// reload the session list, keeping the selected session (by harness + id); a selection on
-    /// the newest session (the top) stays on the top, so a session that starts is followed
+    fn config_dirty(&self) -> bool {
+        (0..CONFIG_FIELD_COUNT).any(|i| field_changed(&self.config, &self.saved_config, i))
+    }
+
+    fn reload_harness_probes(&mut self) {
+        self.harness_probes = probe_harnesses(&self.st);
+        self.harness_probe_state.clamp(self.harness_probes.len());
+    }
+
+    /// reload the session list, keeping the selected session (by harness + id)
     fn reload_sessions(&mut self) {
         let keep = self
             .sess_state
@@ -599,13 +809,6 @@ impl App {
                 } else {
                     Some(pos.unwrap_or(0))
                 });
-                let bad_harness = match self.harness_state.selected() {
-                    Some(i) => i >= self.harnesses.len(),
-                    None => true,
-                };
-                if bad_harness {
-                    self.harness_state.select(if self.harnesses.is_empty() { None } else { Some(0) });
-                }
             }
             Err(e) => self.status = format!("sessions: {e}"),
         }
@@ -624,29 +827,22 @@ impl App {
         }
     }
 
-    /// the figures of the header, Embedding and Store views
+    /// the figures of the header, Engine, Store, and Backup views
     fn reload_snap(&mut self) {
         let (built, dim) = self.st.table();
         let meta = std::fs::metadata(&self.st.path).ok();
-        let harness = self
-            .harnesses
-            .iter()
-            .map(|h| {
-                (
-                    h.clone(),
-                    self.st.count(Some(h)),
-                    self.st.count(Some(&format!("{h}-trace"))),
-                    self.st.paused(h),
-                )
-            })
-            .collect();
+        let engine = self.st.engine_stats().unwrap_or_default();
+        let disk_size = if engine.total_disk_bytes > 0 {
+            engine.total_disk_bytes
+        } else {
+            meta.as_ref().map(|m| m.len()).unwrap_or(0)
+        };
         self.snap = Snap {
             total: self.st.count(None),
             built,
             dim,
             port: self.st.port(),
-            harness,
-            size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+            size: disk_size,
             mode: meta
                 .as_ref()
                 .map(|m| {
@@ -654,11 +850,16 @@ impl App {
                     m.permissions().mode() & 0o777
                 })
                 .unwrap_or(0),
+            engine,
+            threads: self.st.threads(),
+            auto_threads: Store::auto_threads(),
+            pq: probe_pq_status(),
+            legacy_sqlite: detect_legacy_sqlite(),
         };
         self.change = self.st.change_counter();
     }
 
-    /// scan $XKSM_HOME/.backups/ for local .xksm backup snapshots, newest filename first
+    /// scan $XKSM_HOME/.backups/ for local .xksm / .enc snapshots and backup directories
     fn reload_backups(&mut self) {
         let keep = self
             .backup_state
@@ -673,22 +874,36 @@ impl App {
                 let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
                     continue;
                 };
-                if !name.ends_with(".xksm") {
-                    continue;
-                }
                 let Ok(meta) = ent.metadata() else {
                     continue;
                 };
-                if !meta.is_file() {
-                    continue;
-                }
                 use std::os::unix::fs::PermissionsExt;
-                list_b.push(BackupFile {
-                    name: name.to_string(),
-                    path: p.to_string_lossy().into_owned(),
-                    size: meta.len(),
-                    mode: meta.permissions().mode() & 0o777,
-                });
+                let mode = meta.permissions().mode() & 0o777;
+                if meta.is_file() && (name.ends_with(".xksm") || name.ends_with(".enc")) {
+                    list_b.push(BackupFile {
+                        name: name.to_string(),
+                        path: p.to_string_lossy().into_owned(),
+                        size: meta.len(),
+                        mode,
+                        is_dir: false,
+                        encrypted: name.ends_with(".enc"),
+                    });
+                } else if meta.is_dir() {
+                    let has_manifest = p.join("manifest.txt").is_file()
+                        || p.join("agents.xksm").is_file()
+                        || p.join("agents.xksm.enc").is_file();
+                    if has_manifest {
+                        let enc = p.join("agents.xksm.enc").is_file();
+                        list_b.push(BackupFile {
+                            name: format!("{name}/"),
+                            path: p.to_string_lossy().into_owned(),
+                            size: dir_size_bytes(&p),
+                            mode,
+                            is_dir: true,
+                            encrypted: enc,
+                        });
+                    }
+                }
             }
         }
         list_b.sort_by(|a, b| b.name.cmp(&a.name));
@@ -716,12 +931,26 @@ impl App {
                 self.reload_ns();
                 self.reload_snap();
             }
+            BgResult::LexRebuild(r) => {
+                self.status = match r {
+                    Ok(()) => "rebuilt BM25 lex.inv inverted index cleanly".into(),
+                    Err(e) => format!("lex rebuild: {e}"),
+                };
+                self.reload_snap();
+            }
+            BgResult::MirrorRebuild(r) => {
+                self.status = match r {
+                    Ok(n) => format!("mirror rebuilt: wrote {n} session files under {}", memory_root()),
+                    Err(e) => format!("mirror rebuild: {e}"),
+                };
+                self.reload_snap();
+            }
             BgResult::VerifyStore(r) => match r {
                 Ok((at, rep)) => {
                     let bad = rep.memory_bad + rep.source_bad + rep.file_bad + rep.file_missing;
                     self.status = if bad == 0 {
                         format!(
-                            "verified: every SHA-256 matches ({} memories, {} sources, {} files)",
+                            "verified: every SHA-256 + SHA3-512 matches ({} memories, {} sources, {} files)",
                             rep.memories, rep.sources, rep.files
                         )
                     } else {
@@ -757,9 +986,10 @@ impl App {
             BgResult::Backup(path, r) => match r {
                 Ok(rep) => {
                     self.status = format!(
-                        "backup written to {path} ({} bytes, sha256 {}, {})",
+                        "backup written to {path} ({} bytes, sha256 {}, sha3 {}, {})",
                         rep.bytes,
                         take_chars(&hex(&rep.sha256), 12),
+                        take_chars(&hex(&rep.sha3_512), 12),
                         fmt_s(rep.seconds)
                     );
                     self.last_backup = Some((path, rep));
@@ -768,10 +998,55 @@ impl App {
                 }
                 Err(e) => self.status = format!("backup: {e}"),
             },
+            BgResult::CliOverlay { title, refresh, res } => {
+                match res {
+                    Ok(out) => {
+                        let first = out
+                            .lines()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("completed")
+                            .trim();
+                        self.status = format!("{title}: {}", one_line(first, 100));
+                        self.overlay = Some(OutputOverlay {
+                            title,
+                            text: if out.trim().is_empty() {
+                                "(command completed with no output)".into()
+                            } else {
+                                out
+                            },
+                            scroll: 0,
+                            is_err: false,
+                        });
+                    }
+                    Err(e) => {
+                        let first = e
+                            .lines()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("failed")
+                            .trim();
+                        self.status = format!("{title} FAILED: {}", one_line(first, 100));
+                        self.overlay = Some(OutputOverlay {
+                            title: format!("{title} (FAILED)"),
+                            text: e,
+                            scroll: 0,
+                            is_err: true,
+                        });
+                    }
+                }
+                if refresh {
+                    self.reload_sessions();
+                    self.reload_ns();
+                    self.reload_snap();
+                    self.reload_backups();
+                    self.reload_harness_probes();
+                    self.load_turns(true);
+                    self.load_mems(true);
+                }
+            }
         }
     }
 
-    /// poll background job; returns true when screen should redraw (completed or elapsed tick)
+    /// poll background job; returns true when screen should redraw
     fn poll_bg(&mut self) -> bool {
         let Some(job) = &self.bg_job else {
             return false;
@@ -782,7 +1057,7 @@ impl App {
                 self.apply_bg_result(res);
                 true
             }
-            Err(mpsc::TryRecvError::Empty) => true, /* redraw elapsed timer */
+            Err(mpsc::TryRecvError::Empty) => true,
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.bg_job = None;
                 self.status = "background task terminated unexpectedly".into();
@@ -820,12 +1095,87 @@ impl App {
         });
     }
 
+    fn trigger_lex_rebuild(&mut self) {
+        let path = self.st.path.clone();
+        self.spawn_bg("rebuilding BM25 lex.inv", move || {
+            let r = Store::open(&path).and_then(|s| s.lex_rebuild());
+            BgResult::LexRebuild(r)
+        });
+    }
+
+    fn trigger_mirror_rebuild(&mut self) {
+        let path = self.st.path.clone();
+        let root = memory_root();
+        self.spawn_bg("rebuilding session mirrors", move || {
+            let r = Store::open(&path).and_then(|s| s.mirror_rebuild(&root));
+            BgResult::MirrorRebuild(r)
+        });
+    }
+
     fn trigger_verify_store(&mut self) {
         let path = self.st.path.clone();
         let root = memory_root();
-        self.spawn_bg("verifying every SHA-256", move || {
+        self.spawn_bg("verifying every SHA-256 + SHA3-512", move || {
             let r = Store::open(&path).and_then(|s| s.verify(Some(&root)).map(|rep| (clock_us(), rep)));
             BgResult::VerifyStore(r)
+        });
+    }
+
+    fn trigger_doctor(&mut self) {
+        let path = self.st.path.clone();
+        self.spawn_bg("running xksm doctor", move || BgResult::CliOverlay {
+            title: "xksm doctor".into(),
+            refresh: true,
+            res: Store::cli_doctor(&path),
+        });
+    }
+
+    fn trigger_artichoke_bench(&mut self) {
+        let path = self.st.path.clone();
+        let threads = self.snap.threads.0.max(1);
+        self.spawn_bg("running artichoke bench", move || BgResult::CliOverlay {
+            title: format!("artichoke bench (threads={threads})"),
+            refresh: false,
+            res: Store::cli_artichoke_bench(&path, 100, threads),
+        });
+    }
+
+    fn trigger_explain(&mut self) {
+        let q = self.query.trim().to_string();
+        if q.is_empty() {
+            self.status = "explain: press / to enter a query first".into();
+            return;
+        }
+        let path = self.st.path.clone();
+        let harness = self.current_harness().map(|s| s.to_string());
+        let cross = self.cross_harness.clone();
+        let since = self.time_range.since_arg().map(|s| s.to_string());
+        self.spawn_bg("running xksm explain", move || BgResult::CliOverlay {
+            title: format!("xksm explain: {q}"),
+            refresh: false,
+            res: Store::cli_explain(&path, harness.as_deref(), &cross, since.as_deref(), &q),
+        });
+    }
+
+    fn trigger_migrate(&mut self, src: String, dst: String) {
+        self.spawn_bg("migrating SQLite -> Artichoke + parity check", move || {
+            let port_res = Store::cli_artichoke_port(&src, &dst);
+            let combined = match port_res {
+                Ok(out_port) => match Store::cli_artichoke_verify_parity(&src, &dst, 50) {
+                    Ok(out_ver) => Ok(format!(
+                        "=== artichoke port ===\n{out_port}\n=== artichoke verify-parity (50 queries) ===\n{out_ver}"
+                    )),
+                    Err(err_ver) => Err(format!(
+                        "=== artichoke port (OK) ===\n{out_port}\n=== artichoke verify-parity (FAILED) ===\n{err_ver}"
+                    )),
+                },
+                Err(e) => Err(format!("=== artichoke port (FAILED) ===\n{e}")),
+            };
+            BgResult::CliOverlay {
+                title: format!("SQLite -> Artichoke migration ({dst})"),
+                refresh: true,
+                res: combined,
+            }
         });
     }
 
@@ -847,6 +1197,23 @@ impl App {
         Err("could not pick a unique backup filename".into())
     }
 
+    fn next_encrypted_backup_dir(&self) -> Result<String, String> {
+        let dir = backups_dir();
+        ensure_private_dir(&dir).map_err(|e| format!("{dir}: {e}"))?;
+        let stamp = fmt_stamp_file(clock_us());
+        let base = format!("{dir}/cnsa2-{stamp}");
+        if !Path::new(&base).exists() {
+            return Ok(base);
+        }
+        for n in 2..=999 {
+            let alt = format!("{base}-{n}");
+            if !Path::new(&alt).exists() {
+                return Ok(alt);
+            }
+        }
+        Err("could not pick a unique encrypted backup dir".into())
+    }
+
     fn trigger_backup(&mut self) {
         let dest = match self.next_backup_path() {
             Ok(p) => p,
@@ -862,26 +1229,191 @@ impl App {
         });
     }
 
+    fn trigger_encrypted_local_backup(&mut self) {
+        let dest = match self.next_encrypted_backup_dir() {
+            Ok(p) => p,
+            Err(e) => {
+                self.status = format!("encrypted backup: {e}");
+                return;
+            }
+        };
+        let path = self.st.path.clone();
+        let pq_prefix = pq_default_prefix();
+        let pub_path = format!("{pq_prefix}.pub");
+        let cfg_d = config_dir();
+        self.spawn_bg("writing CNSA 2.0 encrypted backup", move || {
+            let mut log = String::new();
+            if !Path::new(&pub_path).is_file() {
+                if let Err(e) = ensure_private_dir(&cfg_d) {
+                    return BgResult::CliOverlay {
+                        title: "CNSA 2.0 encrypted backup".into(),
+                        refresh: true,
+                        res: Err(format!("{cfg_d}: {e}")),
+                    };
+                }
+                match Store::cli_backup(&path, &["--gen-pq-key", &pq_prefix]) {
+                    Ok(gen_out) => {
+                        log.push_str("=== auto-generated ML-KEM-1024 keypair ===\n");
+                        log.push_str(&gen_out);
+                        log.push('\n');
+                    }
+                    Err(e) => {
+                        return BgResult::CliOverlay {
+                            title: "CNSA 2.0 encrypted backup".into(),
+                            refresh: true,
+                            res: Err(e),
+                        };
+                    }
+                }
+            }
+            let res = Store::cli_backup(&path, &["--to", &dest, "--encrypt", "--pq-pub", &pub_path])
+                .map(|o| format!("{log}{o}"));
+            BgResult::CliOverlay {
+                title: format!("CNSA 2.0 encrypted backup ({dest})"),
+                refresh: true,
+                res,
+            }
+        });
+    }
+
+    fn trigger_pq_keygen(&mut self) {
+        let cfg_d = config_dir();
+        if let Err(e) = ensure_private_dir(&cfg_d) {
+            self.status = format!("keygen: {cfg_d}: {e}");
+            return;
+        }
+        let prefix = pq_default_prefix();
+        if Path::new(&format!("{prefix}.pub")).exists() || Path::new(&format!("{prefix}.key")).exists() {
+            self.status = format!("ML-KEM-1024 keypair already exists at {prefix}.{{pub,key}}");
+            return;
+        }
+        let path = self.st.path.clone();
+        self.spawn_bg("generating ML-KEM-1024 keypair", move || BgResult::CliOverlay {
+            title: "ML-KEM-1024 keygen (FIPS 203)".into(),
+            refresh: true,
+            res: Store::cli_backup(&path, &["--gen-pq-key", &prefix]),
+        });
+    }
+
+    fn trigger_github_backup(&mut self, repo: String) {
+        let path = self.st.path.clone();
+        self.spawn_bg("running GitHub encrypted backup", move || {
+            let res = if repo.is_empty() {
+                Store::cli_backup(&path, &["--github", "--encrypt"])
+            } else {
+                Store::cli_backup(&path, &["--github", &repo, "--encrypt"])
+            };
+            BgResult::CliOverlay {
+                title: format!(
+                    "xksm backup --github {} --encrypt",
+                    if repo.is_empty() { "(default)" } else { &repo }
+                ),
+                refresh: true,
+                res,
+            }
+        });
+    }
+
+    fn trigger_github_sync(&mut self, repo: String) {
+        let path = self.st.path.clone();
+        self.spawn_bg("running bi-directional xksm sync", move || {
+            let res = if repo.is_empty() {
+                Store::cli_sync(&path, &["--encrypt"])
+            } else {
+                Store::cli_sync(&path, &["--github", &repo, "--encrypt"])
+            };
+            BgResult::CliOverlay {
+                title: format!(
+                    "xksm sync {}",
+                    if repo.is_empty() { "--encrypt" } else { &repo }
+                ),
+                refresh: true,
+                res,
+            }
+        });
+    }
+
     fn trigger_verify_backup(&mut self) {
-        let target = self
-            .backup_state
-            .selected()
-            .and_then(|i| self.backups.get(i))
-            .map(|b| b.path.clone())
-            .or_else(|| self.last_backup.as_ref().map(|(p, _)| p.clone()));
-        let Some(bpath) = target else {
-            self.status = "no backup file to verify (press B to create one first)".into();
+        let selected = self.backup_state.selected().and_then(|i| self.backups.get(i));
+        if let Some(b) = selected {
+            let bpath = b.path.clone();
+            if b.is_dir {
+                let store_path = self.st.path.clone();
+                self.spawn_bg("verifying backup directory", move || BgResult::CliOverlay {
+                    title: format!("xksm backup --verify {bpath}"),
+                    refresh: false,
+                    res: Store::cli_backup(&store_path, &["--verify", &bpath]),
+                });
+                return;
+            }
+            self.spawn_bg("verifying backup SHA-256 + SHA3-512", move || {
+                let r = Store::verify_backup_path(&bpath).map(|rep| (clock_us(), rep));
+                BgResult::VerifyBackup(bpath, r)
+            });
+            return;
+        }
+        let Some((bpath, _)) = self.last_backup.as_ref() else {
+            self.status = "no backup file to verify (press B or b to create one first)".into();
             return;
         };
-        self.spawn_bg("verifying backup SHA-256", move || {
-            let r = Store::open(&bpath).and_then(|s| s.verify(None).map(|rep| (clock_us(), rep)));
+        let bpath = bpath.clone();
+        self.spawn_bg("verifying backup SHA-256 + SHA3-512", move || {
+            let r = Store::verify_backup_path(&bpath).map(|rep| (clock_us(), rep));
             BgResult::VerifyBackup(bpath, r)
         });
     }
 
-    /// poll the store's change counter; when anything was committed (an agent turn, a note,
-    /// another TUI, a delete) reload everything that is on screen. `force` reloads regardless
-    /// (key r). Returns true when the screen needs a redraw.
+    fn trigger_setup_harness(&mut self, target: &str) {
+        let path = self.st.path.clone();
+        let tgt = target.to_string();
+        self.spawn_bg(&format!("wiring harness {tgt}"), move || BgResult::CliOverlay {
+            title: format!("xksm setup {tgt}"),
+            refresh: true,
+            res: Store::cli_setup(&path, &tgt),
+        });
+    }
+
+    fn cycle_backup_schedule(&mut self) {
+        let cur = self.config.backup_schedule.as_str();
+        let ix = BACKUP_SCHEDULE_VALS.iter().position(|&v| v == cur).unwrap_or(0);
+        let next = BACKUP_SCHEDULE_VALS[(ix + 1) % BACKUP_SCHEDULE_VALS.len()];
+        self.config.backup_schedule = next.to_string();
+        if let Err(e) = Store::save_config(&self.config) {
+            self.status = format!("schedule save failed: {e}");
+            return;
+        }
+        self.saved_config.backup_schedule = next.to_string();
+        let path = self.st.path.clone();
+        let sched = next.to_string();
+        self.spawn_bg(&format!("applying backup schedule ({sched})"), move || BgResult::CliOverlay {
+            title: format!("xksm backup --schedule {sched}"),
+            refresh: true,
+            res: Store::cli_backup(&path, &["--schedule", &sched]),
+        });
+    }
+
+    fn save_config_live(&mut self) {
+        if let Err(e) = Store::save_config(&self.config) {
+            self.status = format!("config save failed: {e}");
+            return;
+        }
+        let (rt, et) = self.st.set_threads(self.config.threads, self.config.embed_threads);
+        let pct = self.st.set_cache_percent(self.config.cache_percent);
+        self.config.threads = rt;
+        self.config.embed_threads = et;
+        self.config.cache_percent = pct;
+        self.saved_config = self.config.clone();
+        if CROSS_HARNESS_VALS.contains(&self.config.cross_harness.as_str()) {
+            self.cross_harness = self.config.cross_harness.clone();
+        }
+        self.reload_snap();
+        self.status = format!(
+            "saved {} (live threads={rt}/{et}, cache={pct}%)",
+            self.config_path
+        );
+    }
+
+    /// poll the store's change counter; when anything was committed reload everything on screen
     fn sync(&mut self, force: bool) -> bool {
         if !force && (!self.live || Instant::now() < self.next_sync) {
             return false;
@@ -897,7 +1429,7 @@ impl App {
         self.reload_ns();
         self.reload_snap();
         self.reload_backups();
-        /* turns: the session being read stays; a preview follows the selected session */
+        self.reload_harness_probes();
         let selected = self
             .sess_state
             .selected()
@@ -926,14 +1458,10 @@ impl App {
             self.last_change_us = now_us();
             self.last_delta = self.snap.total - before;
         }
-        /* a writer committing without pause (a bulk import elsewhere) never keeps this view more
-         * than a fifth of the time busy reloading: the next poll waits four reload times */
         self.next_sync = Instant::now() + t0.elapsed() * 4;
         true
     }
 
-    /// the turns of the selected session: `fresh` (Enter) focuses them and starts at the
-    /// top; a live reload keeps the selection and marks the turns that are new
     fn load_turns(&mut self, fresh: bool) {
         let target = if fresh {
             let Some(i) = self.sess_state.selected() else {
@@ -951,7 +1479,6 @@ impl App {
         };
         match self.st.session_memories(&target.0, &target.1) {
             Ok(ids) => {
-                /* newest first: the latest turn on top, where new ones arrive */
                 let rows: Vec<Row_> =
                     ids.iter().rev().filter_map(|&id| self.st.memory(id)).map(|m| row_of(&m)).collect();
                 if fresh {
@@ -978,7 +1505,6 @@ impl App {
         self.ns_state.selected().and_then(|i| self.nss.get(i)).map(|n| n.ns.clone())
     }
 
-    /// load the first page (fresh) or the next page of the selected namespace
     fn load_mems(&mut self, fresh: bool) {
         let Some(ns) = self.selected_ns() else {
             return;
@@ -999,7 +1525,6 @@ impl App {
                 if fresh {
                     self.mem_state.select(if self.mems.is_empty() { None } else { Some(0) });
                 }
-                /* focus and the status line are the caller's: a preview takes neither */
                 self.mems_of = Some(ns.clone());
                 if !fresh {
                     self.status = format!(
@@ -1013,8 +1538,6 @@ impl App {
         }
     }
 
-    /// live reload of the shown namespace: as many rows as were loaded (at least a page), the
-    /// newest on top, the selection kept (on top when it was on top)
     fn load_mems_live(&mut self) {
         let Some(ns) = self.mems_of.clone() else {
             return;
@@ -1036,14 +1559,17 @@ impl App {
         self.mem_state.select(None);
     }
 
-    /// namespaces to query: the selected harness, or every harness when none is selected
     fn scope_ns(&self) -> Vec<Option<String>> {
         if self.scope == Scope::Everything {
             return vec![None];
         }
-        let hs: Vec<String> = match self.current_harness() {
-            Some(h) => vec![h.to_string()],
-            None => self.harnesses.clone(),
+        let hs: Vec<String> = if self.cross_harness == "all" {
+            self.harnesses.clone()
+        } else {
+            match self.current_harness() {
+                Some(h) => vec![h.to_string()],
+                None => self.harnesses.clone(),
+            }
         };
         let mut v = vec![];
         for h in hs {
@@ -1053,7 +1579,7 @@ impl App {
             v.push(Some(h));
         }
         if v.is_empty() {
-            v.push(None); /* no harness sessions yet: the whole store */
+            v.push(None);
         }
         v
     }
@@ -1062,17 +1588,19 @@ impl App {
         self.search(false);
     }
 
-    /// run the query; `live` (a store change) keeps the selection, marks new hits and leaves
-    /// the status line alone
     fn search(&mut self, live: bool) {
         if self.query.trim().is_empty() {
             return;
         }
         let t0 = Instant::now();
+        let after_us = self.time_range.after_us(clock_us());
+        let recency = self.config.recency_days;
         let mut hits: Vec<Hit> = vec![];
         for ns in self.scope_ns() {
             let r = match self.mode {
-                SearchMode::Recall => self.st.recall(&self.query, ns.as_deref(), 30),
+                SearchMode::Recall => {
+                    self.st.recall_opts(&self.query, ns.as_deref(), 30, after_us, 0, recency)
+                }
                 SearchMode::Words => self.st.words(&self.query, ns.as_deref(), 30),
             };
             match r {
@@ -1083,7 +1611,6 @@ impl App {
                 }
             }
         }
-        /* several lists (one per namespace): merge by score, best first */
         hits.sort_by(|x, y| y.score.partial_cmp(&x.score).unwrap_or(std::cmp::Ordering::Equal));
         hits.truncate(30);
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1093,6 +1620,9 @@ impl App {
             .into_iter()
             .filter_map(|h| {
                 let m = self.st.memory(h.id)?;
+                if after_us > 0 && m.when_us != i64::MIN && m.when_us < after_us {
+                    return None;
+                }
                 let (har, _, role) = uri_parts(&m.uri);
                 Some(Result_ {
                     when_us: m.when_us,
@@ -1106,7 +1636,6 @@ impl App {
             })
             .collect();
         if self.sort_new {
-            /* newest first by event time, ties by id (the order of the Memories view) */
             self.results
                 .sort_by(|x, y| y.when_us.cmp(&x.when_us).then(y.hit.id.cmp(&x.hit.id)));
         }
@@ -1119,15 +1648,17 @@ impl App {
             .select(if self.results.is_empty() { None } else { Some(pos.unwrap_or(0)) });
         if !live {
             self.status = format!(
-                "{} results in {} ({}, {})",
+                "{} results in {} ({}, {}, {}, cross={})",
                 self.results.len(),
                 fmt_ms(ms),
                 if self.mode == SearchMode::Recall {
-                    "recall: words + meaning"
+                    "recall: BM25 + F16 VEX"
                 } else {
                     "words: BM25"
                 },
-                scope_name(self.scope)
+                scope_name(self.scope),
+                self.time_range.label(),
+                self.cross_harness
             );
         }
     }
@@ -1139,7 +1670,6 @@ impl App {
         self.detail_gone = false;
     }
 
-    /// embed what is new, report it in the status line
     fn embed_new(&mut self, what: String) {
         self.status = match self.st.update() {
             Ok(n) => format!("{what}; {n} new memories embedded"),
@@ -1186,7 +1716,6 @@ impl App {
                 out.push_str(&format!("\n## {} | {}\n\n{}\n", fmt_time(m.when_us), role, body(&m.text)));
             }
         }
-        /* the export holds private conversation text: enforce mode 0600 even on overwrite */
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
         let r = std::fs::OpenOptions::new()
@@ -1213,8 +1742,8 @@ impl App {
 fn scope_name(s: Scope) -> &'static str {
     match s {
         Scope::Dialogue => "dialogue",
-        Scope::WithTrace => "dialogue + tool calls, results, thinking",
-        Scope::Everything => "every harness and document",
+        Scope::WithTrace => "dialogue + trace",
+        Scope::Everything => "everything",
     }
 }
 
@@ -1277,8 +1806,9 @@ fn draw(scr: &mut Screen, a: &mut App) {
     );
     let inner = top.inner();
     let right = inner.x + inner.w;
-    let mut x = inner.x + 1;
-    let sep = if top.w < 90 { "|" } else { " | " };
+    let compact = top.w < 96;
+    let mut x = if compact { inner.x } else { inner.x + 1 };
+    let sep = if compact { "|" } else { " | " };
     for (i, name) in TAB_NAMES.iter().enumerate() {
         let rem = right.saturating_sub(x);
         if rem == 0 {
@@ -1296,26 +1826,32 @@ fn draw(scr: &mut Screen, a: &mut App) {
     }
     match a.tab {
         Tab::Sessions => draw_sessions(scr, a, mid),
-        Tab::Search => draw_search(scr, a, mid),
+        Tab::Recall => draw_recall(scr, a, mid),
         Tab::Memories => draw_memories(scr, a, mid),
-        Tab::Embedding => draw_embedding(scr, a, mid),
+        Tab::Engine => draw_engine(scr, a, mid),
         Tab::Store => draw_store(scr, a, mid),
         Tab::Backup => draw_backup(scr, a, mid),
+        Tab::Harnesses => draw_harnesses(scr, a, mid),
+        Tab::Config => draw_config(scr, a, mid),
     }
     let keys = if a.input != Input::None {
         "type, Left/Right/Home/End move, Backspace/Del/Ctrl-W/Ctrl-U edit, Enter accept, Esc cancel"
     } else if !matches!(a.confirm, Confirm::None) {
         "y confirm, any other key cancels"
+    } else if a.overlay.is_some() {
+        "j k / PgUp PgDn / Home End scroll  Esc or q close"
     } else if a.detail.is_some() {
-        "j k / PgUp PgDn scroll  d delete this memory  Esc close"
+        "j k / PgUp PgDn scroll  y copy text  d delete this memory  Esc close"
     } else {
         match a.tab {
-            Tab::Sessions => "Enter turns / open  Left back  h harness  x forget  e export  n note  ? help",
-            Tab::Search => "/ query  m recall|words  s scope  o newest|best first  h harness  Enter open  d delete  n note  ? help",
-            Tab::Memories => "Enter memories / open  Left back  d delete  i import file  n note  ? help",
-            Tab::Embedding => "b rebuild table  u embed missing  p set port  ? help",
-            Tab::Store => "Up Down harness  P pause or resume logging  V verify every hash  ? help",
-            Tab::Backup => "B local backup  V verify backup  M merge backup  X export selected session  ? help",
+            Tab::Sessions => "Enter turns/open  Left back  h harness  x forget  e export  n note  ? help",
+            Tab::Recall => "/ query  E explain  m recall|words  s scope  t time  c cross  o order  h harness  Enter open  d del",
+            Tab::Memories => "Enter memories/open  Left back  d delete  i import file  n note  ? help",
+            Tab::Engine => "B build model  U update fold-in  L rebuild lex.inv  P set port  T artichoke bench  ? help",
+            Tab::Store => "V verify SHA-256+SHA3-512  W mirror rebuild  D xksm doctor  M SQLite->Artichoke migrate  ? help",
+            Tab::Backup => "b enc backup  B snapshot  g GitHub  s sync  e export  k PQ keygen  c schedule  r restore  m merge  V verify",
+            Tab::Harnesses => "Enter/w wire selected  a wire all  p pause/resume  d xksm doctor  ? help",
+            Tab::Config => "Up/Down field  Left/Right or -/+ adjust  Enter edit  a auto-threads  r defaults  s save+apply  ? help",
         }
     };
     let status_line = match &a.bg_job {
@@ -1327,9 +1863,12 @@ fn draw(scr: &mut Screen, a: &mut App) {
     if let Some(m) = &a.detail {
         draw_detail(scr, m, &mut a.detail_scroll, a.detail_gone, a.detail_hash.as_ref());
     }
+    if let Some(ov) = &mut a.overlay {
+        draw_overlay(scr, ov);
+    }
     match a.input {
-        Input::Query => draw_input(scr, "search query", &a.buf, a.cursor),
-        Input::Port => draw_input(scr, "port file path (tools/port_build output)", &a.buf, a.cursor),
+        Input::Query => draw_input(scr, "recall query (Enter searches, E explains gates)", &a.buf, a.cursor),
+        Input::Port => draw_input(scr, "semantic port file path (tools/port_build output)", &a.buf, a.cursor),
         Input::Note => draw_input(
             scr,
             "note (stored in namespace notes with the current time)",
@@ -1347,10 +1886,55 @@ fn draw(scr: &mut Screen, a: &mut App) {
         }
         Input::Merge => draw_input(
             scr,
-            "backup .xksm path to merge (deduplicated by namespace + SHA-256)",
+            "backup path or --github OWNER/REPO to merge (dedup by namespace + SHA-256)",
             &a.buf,
             a.cursor,
         ),
+        Input::Restore => draw_input(
+            scr,
+            "restore source (DIR, FILE, or --github OWNER/REPO; merges safely into store)",
+            &a.buf,
+            a.cursor,
+        ),
+        Input::ExportSpec => draw_input(
+            scr,
+            "export spec: <jsonl|md|tree|db> [enc|plain] [dest_path]",
+            &a.buf,
+            a.cursor,
+        ),
+        Input::GithubBackup => draw_input(
+            scr,
+            "GitHub private backup repo (OWNER/REPO; saved to config.ini)",
+            &a.buf,
+            a.cursor,
+        ),
+        Input::GithubSync => draw_input(
+            scr,
+            "GitHub private sync repo (OWNER/REPO; saved to config.ini)",
+            &a.buf,
+            a.cursor,
+        ),
+        Input::MigrateSrc => draw_input(
+            scr,
+            "SQLite -> Artichoke wizard (1/2): source legacy .xksm SQLite path",
+            &a.buf,
+            a.cursor,
+        ),
+        Input::MigrateDst => draw_input(
+            scr,
+            "SQLite -> Artichoke wizard (2/2): destination Artichoke directory",
+            &a.buf,
+            a.cursor,
+        ),
+        Input::ConfigVal(idx) => {
+            let meta = &CONFIG_FIELDS[idx.min(CONFIG_FIELD_COUNT - 1)];
+            draw_input(
+                scr,
+                &format!("config {} ({}): {}", meta.key, meta.range, meta.desc),
+                &a.buf,
+                a.cursor,
+            );
+        }
         Input::None => {}
     }
     match &a.confirm {
@@ -1371,9 +1955,6 @@ fn draw(scr: &mut Screen, a: &mut App) {
     }
 }
 
-/// target namespace of an import: the selected namespace on the Memories tab, unless it belongs
-/// to an agent harness (its dialogue or -trace namespace: documents there would be recalled
-/// into that harness's prompts); otherwise "documents"
 fn import_ns(a: &App) -> String {
     let harness_ns =
         |ns: &str| a.harnesses.iter().any(|h| ns == h || ns.strip_suffix("-trace") == Some(h.as_str()));
@@ -1387,17 +1968,19 @@ fn draw_onboarding(scr: &mut Screen, area: Rect) {
     scr.boxed(area, "Welcome to XKS-Memory (0 memories stored)", Style::fg(CYAN));
     let i = area.inner();
     let lines = [
-        "Your local memory store is empty and ready on this machine (mode 600).",
+        "Your local Artichoke memory store is empty and ready on this machine (private mode).",
         "",
-        "Quick start:",
+        "Quick start inside this 8-tab control center (no LLM required):",
         "  n           Add your first timestamped note right here",
         "  3 then i    Import a text, Markdown, JSON, JSONL, or CSV file",
-        "  6           Backup tab: live-safe snapshots, verification, and merge",
+        "  5 then M    Migrate a legacy SQLite .xksm store to Artichoke + parity check",
+        "  6           Backup & CNSA 2.0: ML-KEM-1024 keygen, encrypted backup, GitHub sync",
+        "  7           Harnesses: detect & wire Claude Code, AGY, omp, Cursor with 1 key",
+        "  8           Config: edit all 17 config.ini settings & auto-scale CPU threads",
         "",
-        "From your terminal:",
+        "Equivalent CLI commands:",
         "  xksm doctor                 Verify binary, hooks, SIMD tier, and permissions",
-        "  xksm transcripts            Backfill existing Claude Code sessions",
-        "  xksm transcripts --harness agy   Backfill existing AGY sessions",
+        "  xksm setup all              Wire all installed agent harnesses automatically",
         "  xksm backup --github        Create an enforced-private GitHub backup repo",
     ];
     for (k, line) in lines.iter().enumerate() {
@@ -1405,7 +1988,7 @@ fn draw_onboarding(scr: &mut Screen, area: Rect) {
         if y >= i.y + i.h {
             break;
         }
-        let st = if k == 2 || k == 7 { Style::fg(CYAN).bold() } else { Style::default() };
+        let st = if k == 2 || k == 10 { Style::fg(CYAN).bold() } else { Style::default() };
         scr.text(i.x + 1, y, line, i.w.saturating_sub(2), st);
     }
 }
@@ -1470,14 +2053,23 @@ fn rank(r: usize) -> String {
     }
 }
 
-fn draw_search(scr: &mut Screen, a: &mut App, area: Rect) {
+fn draw_recall(scr: &mut Screen, a: &mut App, area: Rect) {
     let (q, res) = area.split_v(3);
     let mode = if a.mode == SearchMode::Recall {
-        "recall (words + meaning, port expansion)"
+        "recall: BM25 + F16 VEX"
     } else {
-        "words (BM25)"
+        "words: BM25"
     };
-    scr.boxed(q, &format!("Query  [{mode}]  [{}]", scope_name(a.scope)), BORDER);
+    scr.boxed(
+        q,
+        &format!(
+            "Query  [{mode}]  [scope: {}]  [time: {}]  [cross: {}]  (E: explain gates)",
+            scope_name(a.scope),
+            a.time_range.label(),
+            a.cross_harness
+        ),
+        BORDER,
+    );
     let qi = q.inner();
     let used = scr.text(qi.x, qi.y, "> ", 2, Style::fg(CYAN));
     scr.text(qi.x + used, qi.y, &a.query, qi.w.saturating_sub(used), Style::default());
@@ -1546,67 +2138,122 @@ fn draw_memories(scr: &mut Screen, a: &mut App, area: Rect) {
     list(scr, right.inner(), &rows_items(&a.mems), &mut a.mem_state, a.mems_focus);
 }
 
-fn draw_embedding(scr: &mut Screen, a: &mut App, area: Rect) {
-    let (info, cov) = area.split_v(9);
+fn draw_engine(scr: &mut Screen, a: &mut App, area: Rect) {
+    let top_h = 12u16.min(area.h.saturating_sub(4));
+    let (info, cov) = area.split_v(top_h);
+    let e = &a.snap.engine;
+    let engine_name = if e.engine.is_empty() { "artichoke-v1" } else { &e.engine };
+    let simd_name = if e.simd.is_empty() { Store::simd_name() } else { e.simd.clone() };
+    let l3_ok = e.vec_slab_bytes < L3_RESIDENCY_BYTES;
     let (built, dim) = (a.snap.built, a.snap.dim);
-    let live = a.snap.total;
-    let port = a.snap.port.clone();
-    let growth = if built > 0 { (live as f64 / built as f64 - 1.0) * 100.0 } else { 0.0 };
-    scr.boxed(info, "Embedding", BORDER);
+    let growth = if built > 0 { (a.snap.total as f64 / built as f64 - 1.0) * 100.0 } else { 0.0 };
+    let (rt, et) = a.snap.threads;
+    let (ar, ae) = a.snap.auto_threads;
+    let port = if a.snap.port.is_empty() {
+        "none recorded (P sets one)".to_string()
+    } else {
+        a.snap.port.clone()
+    };
+
+    scr.boxed(info, "Semantic & Artichoke Engine", BORDER);
     let i = info.inner();
-    let lines: [(&str, String); 6] = [
+    let rows: [(&str, String, Style); 10] = [
         (
-            "Word-vector table  ",
-            if built > 0 {
-                format!("built from {built} memories, dimension {dim}")
-            } else {
-                "not built yet (the hooks build it at 200 memories; b builds it now)".into()
-            },
-        ),
-        (
-            "",
+            "Engine / SIMD   ",
             format!(
-                "  store now holds {live} memories ({growth:+.1} % since the build; the hooks rebuild at +25 %)"
+                "{engine_name}   F16 VEX SIMD: {simd_name}   gen {}   schema {}",
+                e.generation,
+                a.st.schema()
             ),
+            Style::fg(CYAN),
         ),
         (
-            "",
+            "vectors.f16     ",
             format!(
-                "  count-based: PPMI over word co-occurrence, randomized SVD on host CPU ({}, 4-core pool); no neural model",
-                Store::simd_name()
+                "{} vecs x dim={} (stride {} u16)   {}   L3-resident (< 32 MiB): {}",
+                e.vec_count,
+                e.vec_dim,
+                e.vec_stride_u16,
+                fmt_mib(e.vec_slab_bytes),
+                if l3_ok { "YES" } else { "NO (exceeds 32 MiB)" }
             ),
+            Style::fg(if l3_ok { GREEN } else { YELLOW }),
         ),
         (
-            "Port  ",
-            if port.is_empty() {
-                "none recorded (recall works without expansion; p sets one)".into()
-            } else {
-                port
-            },
+            "meta_hot.idx    ",
+            format!(
+                "{}   ({} active / {} slots, {} sources)",
+                fmt_mib(e.meta_hot_bytes),
+                e.memories_active,
+                e.memories_slots,
+                e.sources_count
+            ),
+            Style::default(),
         ),
         (
-            "",
-            "  static word vectors made once offline by an embedding model; used to relate query words to store words".into(),
+            "text.slab       ",
+            format!("{}   total disk: {}", fmt_mib(e.text_slab_bytes), fmt_mib(e.total_disk_bytes)),
+            Style::default(),
         ),
         (
-            "Recall  ",
-            "hybrid: BM25 on the typed query (own thread) + RRF with the lattice vector scan over the port-expanded query".into(),
+            "vocab.f16       ",
+            format!(
+                "{} words ({})   built from {} memories (dim {}, growth {:+.1} %)",
+                e.vocab_words,
+                fmt_mib(e.vocab_bytes),
+                built,
+                dim,
+                growth
+            ),
+            Style::default(),
+        ),
+        (
+            "lex.inv BM25    ",
+            format!(
+                "{}   ({} indexed slots, {} live tail slots)",
+                fmt_mib(e.lex_bytes),
+                e.lex_indexed_slots,
+                e.lex_tail_slots
+            ),
+            Style::default(),
+        ),
+        (
+            "Worker threads  ",
+            format!(
+                "active: recall {rt} / embed {et}   auto-detect: recall {ar} / embed {ae} (scales up to 64C/128T)"
+            ),
+            Style::fg(GREEN),
+        ),
+        ("Semantic port   ", port, Style::fg(GRAY)),
+        (
+            "Actions         ",
+            "B build semantic model   U update fold-in   L rebuild lex.inv   P set port   T live artichoke bench".into(),
+            Style::fg(YELLOW),
+        ),
+        (
+            "Architecture    ",
+            "count-based PPMI + randomized SVD + F16 VEX SIMD scan + native BM25 inverted index (zero SQLite)".into(),
+            Style::fg(DARK),
         ),
     ];
-    for (k, (head, text)) in lines.iter().enumerate() {
+    for (k, (head, text, st)) in rows.iter().enumerate() {
         let y = i.y + k as u16;
         if y >= i.y + i.h {
             break;
         }
         let used = scr.text(i.x, y, head, i.w, Style::default().bold());
-        scr.text(i.x + used, y, text, i.w.saturating_sub(used), Style::default());
+        scr.text(i.x + used, y, text, i.w.saturating_sub(used), *st);
     }
+
     scr.boxed(
         cov,
-        "Embedding coverage (memories without a vector have no word known to the table)",
+        "Namespace vector coverage (memories without a vector have no word known to vocab.f16)",
         BORDER,
     );
     let c = cov.inner();
+    if c.h == 0 {
+        return;
+    }
     let cols = [0u16, c.w * 40 / 100, c.w * 60 / 100, c.w * 80 / 100];
     let head = ["namespace", "memories", "embedded", "coverage"];
     for (j, h) in head.iter().enumerate() {
@@ -1622,28 +2269,40 @@ fn draw_embedding(scr: &mut Screen, a: &mut App, area: Rect) {
 }
 
 fn draw_store(scr: &mut Screen, a: &mut App, area: Rect) {
-    let (info, hs) = area.split_v(8);
+    let (info, ops) = area.split_v(9);
     let ci = a.st.cache();
     let (size, mode) = (a.snap.size, a.snap.mode);
     let private = mode & 0o077 == 0;
-    scr.boxed(info, "Store", BORDER);
+    let eng = if a.snap.engine.engine.is_empty() {
+        "artichoke-v1"
+    } else {
+        &a.snap.engine.engine
+    };
+    scr.boxed(info, "Store Health & Integrity", BORDER);
     let i = info.inner();
     let lines = [
-        format!("store {}   session files {}", a.st.path, memory_root()),
+        format!("store {}   session mirrors {}", a.st.path, memory_root()),
         format!(
-            "library {}, schema {}, SIMD {}, file {:.1} MB",
+            "engine {eng}, library {}, schema {}, SIMD {}, total disk {}",
             Store::version(),
             a.st.schema(),
             Store::simd_name(),
-            size as f64 / 1e6
+            fmt_mib(size)
         ),
-        format!("{} memories now, {} sessions in view", a.snap.total, a.sessions.len()),
         format!(
-            "RAM cache of this process: {} % of records, capacity {}, resident {}, {:.1} MB, hits {}, misses {}",
+            "{} active memories, {} sessions, generation {}, threads {}/{}",
+            a.snap.total,
+            a.sessions.len(),
+            a.snap.engine.generation,
+            a.snap.threads.0,
+            a.snap.threads.1
+        ),
+        format!(
+            "RAM cache: {} % of records, capacity {}, resident {}, {:.2} MiB, hits {}, misses {}",
             ci.percent,
             ci.capacity,
             ci.resident,
-            ci.bytes as f64 / 1e6,
+            ci.bytes as f64 / (1024.0 * 1024.0),
             ci.hits,
             ci.misses
         ),
@@ -1659,11 +2318,11 @@ fn draw_store(scr: &mut Screen, a: &mut App, area: Rect) {
             i.x,
             i.y + 4,
             &format!(
-                "everything stays on this machine; store file mode {mode:o}: {}",
+                "everything stays local; store permissions mode {mode:o}: {}",
                 if private {
                     "private to this user"
                 } else {
-                    "READABLE BY OTHER USERS (chmod 600 it)"
+                    "READABLE BY OTHER USERS (chmod 700/600 it)"
                 }
             ),
             i.w,
@@ -1672,7 +2331,7 @@ fn draw_store(scr: &mut Screen, a: &mut App, area: Rect) {
     }
     let integrity = match &a.verified {
         None => (
-            "integrity: V recomputes the SHA-256 of every memory, source and session file".to_string(),
+            "integrity: V recomputes SHA-256 + SHA3-512 of every memory, source, and session mirror file".to_string(),
             Style::fg(GRAY),
         ),
         Some((at, r)) => {
@@ -1688,7 +2347,7 @@ fn draw_store(scr: &mut Screen, a: &mut App, area: Rect) {
                 r.sources,
                 r.files,
                 if bad == 0 {
-                    "every SHA-256 matches".to_string()
+                    "every SHA-256 + SHA3-512 matches".to_string()
                 } else {
                     format!(
                         "MISMATCH: {} memories, {} sources, {} files differ, {} files missing",
@@ -1703,46 +2362,136 @@ fn draw_store(scr: &mut Screen, a: &mut App, area: Rect) {
     if i.h > 5 {
         scr.text(i.x, i.y + 5, &integrity.0, i.w, integrity.1);
     }
-    let items: Vec<Item> = a
-        .snap
-        .harness
-        .iter()
-        .map(|(h, dialogue, trace, p)| {
-            vec![vec![
-                seg(format!("{h:<20}"), Style::fg(CYAN)),
-                seg(format!("{dialogue:>9} dialogue  {trace:>9} trace  "), Style::fg(GRAY)),
-                seg(
-                    if *p { "logging PAUSED" } else { "logging active" },
-                    Style::fg(if *p { RED } else { GREEN }),
-                ),
-            ]]
-        })
-        .collect();
-    scr.boxed(hs, "Harnesses", BORDER);
-    list(scr, hs.inner(), &items, &mut a.harness_state, true);
+
+    scr.boxed(ops, "Maintenance & SQLite -> Artichoke Migration Wizard", BORDER);
+    let o = ops.inner();
+    let legacy_line = match &a.snap.legacy_sqlite {
+        Some(p) => (
+            format!("Legacy SQLite store detected: {p} (press M to port + verify-parity into Artichoke)"),
+            Style::fg(YELLOW).bold(),
+        ),
+        None => (
+            "Legacy SQLite store: none detected in ROOT/.index/agents.xksm (press M to migrate any .xksm path)".into(),
+            Style::fg(GREEN),
+        ),
+    };
+    let op_lines: [(String, Style); 7] = [
+        legacy_line,
+        (String::new(), Style::default()),
+        (
+            "  V   Verify Integrity        Recompute SHA-256 & SHA3-512 over all memories, sources, and mirror files".into(),
+            Style::fg(CYAN),
+        ),
+        (
+            "  W   Mirror Rebuild          Rewrite readable ~/XKS-memories/<harness>/<session>/*.md turn files".into(),
+            Style::fg(CYAN),
+        ),
+        (
+            "  D   Run xksm doctor         Full diagnostic audit (binary, permissions, integrity, semantic, harnesses)".into(),
+            Style::fg(CYAN),
+        ),
+        (
+            "  M   Migration Wizard        Interactive SQLite (.xksm) -> Artichoke (`artichoke port` + `verify-parity`)".into(),
+            Style::fg(CYAN),
+        ),
+        (
+            "  7   Harnesses Tab           Manage Claude Code, AGY, omp, and Cursor setup & logging pause state".into(),
+            Style::fg(GRAY),
+        ),
+    ];
+    for (k, (txt, st)) in op_lines.iter().enumerate() {
+        let y = o.y + k as u16;
+        if y >= o.y + o.h {
+            break;
+        }
+        scr.text(o.x, y, txt, o.w, *st);
+    }
 }
 
 fn draw_backup(scr: &mut Screen, a: &mut App, area: Rect) {
-    let (info, list_area) = area.split_v(8);
-    scr.boxed(info, "Backup and Export", BORDER);
+    let top_h = 11u16.min(area.h.saturating_sub(4));
+    let (info, list_area) = area.split_v(top_h);
+    scr.boxed(info, "Backup and Export -- CNSA 2.0 & GitHub Sync", BORDER);
     let i = info.inner();
     let bdir = backups_dir();
     let edir = exports_dir();
+
+    let pq = &a.snap.pq;
+    let pq_line = if pq.has_pub && pq.has_key {
+        let priv_ok = pq.key_mode & 0o077 == 0;
+        (
+            format!(
+                "PQ keypair: READY (ML-KEM-1024 + AES-256-GCM)  pub={}  key={} (mode {:o}{})",
+                pq.pub_path,
+                pq.key_path,
+                pq.key_mode,
+                if priv_ok { "" } else { " CHMOD 600" }
+            ),
+            Style::fg(if priv_ok { GREEN } else { RED }),
+        )
+    } else if !pq.cached_keys.is_empty() {
+        (
+            format!(
+                "PQ keypair: cached escrow key ({})  (press k to also create {} / {})",
+                pq.cached_keys[0], pq.pub_path, pq.key_path
+            ),
+            Style::fg(GREEN),
+        )
+    } else {
+        (
+            format!(
+                "PQ keypair: NOT GENERATED ({} / {})  press k to generate ML-KEM-1024 keypair",
+                pq.pub_path, pq.key_path
+            ),
+            Style::fg(YELLOW),
+        )
+    };
+
+    let gh_repo = a.config.github_repo.trim();
+    let gh_line = if gh_repo.is_empty() {
+        (
+            "GitHub repo: (not configured; press g/s to set OWNER/REPO, or edit in Tab 8 Config; xksm backup --github)".into(),
+            Style::fg(GRAY),
+        )
+    } else {
+        let safe = gh_repo.replace('/', "_");
+        let cached = pq.cached_keys.iter().any(|k| k.starts_with(&safe));
+        (
+            format!(
+                "GitHub repo: {gh_repo}   private key escrow: {gh_repo}-keys ({})   xksm backup --github",
+                if cached { "local cache OK" } else { "auto-provisioned on g/s" }
+            ),
+            Style::fg(CYAN),
+        )
+    };
+
+    let sched = if a.config.backup_schedule.is_empty() {
+        "off"
+    } else {
+        &a.config.backup_schedule
+    };
+    let sched_line = (
+        format!("Schedule: {sched} (c cycles off|hourly|daily|weekly)   backups: {bdir}   exports: {edir}"),
+        Style::default(),
+    );
+
     let last_line = match &a.last_backup {
         Some((p, rep)) => (
             format!(
-                "last backup: {p} ({:.2} MB, sha256 {}, {})",
+                "last backup: {p} ({:.2} MB, sha256 {}, sha3 {}, {})",
                 rep.bytes as f64 / 1e6,
-                take_chars(&hex(&rep.sha256), 16),
+                take_chars(&hex(&rep.sha256), 12),
+                take_chars(&hex(&rep.sha3_512), 12),
                 fmt_s(rep.seconds)
             ),
             Style::fg(GREEN),
         ),
         None => (
-            "last backup: none this session (B writes an atomic live-safe WAL-free snapshot, mode 600)".into(),
+            "last backup: none this session (b CNSA 2.0 encrypted backup, B fast live-safe snapshot)".into(),
             Style::fg(GRAY),
         ),
     };
+
     let ver_line = match &a.backup_verified {
         Some((p, at, rep)) => {
             let clock = if is_deterministic() { "##:##:##".into() } else { fmt_hms(*at) };
@@ -1758,22 +2507,32 @@ fn draw_backup(scr: &mut Screen, a: &mut App, area: Rect) {
                 if bad == 0 { Style::fg(GREEN) } else { Style::fg(RED).bold() },
             )
         }
-        None => ("backup verify: V verifies the selected snapshot's memories and sources".into(), Style::fg(GRAY)),
+        None => (
+            "backup verify: V verifies selected backup snapshot or encrypted backup directory".into(),
+            Style::fg(GRAY),
+        ),
     };
-    let lines: [(String, Style); 6] = [
-        (format!("backups dir: {bdir}   exports dir: {edir}"), Style::default()),
+
+    let lines: [(String, Style); 9] = [
+        pq_line,
+        gh_line,
+        sched_line,
         last_line,
         ver_line,
         (
-            "actions: B local backup   V verify backup   M merge from backup   X export selected session".into(),
+            "Backup/Sync: b enc local   B snapshot   g GitHub enc   s bi-dir sync   k ML-KEM-1024 keygen".into(),
             Style::fg(CYAN),
         ),
         (
-            "GitHub private backup: run `xksm backup --github` from the shell (enforced-private repo only)".into(),
+            "Export/Data: e disk export (jsonl|md|tree|db, enc|plain)   r restore   m merge   V verify   X session md".into(),
+            Style::fg(CYAN),
+        ),
+        (
+            "GitHub private backup: enforced-private repo + separate private <repo>-keys escrow (zero password prompts)".into(),
             Style::fg(YELLOW),
         ),
         (
-            "never copy a live WAL database with plain cp; always use B or `xksm backup` (VACUUM INTO)".into(),
+            "Crypto suite: FIPS 203 ML-KEM-1024 + AES-256-GCM (AES-NI) + FIPS 202 SHA3-512 (zero external deps)".into(),
             Style::fg(DARK),
         ),
     ];
@@ -1794,9 +2553,17 @@ fn draw_backup(scr: &mut Screen, a: &mut App, area: Rect) {
         .iter()
         .map(|b| {
             let priv_ok = b.mode & 0o077 == 0;
+            let kind = if b.encrypted {
+                "CNSA2-ENC"
+            } else if b.is_dir {
+                "DIR-PLAIN"
+            } else {
+                "SNAPSHOT "
+            };
             vec![vec![
-                seg(format!("{:<34}", b.name), Style::fg(CYAN)),
-                seg(format!("{:>10.2} MB  ", b.size as f64 / 1e6), Style::default()),
+                seg(format!("{:<32}", b.name), Style::fg(CYAN)),
+                seg(format!("{kind}  "), Style::fg(if b.encrypted { GREEN } else { YELLOW })),
+                seg(format!("{:>9.2} MB  ", b.size as f64 / 1e6), Style::default()),
                 seg(
                     format!("mode {:o}{}", b.mode, if priv_ok { " (private)" } else { " (CHECK PERMS)" }),
                     Style::fg(if priv_ok { GREEN } else { RED }),
@@ -1807,11 +2574,163 @@ fn draw_backup(scr: &mut Screen, a: &mut App, area: Rect) {
     list(scr, list_area.inner(), &items, &mut a.backup_state, true);
 }
 
+fn draw_harnesses(scr: &mut Screen, a: &mut App, area: Rect) {
+    let (info, list_area) = area.split_v(7);
+    let wired_n = a.harness_probes.iter().filter(|h| h.wired).count();
+    let active_n = a.harness_probes.iter().filter(|h| !h.paused).count();
+    let bin_ok = have_bin_on_path("xksm");
+
+    scr.boxed(info, "Agent Harnesses & One-Key Setup", BORDER);
+    let i = info.inner();
+    let rows: [(String, Style); 5] = [
+        (
+            format!(
+                "Harnesses wired: {wired_n}/{}   logging active: {active_n}/{}   xksm on PATH: {}",
+                a.harness_probes.len(),
+                a.harness_probes.len(),
+                if bin_ok { "YES" } else { "NO (add ~/.local/bin to PATH)" }
+            ),
+            Style::fg(if bin_ok { GREEN } else { YELLOW }),
+        ),
+        (
+            format!("Config file: {}   Store: {}", a.config_path, a.st.path),
+            Style::default(),
+        ),
+        (
+            "Actions: Enter or w wire selected harness   a wire ALL harnesses   p toggle pause   d run xksm doctor".into(),
+            Style::fg(CYAN),
+        ),
+        (
+            "Each harness runs PreInvocation/UserPromptSubmit/PostToolUse hooks + stdio MCP with isolated namespaces.".into(),
+            Style::fg(GRAY),
+        ),
+        (
+            "Pausing a harness stops hook turn capture immediately while keeping existing memories searchable.".into(),
+            Style::fg(DARK),
+        ),
+    ];
+    for (k, (txt, st)) in rows.iter().enumerate() {
+        if i.y + k as u16 >= i.y + i.h {
+            break;
+        }
+        scr.text(i.x, i.y + k as u16, txt, i.w, *st);
+    }
+
+    scr.boxed(list_area, "Supported Harnesses (Claude Code, AGY, omp, Cursor)", BORDER);
+    let items: Vec<Item> = a
+        .harness_probes
+        .iter()
+        .map(|h| {
+            let det_s = if h.detected { "detected " } else { "absent   " };
+            let wire_s = if h.wired { "WIRED    " } else { "NOT WIRED" };
+            let mcp_s = if h.mcp_wired { "MCP:OK  " } else { "MCP:--  " };
+            let pause_s = if h.paused { "PAUSED" } else { "ACTIVE" };
+            vec![
+                vec![
+                    seg(format!("{:<13}", h.name), Style::fg(CYAN).bold()),
+                    seg(det_s, Style::fg(if h.detected { GREEN } else { DARK })),
+                    seg(" ", Style::default()),
+                    seg(wire_s, Style::fg(if h.wired { GREEN } else { YELLOW }).bold()),
+                    seg("  ", Style::default()),
+                    seg(mcp_s, Style::fg(if h.mcp_wired { GREEN } else { GRAY })),
+                    seg(
+                        format!("{:>7} dialogue  {:>7} trace  ", h.dialogue, h.trace),
+                        Style::default(),
+                    ),
+                    seg(pause_s, Style::fg(if h.paused { RED } else { GREEN }).bold()),
+                ],
+                vec![seg(format!("  config: {}", h.detail), Style::fg(DARK))],
+            ]
+        })
+        .collect();
+    list(scr, list_area.inner(), &items, &mut a.harness_probe_state, true);
+}
+
+fn draw_config(scr: &mut Screen, a: &mut App, area: Rect) {
+    let (info, list_area) = area.split_v(6);
+    let dirty = a.config_dirty();
+    let (ar, ae) = a.snap.auto_threads;
+    let (rt, et) = a.snap.threads;
+    scr.boxed(
+        info,
+        &format!(
+            "Persistent Configuration ({})  {}",
+            a.config_path,
+            if dirty { "[UNSAVED CHANGES - press s to save]" } else { "[SAVED]" }
+        ),
+        if dirty { Style::fg(YELLOW) } else { BORDER },
+    );
+    let i = info.inner();
+    let rows: [(String, Style); 4] = [
+        (
+            format!(
+                "Live handle: threads {rt}/{et}   cache {} %   Host auto-threads: recall {ar} / embed {ae} (64C/128T scaling)",
+                a.st.cache().percent
+            ),
+            Style::fg(CYAN),
+        ),
+        (
+            "Navigation: Up/Down select field   Left/Right or -/+ adjust value   Enter edit string/number or toggle".into(),
+            Style::default(),
+        ),
+        (
+            "Actions: a apply auto-threads (xksm_auto_threads)   r reset to defaults   s save atomically & apply live".into(),
+            Style::fg(GREEN),
+        ),
+        (
+            "Environment variables (XKSM_*) override config.ini when explicitly set in a shell or hook.".into(),
+            Style::fg(DARK),
+        ),
+    ];
+    for (k, (txt, st)) in rows.iter().enumerate() {
+        if i.y + k as u16 >= i.y + i.h {
+            break;
+        }
+        scr.text(i.x, i.y + k as u16, txt, i.w, *st);
+    }
+
+    scr.boxed(list_area, &format!("config.ini Fields ({CONFIG_FIELD_COUNT} parameters)"), BORDER);
+    let items: Vec<Item> = CONFIG_FIELDS
+        .iter()
+        .enumerate()
+        .map(|(idx, meta)| {
+            let changed = field_changed(&a.config, &a.saved_config, idx);
+            let val = format_field(&a.config, idx);
+            vec![vec![
+                seg(if changed { "*" } else { " " }, Style::fg(YELLOW).bold()),
+                seg(format!("{:<24}", meta.key), Style::fg(CYAN)),
+                seg(
+                    format!("{:<22}", one_line(&val, 21)),
+                    if changed { Style::fg(YELLOW).bold() } else { Style::fg(GREEN) },
+                ),
+                seg(format!("[{:<17}] ", meta.range), Style::fg(DARK)),
+                seg(meta.desc, Style::fg(GRAY)),
+            ]]
+        })
+        .collect();
+    list(scr, list_area.inner(), &items, &mut a.config_state, true);
+}
+
 fn popup(scr: &mut Screen, w: u16, h: u16, title: &str, st: Style) -> Rect {
     let r = scr.area().centered(w, h);
     scr.fill(r, Style::default());
     scr.boxed(r, title, st);
     r.inner()
+}
+
+fn draw_overlay(scr: &mut Screen, ov: &mut OutputOverlay) {
+    let (w, hh) = (scr.w * 92 / 100, scr.h * 88 / 100);
+    let st = if ov.is_err { Style::fg(RED) } else { Style::fg(CYAN) };
+    let i = popup(scr, w, hh, &ov.title, st);
+    if i.w == 0 || i.h == 0 {
+        return;
+    }
+    let total = paragraph_height(i.w, &ov.text);
+    let max_scroll = total.saturating_sub(i.h as usize).min(u16::MAX as usize) as u16;
+    if ov.scroll > max_scroll {
+        ov.scroll = max_scroll;
+    }
+    paragraph(scr, i, &ov.text, ov.scroll as usize, Style::default());
 }
 
 fn draw_detail(scr: &mut Screen, m: &Memory, scroll: &mut u16, gone: bool, hash: Option<&HashInfo>) {
@@ -1827,20 +2746,46 @@ fn draw_detail(scr: &mut Screen, m: &Memory, scroll: &mut u16, gone: bool, hash:
     );
     let (w, hh) = (scr.w * 9 / 10, scr.h * 9 / 10);
     let i = popup(scr, w, hh, &head, if gone { Style::fg(RED) } else { BORDER });
-    /* three hash lines, a rule, then the text */
     let ok = Style::fg(GREEN);
     let bad = Style::fg(RED).bold();
     let mut rows: Vec<Vec<(String, Style)>> = vec![];
     if let Some(hi) = hash {
         rows.push(vec![
             seg("memory SHA-256  ", Style::fg(DARK)),
-            seg(hi.text.clone(), Style::default()),
-            if hi.text_ok {
-                seg("  verified: the text hashes to it", ok)
+            seg(hi.sha256.clone(), Style::default()),
+            if hi.sha256_ok {
+                seg("  verified: text hashes to it", ok)
             } else {
-                seg("  MISMATCH: the text does not hash to it", bad)
+                seg("  MISMATCH: text does not hash to it", bad)
             },
         ]);
+        // Show full 128-hex SHA3-512 across 1 line on wide terminals, or split 64+64 on narrow ones
+        if i.w >= 165 {
+            rows.push(vec![
+                seg("memory SHA3-512 ", Style::fg(DARK)),
+                seg(hi.sha3_512.clone(), Style::default()),
+                if hi.sha3_ok {
+                    seg("  verified", ok)
+                } else {
+                    seg("  MISMATCH", bad)
+                },
+            ]);
+        } else {
+            let (first, second) = hi.sha3_512.split_at(hi.sha3_512.len().min(64));
+            rows.push(vec![
+                seg("memory SHA3-512 ", Style::fg(DARK)),
+                seg(first.to_string(), Style::default()),
+                if hi.sha3_ok {
+                    seg("  verified (FIPS 202)", ok)
+                } else {
+                    seg("  MISMATCH", bad)
+                },
+            ]);
+            rows.push(vec![
+                seg("                ", Style::fg(DARK)),
+                seg(second.to_string(), Style::default()),
+            ]);
+        }
         rows.push(match &hi.source {
             Some((sha, n)) => vec![
                 seg("source SHA-256  ", Style::fg(DARK)),
@@ -1849,7 +2794,7 @@ fn draw_detail(scr: &mut Screen, m: &Memory, scroll: &mut u16, gone: bool, hash:
             ],
             None => vec![
                 seg("source          ", Style::fg(DARK)),
-                seg("none (a note or a direct memory: the checksum above is its only hash)", Style::fg(GRAY)),
+                seg("none (a note or direct memory: checksums above are its digests)", Style::fg(GRAY)),
             ],
         });
         rows.push(match &hi.file {
@@ -1857,9 +2802,9 @@ fn draw_detail(scr: &mut Screen, m: &Memory, scroll: &mut u16, gone: bool, hash:
                 seg("session file    ", Style::fg(DARK)),
                 seg(rel.clone(), Style::default()),
                 match st {
-                    Ok(true) => seg("  verified: the file hashes to the source", ok),
-                    Ok(false) => seg("  DIFFERS from the source (xksm mirror rewrites it)", bad),
-                    Err(()) => seg("  MISSING (xksm mirror rewrites it)", bad),
+                    Ok(true) => seg("  verified: file hashes to source", ok),
+                    Ok(false) => seg("  DIFFERS from source (W in Tab 5 or xksm mirror rewrites it)", bad),
+                    Err(()) => seg("  MISSING (W in Tab 5 or xksm mirror rewrites it)", bad),
                 },
             ],
             None => vec![seg("session file    ", Style::fg(DARK)), seg("none", Style::fg(GRAY))],
@@ -1902,7 +2847,6 @@ fn draw_input(scr: &mut Screen, label: &str, buf: &str, cursor: usize) {
     let after = &buf[cur..];
     let max_w = i.w as usize;
 
-    /* keep the cursor visible inside the viewport */
     let before_w = str_width(before);
     let view_start_w = (before_w + 1).saturating_sub(max_w);
 
@@ -1948,17 +2892,18 @@ fn draw_confirm(scr: &mut Screen, msg: &str) {
 }
 
 const HELP: &[(&str, &str)] = &[
-    ("Views", "Tab / Shift-Tab or 1-6: Sessions, Search, Memories, Embedding, Store, Backup"),
-    ("Move", "Up Down or j k, PgUp PgDn, Home End; Enter opens; Left or Esc goes back"),
-    ("Everywhere", "n add a note   a live updates (200 ms poll, new rows +)   r reload   h cycle harness   q quit   ? this help"),
-    ("Sessions", "Enter: turns of the session, newest first (new ones arrive on top), Enter again: full text   x forget   e export"),
-    ("Search", "/ query   m recall (words + meaning) or words (BM25)   s scope: dialogue, + trace, every harness   o newest / best first"),
-    ("Memories", "Enter: memories of the namespace, newest first (more load at the end)   i import a file (selected namespace, or documents)"),
-    ("Detail", "SHA-256 of the text, its source and session file, each recomputed and checked   j k PgUp PgDn scroll   d delete"),
-    ("Embedding", "b rebuild the word-vector table (background)   u embed memories without a vector   p record a port file"),
-    ("Store", "P pause or resume logging for the selected harness   V verify: recompute every SHA-256 (background)"),
-    ("Backup", "B local backup (VACUUM INTO, 600)   V verify backup   M merge from backup   X export session   CLI: xksm backup --github"),
-    ("Data", "everything stays on this machine; deletes are secure deletes; exports and backups are created mode 600"),
+    ("Views", "Tab / Shift-Tab or 1-8: Sessions, Recall, Memories, Engine, Store, Backup, Harnesses, Config"),
+    ("Move", "Up/Down or j/k, PgUp/PgDn, Home/End; Enter opens; Left or Esc goes back"),
+    ("Global", "n add note   R reload   A live updates (200 ms poll)   h harness filter   q quit   ? help"),
+    ("1 Sessions", "Enter turns/open   Left back   x forget session   e export markdown   h harness"),
+    ("2 Recall", "/ query   E explain gates   m recall|words   s scope   t time   c cross-harness   o order"),
+    ("3 Memories", "Enter open namespace/memory (SHA-256 + SHA3-512)   y copy in detail   i import   d delete"),
+    ("4 Engine", "B build model   U update fold-in   L rebuild lex.inv   P set port   T artichoke bench"),
+    ("5 Store", "V verify SHA-256+SHA3-512   W mirror rebuild   D xksm doctor   M SQLite->Artichoke wizard"),
+    ("6 Backup", "b enc backup   B snapshot   g GitHub   s sync   e export   k PQ keygen   c sched   r restore   m merge"),
+    ("7 Harnesses", "Enter/w wire selected harness   a wire all   p toggle pause   d xksm doctor"),
+    ("8 Config", "Left/Right or -/+ adjust   Enter edit   a auto-threads   r reset defaults   s save+apply"),
+    ("Security", "100% local Artichoke store; ML-KEM-1024 + AES-256-GCM + SHA3-512; mode 0600/0700 private"),
 ];
 
 fn draw_help(scr: &mut Screen) {
@@ -1970,7 +2915,7 @@ fn draw_help(scr: &mut Screen) {
         if y >= i.y + i.h {
             break;
         }
-        let used = scr.text(i.x, y, &format!("{name:<11}"), 11.min(i.w), Style::fg(CYAN).bold());
+        let used = scr.text(i.x, y, &format!("{name:<12}"), 12.min(i.w), Style::fg(CYAN).bold());
         scr.text(i.x + used, y, text, i.w.saturating_sub(used), Style::default());
     }
 }
@@ -2075,6 +3020,19 @@ fn key(a: &mut App, k: Key) -> bool {
         }
         return true;
     }
+    if let Some(ov) = &mut a.overlay {
+        match k {
+            Key::Esc | Key::Char('q') | Key::Enter => a.overlay = None,
+            Key::Down | Key::Char('j') => ov.scroll = ov.scroll.saturating_add(1),
+            Key::Up | Key::Char('k') => ov.scroll = ov.scroll.saturating_sub(1),
+            Key::PgDn => ov.scroll = ov.scroll.saturating_add(20),
+            Key::PgUp => ov.scroll = ov.scroll.saturating_sub(20),
+            Key::Home => ov.scroll = 0,
+            Key::End => ov.scroll = u16::MAX,
+            _ => {}
+        }
+        return true;
+    }
     if a.detail.is_some() {
         match k {
             Key::Esc | Key::Char('q') => a.detail = None,
@@ -2083,6 +3041,11 @@ fn key(a: &mut App, k: Key) -> bool {
             Key::PgDn => a.detail_scroll = a.detail_scroll.saturating_add(20),
             Key::PgUp => a.detail_scroll = a.detail_scroll.saturating_sub(20),
             Key::Home => a.detail_scroll = 0,
+            Key::Char('y') | Key::Char('c') => {
+                if let Some(m) = &a.detail {
+                    a.status = copy_text_to_clipboard(&m.text);
+                }
+            }
             Key::Char('d') => {
                 if let Some(m) = &a.detail {
                     a.confirm = Confirm::DeleteMemory { id: m.id, ns: m.ns.clone() };
@@ -2103,12 +3066,23 @@ fn key(a: &mut App, k: Key) -> bool {
             let i = TABS.iter().position(|t| *t == a.tab).unwrap_or(0);
             a.tab = TABS[(i + TABS.len() - 1) % TABS.len()];
         }
-        Key::Char(ch @ '1'..='6') => a.tab = TABS[(ch as u8 - b'1') as usize],
-        Key::Char('r') => {
+        Key::Char(ch @ '1'..='8') => a.tab = TABS[(ch as u8 - b'1') as usize],
+        Key::Char('R') => {
             a.sync(true);
             a.status = "reloaded".into();
         }
-        Key::Char('a') => {
+        Key::Char('r') if !matches!(a.tab, Tab::Backup | Tab::Config) => {
+            a.sync(true);
+            a.status = "reloaded".into();
+        }
+        Key::Char('A') if !matches!(a.tab, Tab::Harnesses | Tab::Config) => {
+            a.live = !a.live;
+            a.status = format!(
+                "live updates {}",
+                if a.live { "on (the store is polled every 200 ms)" } else { "off (r reloads)" }
+            );
+        }
+        Key::Char('a') if !matches!(a.tab, Tab::Harnesses | Tab::Config) => {
             a.live = !a.live;
             a.status = format!(
                 "live updates {}",
@@ -2118,7 +3092,7 @@ fn key(a: &mut App, k: Key) -> bool {
         Key::Char('n') => {
             a.start_input(Input::Note, String::new());
         }
-        Key::Char('h') if a.tab != Tab::Store && a.tab != Tab::Backup => {
+        Key::Char('h') if matches!(a.tab, Tab::Sessions | Tab::Recall | Tab::Memories) => {
             a.harness_ix = (a.harness_ix + 1) % (a.harnesses.len() + 1);
             a.reload_sessions();
             a.clear_turns();
@@ -2127,11 +3101,13 @@ fn key(a: &mut App, k: Key) -> bool {
         }
         _ => match a.tab {
             Tab::Sessions => sessions_key(a, k),
-            Tab::Search => search_key(a, k),
+            Tab::Recall => recall_key(a, k),
             Tab::Memories => memories_key(a, k),
-            Tab::Embedding => embedding_key(a, k),
+            Tab::Engine => engine_key(a, k),
             Tab::Store => store_key(a, k),
             Tab::Backup => backup_key(a, k),
+            Tab::Harnesses => harnesses_key(a, k),
+            Tab::Config => config_key(a, k),
         },
     }
     true
@@ -2188,21 +3164,179 @@ fn accept_input(a: &mut App, which: Input, v: String) {
             }
         }
         Input::Merge => {
-            let path = expand(v.trim());
-            if path.is_empty() {
+            let raw = v.trim().to_string();
+            if raw.is_empty() {
                 a.status = "merge: empty path".into();
                 return;
             }
-            match a.st.merge_from(&path) {
-                Ok((added, skipped)) => {
-                    a.status = format!("merged {path}: {added} added, {skipped} duplicates skipped");
-                    a.reload_sessions();
-                    a.reload_ns();
-                    a.reload_snap();
-                    a.load_turns(true);
-                    a.load_mems(true);
+            let expanded = expand(&raw);
+            let p = Path::new(&expanded);
+            if p.is_file() && expanded.ends_with(".xksm") {
+                match a.st.merge_from(&expanded) {
+                    Ok((added, skipped)) => {
+                        a.status = format!("merged {expanded}: {added} added, {skipped} duplicates skipped");
+                        a.reload_sessions();
+                        a.reload_ns();
+                        a.reload_snap();
+                        a.load_turns(true);
+                        a.load_mems(true);
+                    }
+                    Err(e) => a.status = format!("merge {expanded}: {e}"),
                 }
-                Err(e) => a.status = format!("merge {path}: {e}"),
+            } else {
+                let store_path = a.st.path.clone();
+                let key_path = format!("{}.key", pq_default_prefix());
+                a.spawn_bg("running xksm merge", move || {
+                    let mut owned: Vec<String> = Vec::new();
+                    if let Some(repo) = raw.strip_prefix("--github ") {
+                        owned.push("--github".into());
+                        owned.push(repo.trim().into());
+                    } else {
+                        owned.push(expanded);
+                    }
+                    if Path::new(&key_path).is_file() {
+                        owned.push("--pq-key".into());
+                        owned.push(key_path);
+                    }
+                    let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
+                    BgResult::CliOverlay {
+                        title: "xksm merge".into(),
+                        refresh: true,
+                        res: Store::cli_merge(&store_path, &refs),
+                    }
+                });
+            }
+        }
+        Input::Restore => {
+            let raw = v.trim().to_string();
+            if raw.is_empty() {
+                a.status = "restore: empty source".into();
+                return;
+            }
+            let store_path = a.st.path.clone();
+            let key_path = format!("{}.key", pq_default_prefix());
+            a.spawn_bg("running xksm restore --merge", move || {
+                let mut owned: Vec<String> = Vec::new();
+                if let Some(repo) = raw.strip_prefix("--github ") {
+                    owned.push("--github".into());
+                    owned.push(repo.trim().into());
+                } else {
+                    owned.push(expand(&raw));
+                }
+                owned.push("--merge".into());
+                if Path::new(&key_path).is_file() {
+                    owned.push("--pq-key".into());
+                    owned.push(key_path);
+                }
+                let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
+                BgResult::CliOverlay {
+                    title: "xksm restore --merge".into(),
+                    refresh: true,
+                    res: Store::cli_restore(&store_path, &refs),
+                }
+            });
+        }
+        Input::ExportSpec => {
+            let parts: Vec<&str> = v.split_whitespace().collect();
+            let fmt = parts.first().copied().unwrap_or("jsonl");
+            if !matches!(fmt, "jsonl" | "md" | "tree" | "db") {
+                a.status = format!("export: unknown format `{fmt}` (use jsonl|md|tree|db)");
+                return;
+            }
+            let enc = parts.get(1).copied().unwrap_or("plain") == "enc"
+                || parts.get(1).copied() == Some("encrypted");
+            let dest = if let Some(p) = parts.get(2) {
+                expand(p)
+            } else {
+                let dir = exports_dir();
+                let _ = ensure_private_dir(&dir);
+                let stamp = fmt_stamp_file(clock_us());
+                let ext = match fmt {
+                    "jsonl" => "jsonl",
+                    "md" => "md",
+                    "db" => "xksm",
+                    _ => "tree",
+                };
+                if enc && fmt != "tree" {
+                    format!("{dir}/export-{stamp}.{ext}.enc")
+                } else {
+                    format!("{dir}/export-{stamp}.{ext}")
+                }
+            };
+            let store_path = a.st.path.clone();
+            let fmt_s = fmt.to_string();
+            let pub_path = format!("{}.pub", pq_default_prefix());
+            a.spawn_bg(&format!("exporting ({fmt_s})"), move || {
+                let mut owned: Vec<String> = vec!["--format".into(), fmt_s.clone(), "--to".into(), dest.clone()];
+                if enc {
+                    owned.push("--encrypt".into());
+                    if Path::new(&pub_path).is_file() {
+                        owned.push("--pq-pub".into());
+                        owned.push(pub_path);
+                    }
+                }
+                let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
+                BgResult::CliOverlay {
+                    title: format!("xksm export --format {fmt_s} --to {dest}"),
+                    refresh: false,
+                    res: Store::cli_export(&store_path, &refs),
+                }
+            });
+        }
+        Input::GithubBackup => {
+            let repo = v.trim().to_string();
+            if !repo.is_empty() {
+                a.config.github_repo = repo.clone();
+                if Store::save_config(&a.config).is_ok() {
+                    a.saved_config.github_repo = repo.clone();
+                }
+            }
+            a.trigger_github_backup(repo);
+        }
+        Input::GithubSync => {
+            let repo = v.trim().to_string();
+            if !repo.is_empty() {
+                a.config.github_repo = repo.clone();
+                if Store::save_config(&a.config).is_ok() {
+                    a.saved_config.github_repo = repo.clone();
+                }
+            }
+            a.trigger_github_sync(repo);
+        }
+        Input::MigrateSrc => {
+            let src = expand(v.trim());
+            if src.is_empty() {
+                a.status = "migration cancelled: empty source path".into();
+                return;
+            }
+            if !Path::new(&src).is_file() {
+                a.status = format!("migration: source file not found: {src}");
+                return;
+            }
+            a.migrate_src = src.clone();
+            let default_dst = format!("{}/.index/agents.art", memory_root());
+            a.start_input(Input::MigrateDst, default_dst);
+        }
+        Input::MigrateDst => {
+            let dst = expand(v.trim());
+            if dst.is_empty() {
+                a.status = "migration cancelled: empty destination path".into();
+                return;
+            }
+            let src = std::mem::take(&mut a.migrate_src);
+            a.trigger_migrate(src, dst);
+        }
+        Input::ConfigVal(idx) => {
+            match apply_field_text(&mut a.config, idx, &v) {
+                Ok(()) => {
+                    let meta = &CONFIG_FIELDS[idx.min(CONFIG_FIELD_COUNT - 1)];
+                    a.status = format!(
+                        "{} = {} (press s to save & apply)",
+                        meta.key,
+                        format_field(&a.config, idx)
+                    );
+                }
+                Err(e) => a.status = format!("config: {e}"),
             }
         }
         Input::None => {}
@@ -2229,7 +3363,7 @@ fn sessions_key(a: &mut App, k: Key) {
             move_sel(&mut a.turn_state, len_t, d);
         } else {
             move_sel(&mut a.sess_state, len_s, d);
-            a.load_turns(true); /* the preview follows the selection */
+            a.load_turns(true);
         }
         return;
     }
@@ -2264,7 +3398,7 @@ fn sessions_key(a: &mut App, k: Key) {
     }
 }
 
-fn search_key(a: &mut App, k: Key) {
+fn recall_key(a: &mut App, k: Key) {
     let len = a.results.len();
     if let Some(d) = step_of(k) {
         move_sel(&mut a.res_state, len, d);
@@ -2275,6 +3409,7 @@ fn search_key(a: &mut App, k: Key) {
             let q = a.query.clone();
             a.start_input(Input::Query, q);
         }
+        Key::Char('E') => a.trigger_explain(),
         Key::Char('o') => {
             a.sort_new = !a.sort_new;
             a.run_search();
@@ -2295,6 +3430,24 @@ fn search_key(a: &mut App, k: Key) {
             };
             a.run_search();
         }
+        Key::Char('t') => {
+            a.time_range = a.time_range.next();
+            a.status = format!("time filter: {}", a.time_range.label());
+            if !a.query.trim().is_empty() {
+                a.run_search();
+            }
+        }
+        Key::Char('c') => {
+            let idx = CROSS_HARNESS_VALS
+                .iter()
+                .position(|&v| v == a.cross_harness)
+                .unwrap_or(0);
+            a.cross_harness = CROSS_HARNESS_VALS[(idx + 1) % CROSS_HARNESS_VALS.len()].to_string();
+            a.status = format!("cross-harness recall: {}", a.cross_harness);
+            if !a.query.trim().is_empty() {
+                a.run_search();
+            }
+        }
         Key::Enter => {
             if let Some(id) = a.res_state.selected().and_then(|i| a.results.get(i)).map(|r| r.hit.id) {
                 a.open_detail(id);
@@ -2314,14 +3467,13 @@ fn memories_key(a: &mut App, k: Key) {
     if let Some(d) = step_of(k) {
         if a.mems_focus {
             move_sel(&mut a.mem_state, len_m, d);
-            /* reaching the end loads the next page */
             if a.mem_state.selected().is_some_and(|i| i + 1 >= a.mems.len()) && !a.mems_done {
                 a.load_mems(false);
             }
         } else {
             move_sel(&mut a.ns_state, len_n, d);
             a.clear_mems();
-            a.load_mems(true); /* the preview follows the selection */
+            a.load_mems(true);
         }
         return;
     }
@@ -2359,55 +3511,86 @@ fn memories_key(a: &mut App, k: Key) {
     }
 }
 
-fn embedding_key(a: &mut App, k: Key) {
+fn engine_key(a: &mut App, k: Key) {
     match k {
-        Key::Char('b') => {
-            a.trigger_build();
-        }
-        Key::Char('u') => {
-            a.embed_new("embedding pass".into());
+        Key::Char('B') | Key::Char('b') => a.trigger_build(),
+        Key::Char('U') | Key::Char('u') => {
+            a.embed_new("embedding fold-in pass".into());
             a.reload_ns();
             a.reload_snap();
         }
-        Key::Char('p') => {
+        Key::Char('L') | Key::Char('l') => a.trigger_lex_rebuild(),
+        Key::Char('P') | Key::Char('p') => {
             let p = a.st.port();
             a.start_input(Input::Port, p);
         }
+        Key::Char('T') | Key::Char('t') => a.trigger_artichoke_bench(),
         _ => {}
     }
 }
 
 fn store_key(a: &mut App, k: Key) {
-    let len = a.harnesses.len();
-    if let Some(d) = step_of(k) {
-        move_sel(&mut a.harness_state, len, d);
-        return;
-    }
-    if let Key::Char('V') | Key::Char('v') = k {
-        a.trigger_verify_store();
-        return;
-    }
-    if let Key::Char('P') | Key::Char('p') = k {
-        if let Some(h) = a.harness_state.selected().and_then(|i| a.harnesses.get(i)).cloned() {
-            let on = !a.st.paused(&h);
-            a.status = match a.st.set_paused(&h, on) {
-                Ok(()) => format!("{h}: logging {}", if on { "paused" } else { "active" }),
-                Err(e) => format!("pause: {e}"),
-            };
-            a.reload_snap();
+    match k {
+        Key::Char('V') | Key::Char('v') => a.trigger_verify_store(),
+        Key::Char('W') | Key::Char('w') => a.trigger_mirror_rebuild(),
+        Key::Char('D') | Key::Char('d') => a.trigger_doctor(),
+        Key::Char('M') | Key::Char('m') => {
+            let pre = a.snap.legacy_sqlite.clone().unwrap_or_default();
+            a.start_input(Input::MigrateSrc, pre);
         }
+        _ => {}
     }
 }
 
 fn backup_key(a: &mut App, k: Key) {
     let len = a.backups.len();
-    if let Some(d) = step_of(k) {
+    let nav = match k {
+        Key::Down => Some(1),
+        Key::Up => Some(-1),
+        Key::PgDn => Some(20),
+        Key::PgUp => Some(-20),
+        Key::Home => Some(i64::MIN / 2),
+        Key::End => Some(i64::MAX / 2),
+        _ => None,
+    };
+    if let Some(d) = nav {
         move_sel(&mut a.backup_state, len, d);
         return;
     }
     match k {
-        Key::Char('B') | Key::Char('b') => a.trigger_backup(),
+        Key::Char('B') => a.trigger_backup(),
+        Key::Char('b') => a.trigger_encrypted_local_backup(),
         Key::Char('V') | Key::Char('v') => a.trigger_verify_backup(),
+        Key::Char('g') | Key::Char('G') => {
+            let repo = a.config.github_repo.trim().to_string();
+            if repo.is_empty() {
+                a.start_input(Input::GithubBackup, String::new());
+            } else {
+                a.trigger_github_backup(repo);
+            }
+        }
+        Key::Char('s') | Key::Char('S') => {
+            let repo = a.config.github_repo.trim().to_string();
+            if repo.is_empty() {
+                a.start_input(Input::GithubSync, String::new());
+            } else {
+                a.trigger_github_sync(repo);
+            }
+        }
+        Key::Char('e') | Key::Char('E') => {
+            a.start_input(Input::ExportSpec, "jsonl enc".into());
+        }
+        Key::Char('k') | Key::Char('K') => a.trigger_pq_keygen(),
+        Key::Char('c') | Key::Char('C') => a.cycle_backup_schedule(),
+        Key::Char('r') => {
+            let pre = a
+                .backup_state
+                .selected()
+                .and_then(|i| a.backups.get(i))
+                .map(|b| b.path.clone())
+                .unwrap_or_default();
+            a.start_input(Input::Restore, pre);
+        }
         Key::Char('M') | Key::Char('m') => {
             let pre = a
                 .backup_state
@@ -2422,8 +3605,108 @@ fn backup_key(a: &mut App, k: Key) {
     }
 }
 
-/// a key name of a script line: one character, or Enter Esc Tab BackTab Backspace Delete Up
-/// Down Left Right PgUp PgDn Home End CtrlC CtrlU CtrlW
+fn harnesses_key(a: &mut App, k: Key) {
+    let len = a.harness_probes.len();
+    if let Some(d) = step_of(k) {
+        move_sel(&mut a.harness_probe_state, len, d);
+        return;
+    }
+    match k {
+        Key::Enter | Key::Char('w') | Key::Char('W') => {
+            if let Some(h) = a.harness_probe_state.selected().and_then(|i| a.harness_probes.get(i)) {
+                let arg = h.setup_arg;
+                a.trigger_setup_harness(arg);
+            }
+        }
+        Key::Char('a') | Key::Char('A') => a.trigger_setup_harness("all"),
+        Key::Char('p') | Key::Char('P') => {
+            if let Some(h) = a
+                .harness_probe_state
+                .selected()
+                .and_then(|i| a.harness_probes.get(i))
+                .cloned()
+            {
+                let on = !h.paused;
+                let res = Store::cli_pause(&a.st.path, h.name, on)
+                    .map(|_| ())
+                    .or_else(|_| a.st.set_paused(h.name, on));
+                a.status = match res {
+                    Ok(()) => format!("{}: logging {}", h.name, if on { "PAUSED" } else { "ACTIVE" }),
+                    Err(e) => format!("pause {}: {e}", h.name),
+                };
+                a.reload_harness_probes();
+                a.reload_snap();
+            }
+        }
+        Key::Char('d') | Key::Char('D') => a.trigger_doctor(),
+        _ => {}
+    }
+}
+
+fn config_key(a: &mut App, k: Key) {
+    if let Some(d) = step_of(k) {
+        move_sel(&mut a.config_state, CONFIG_FIELD_COUNT, d);
+        return;
+    }
+    let idx = a.config_state.selected().unwrap_or(0).min(CONFIG_FIELD_COUNT - 1);
+    match k {
+        Key::Left | Key::Char('-') => {
+            if is_text_field(idx) {
+                let cur = raw_value_for_edit(&a.config, idx);
+                a.start_input(Input::ConfigVal(idx), cur);
+            } else {
+                step_field(&mut a.config, idx, -1);
+                a.status = format!(
+                    "{} = {} (press s to save & apply)",
+                    CONFIG_FIELDS[idx].key,
+                    format_field(&a.config, idx)
+                );
+            }
+        }
+        Key::Right | Key::Char('+') | Key::Char('=') => {
+            if is_text_field(idx) {
+                let cur = raw_value_for_edit(&a.config, idx);
+                a.start_input(Input::ConfigVal(idx), cur);
+            } else {
+                step_field(&mut a.config, idx, 1);
+                a.status = format!(
+                    "{} = {} (press s to save & apply)",
+                    CONFIG_FIELDS[idx].key,
+                    format_field(&a.config, idx)
+                );
+            }
+        }
+        Key::Enter => {
+            if is_toggle_or_enum(idx) {
+                step_field(&mut a.config, idx, 1);
+                a.status = format!(
+                    "{} = {} (press s to save & apply)",
+                    CONFIG_FIELDS[idx].key,
+                    format_field(&a.config, idx)
+                );
+            } else {
+                let cur = raw_value_for_edit(&a.config, idx);
+                a.start_input(Input::ConfigVal(idx), cur);
+            }
+        }
+        Key::Char('a') | Key::Char('A') => {
+            let (r, e) = Store::auto_threads();
+            a.config.threads = r;
+            a.config.embed_threads = e;
+            a.status = format!(
+                "applied auto-threads: recall={r}, embed={e} (press s to save & apply)"
+            );
+        }
+        Key::Char('r') => {
+            a.config = Store::default_config();
+            a.status = "reset all 17 fields to defaults (press s to save & apply)".into();
+        }
+        Key::Char('s') | Key::Char('S') => a.save_config_live(),
+        _ => {}
+    }
+}
+
+/// a key name of a script line
 fn key_name(s: &str) -> Option<Key> {
     let mut it = s.chars();
     if let (Some(c), None) = (it.next(), it.next()) {
@@ -2458,11 +3741,7 @@ fn hex_bytes(s: &str) -> Option<Vec<u8>> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
 }
 
-/// headless run of a key script (tests, reproducible bug reports): every line is a key name,
-/// `Text:...` (typed characters), `Bytes:HEX` (raw terminal input through the decoder),
-/// `Sync` (one live-update poll, as the interactive loop makes every 200 ms), `Exec:CMD`
-/// (sh -c CMD, e.g. another process writing to the store), `Snap:NAME` (the screen to
-/// DIR/NAME.txt) or a comment (#). Durations print as # so snapshots are exact.
+/// headless run of a key script (tests, reproducible bug reports)
 fn run_script(mut app: App, script: &str, dir: &str, w: u16, h: u16) -> Result<usize, String> {
     DETERMINISTIC.store(true, std::sync::atomic::Ordering::Relaxed);
     let text = std::fs::read_to_string(script).map_err(|e| format!("{script}: {e}"))?;
@@ -2517,8 +3796,9 @@ fn run_script(mut app: App, script: &str, dir: &str, w: u16, h: u16) -> Result<u
 
 fn usage() {
     println!(
-        "usage: xksm-tui [STORE]   (default: $XKSM_STORE, else ~/XKS-memories/.index/agents.xksm); press ? inside for keys\n       \
+        "usage: xksm-tui [STORE]   (default: $XKSM_STORE, else ~/XKS-memories/.index/agents.art); press ? inside for keys\n       \
          xksm-tui --version | -V\n       \
+         xksm-tui --dump-tab <name|1..8> [--size WxH] [STORE]   render one tab headlessly to stdout\n       \
          xksm-tui --script FILE --snapshot DIR [--size WxH] [STORE]   headless run of a key script (tests)"
     );
 }
@@ -2536,7 +3816,8 @@ fn ensure_store_parent(path: &str) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (mut path, mut script, mut snapdir, mut size) = (None, None, None, (200u16, 50u16));
+    let (mut path, mut script, mut snapdir, mut dump_tab, mut size) =
+        (None, None, None, None, (200u16, 50u16));
     let mut i = 0;
     let mut end_opts = false;
     while i < args.len() {
@@ -2560,7 +3841,7 @@ fn main() {
             "--" => {
                 end_opts = true;
             }
-            "--script" | "--snapshot" | "--size" => {
+            "--script" | "--snapshot" | "--size" | "--dump-tab" => {
                 let Some(v) = val else {
                     eprintln!("xksm-tui: {a} needs a value");
                     std::process::exit(2);
@@ -2568,6 +3849,7 @@ fn main() {
                 match a {
                     "--script" => script = Some(v),
                     "--snapshot" => snapdir = Some(v),
+                    "--dump-tab" => dump_tab = Some(v),
                     _ => {
                         let wh: Vec<u16> = v.split('x').filter_map(|t| t.parse().ok()).collect();
                         if wh.len() != 2 || wh[0] < 20 || wh[1] < 6 {
@@ -2589,7 +3871,7 @@ fn main() {
         }
         i += 1;
     }
-    let path = path.unwrap_or_else(default_store);
+    let path = path.unwrap_or_else(default_store_path);
     ensure_store_parent(&path);
     let st = match Store::open(&path) {
         Ok(s) => s,
@@ -2599,6 +3881,21 @@ fn main() {
         }
     };
     let mut app = App::new(st);
+    if let Some(tab_arg) = dump_tab {
+        let Some(tab) = parse_tab_name(&tab_arg) else {
+            eprintln!(
+                "xksm-tui: unknown tab `{tab_arg}` (use 1..8 or sessions|recall|search|memories|engine|embedding|store|backup|harnesses|config)"
+            );
+            std::process::exit(2);
+        };
+        DETERMINISTIC.store(true, std::sync::atomic::Ordering::Relaxed);
+        app.tab = tab;
+        let mut scr = Screen::headless(size.0, size.1);
+        draw(&mut scr, &mut app);
+        scr.flush();
+        print!("{}", scr.dump());
+        return;
+    }
     if let Some(sc) = script {
         let dir = snapdir.unwrap_or_else(|| ".".into());
         match run_script(app, &sc, &dir, size.0, size.1) {
@@ -2629,7 +3926,7 @@ fn main() {
             dirty = true;
         }
         if app.sync(false) {
-            dirty = true; /* an agent, a note or another process changed the store */
+            dirty = true;
         }
         if scr.resize() {
             dirty = true;
@@ -2640,7 +3937,6 @@ fn main() {
             dirty = false;
         }
         let Some(keys) = reader.read_keys(POLL_MS) else {
-            /* clean exit on stdin EOF / POLLHUP (never busy-spin) */
             break;
         };
         for k in keys {
@@ -2668,7 +3964,6 @@ mod tests {
 
     #[test]
     fn ctrl_w_multibyte_utf8_whitespace() {
-        /* U+00A0 (NBSP, 2 bytes) and U+3000 (ideographic space, 3 bytes) must not panic */
         let mut s = "alpha\u{00a0}beta\u{3000}gamma\u{3000}".to_string();
         let mut cur = s.len();
         delete_prev_word(&mut s, &mut cur);
@@ -2681,7 +3976,6 @@ mod tests {
         assert_eq!(s, "");
         assert_eq!(cur, 0);
 
-        /* mid-string deletion preserves suffix */
         let mut m = "one\u{3000}two three".to_string();
         let mut mc = "one\u{3000}two".len();
         delete_prev_word(&mut m, &mut mc);
@@ -2715,8 +4009,29 @@ mod tests {
         draw_help(&mut scr);
         let d = scr.dump();
         let lines: Vec<&str> = d.lines().take(20).collect();
-        /* top and bottom box borders must remain intact inside 80x20 */
         assert!(lines[1].contains('┌') && lines[1].contains('┐'), "top border damaged: {:?}", lines[1]);
         assert!(lines[18].contains('└') && lines[18].contains('┘'), "bottom border damaged: {:?}", lines[18]);
+    }
+
+    #[test]
+    fn parse_tab_names_supports_old_and_new() {
+        assert_eq!(parse_tab_name("sessions"), Some(Tab::Sessions));
+        assert_eq!(parse_tab_name("search"), Some(Tab::Recall));
+        assert_eq!(parse_tab_name("recall"), Some(Tab::Recall));
+        assert_eq!(parse_tab_name("memories"), Some(Tab::Memories));
+        assert_eq!(parse_tab_name("embedding"), Some(Tab::Engine));
+        assert_eq!(parse_tab_name("engine"), Some(Tab::Engine));
+        assert_eq!(parse_tab_name("store"), Some(Tab::Store));
+        assert_eq!(parse_tab_name("backup"), Some(Tab::Backup));
+        assert_eq!(parse_tab_name("harnesses"), Some(Tab::Harnesses));
+        assert_eq!(parse_tab_name("config"), Some(Tab::Config));
+        assert_eq!(parse_tab_name("8"), Some(Tab::Config));
+        assert_eq!(parse_tab_name("bogus"), None);
+    }
+
+    #[test]
+    fn eight_tab_header_fits_80_columns() {
+        let compact_len: usize = TAB_NAMES.iter().map(|s| s.len()).sum::<usize>() + (TAB_NAMES.len() - 1);
+        assert!(compact_len <= 78, "8-tab compact header {compact_len} exceeds 80-col inner width 78");
     }
 }

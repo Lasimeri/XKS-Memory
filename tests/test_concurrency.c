@@ -12,14 +12,7 @@
 
 static void cleanup_db(const char *path)
 {
-    char p[512];
-    remove(path);
-    snprintf(p, sizeof p, "%s-wal", path);
-    remove(p);
-    snprintf(p, sizeof p, "%s-shm", path);
-    remove(p);
-    snprintf(p, sizeof p, "%s.ptgt", path);
-    remove(p);
+    test_remove_db(path);
 }
 
 typedef struct open_race_arg {

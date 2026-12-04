@@ -3,23 +3,15 @@
  * errors with line and column, all-or-nothing failure, long-record splitting, dedup, and
  * random mutations of valid inputs (never a crash, never a partial import).
  * argv[1] = scratch database path. */
+#define _POSIX_C_SOURCE 200809L
+#include "../src/artichoke/artichoke_internal.h"
 #include "test.h"
 
-#include <sqlite3.h>
 #include <stdlib.h>
 #include <string.h>
 
-static void remove_db(const char *p)
-{
-    char buf[1024];
-    remove(p);
-    snprintf(buf, sizeof buf, "%s-wal", p);
-    remove(buf);
-    snprintf(buf, sizeof buf, "%s-shm", p);
-    remove(buf);
-}
+static void remove_db(const char *p) { test_remove_db(p); }
 
-/* memories of source sid, in id order: text, and the source bytes of its provenance */
 typedef struct row {
     char text[2048];
     char raw[2048];
@@ -27,41 +19,68 @@ typedef struct row {
 
 static int rows_of(const char *db_path, long long sid, row *out, int max)
 {
-    sqlite3 *db = NULL;
-    sqlite3_stmt *st = NULL;
+    art_db *db = NULL;
+    if (art_open(db_path, 1, &db) != XKSM_OK) {
+        art_close(db);
+        return 0;
+    }
+    void *body = NULL;
+    size_t blen = 0;
+    int hb = 0;
+    (void)art_source_body(db, sid, &body, &blen, &hb, NULL);
     int n = 0;
-    if (sqlite3_open(db_path, &db) == SQLITE_OK &&
-        sqlite3_prepare_v2(db,
-                           "SELECT m.text, substr(s.body, m.source_off + 1, m.source_len) "
-                           "FROM memory m JOIN source s ON s.id = m.source_id "
-                           "WHERE m.source_id = ?1 ORDER BY m.id",
-                           -1, &st, NULL) == SQLITE_OK &&
-        sqlite3_bind_int64(st, 1, sid) == SQLITE_OK)
-        while (n < max && sqlite3_step(st) == SQLITE_ROW) {
-            snprintf(out[n].text, sizeof out[n].text, "%s", (const char *)sqlite3_column_text(st, 0));
-            int rl = sqlite3_column_bytes(st, 1);
-            const void *rb = sqlite3_column_blob(st, 1);
-            if (rl >= (int)sizeof out[n].raw)
-                rl = (int)sizeof out[n].raw - 1;
-            memcpy(out[n].raw, rb ? rb : "", (size_t)rl);
+    uint64_t slots = art_memory_slot_count(db);
+    const art_meta_ext *me = (const art_meta_ext *)db->meta_ext.ptr;
+    for (uint64_t s = 0; s < slots && n < max; ++s) {
+        art_meta_hot mh;
+        const char *txt = NULL;
+        size_t tl = 0;
+        if (!art_memory_slot_view(db, s, 0, &mh, &txt, &tl) || mh.source_id != sid)
+            continue;
+        snprintf(out[n].text, sizeof out[n].text, "%.*s", (int)tl, txt);
+        out[n].raw[0] = 0;
+        if (body && me && me[s].source_off >= 0 && me[s].source_len >= 0 &&
+            (uint64_t)(me[s].source_off + me[s].source_len) <= blen) {
+            size_t rl = (size_t)me[s].source_len;
+            if (rl >= sizeof out[n].raw)
+                rl = sizeof out[n].raw - 1;
+            memcpy(out[n].raw, (const char *)body + me[s].source_off, rl);
             out[n].raw[rl] = 0;
-            ++n;
         }
-    sqlite3_finalize(st);
-    sqlite3_close(db);
+        ++n;
+    }
+    free(body);
+    art_close(db);
     return n;
 }
 
 static long long count(const char *db_path, const char *sql)
 {
-    sqlite3 *db = NULL;
-    sqlite3_stmt *st = NULL;
-    long long v = -1;
-    if (sqlite3_open(db_path, &db) == SQLITE_OK &&
-        sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW)
-        v = sqlite3_column_int64(st, 0);
-    sqlite3_finalize(st);
-    sqlite3_close(db);
+    art_db *db = NULL;
+    if (art_open(db_path, 1, &db) != XKSM_OK) {
+        art_close(db);
+        return -1;
+    }
+    long long v = 0;
+    if (strstr(sql, "FROM source WHERE kind = '")) {
+        const char *k0 = strstr(sql, "kind = '") + 8;
+        const char *k1 = strchr(k0, '\'');
+        size_t kl = k1 ? (size_t)(k1 - k0) : 0;
+        const art_source_rec *sr = (const art_source_rec *)db->sources.ptr;
+        const char *mp = (const char *)db->src_meta.ptr;
+        for (uint64_t s = 0; sr && mp && s < db->sb.src_slot_count; ++s) {
+            if (sr[s].id != 0 && sr[s].kind_len == kl &&
+                memcmp(mp + sr[s].kind_off, k0, kl) == 0)
+                ++v;
+        }
+    } else if (strstr(sql, "FROM source")) {
+        art_engine_stats es;
+        art_get_stats(db, &es);
+        v = (long long)es.sources_count;
+    } else {
+        v = (long long)art_memory_count(db, NULL);
+    }
+    art_close(db);
     return v;
 }
 

@@ -198,6 +198,51 @@ pub struct xksm_backup_report {
     pub sha3_512: [u8; 64],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct xksm_config {
+    pub turn_recall_min: c_int,
+    pub turn_recall_max: c_int,
+    pub turn_recall_k: c_int,
+    pub turn_recall_budget: c_int,
+    pub turn_recall_floor: f64,
+    pub turn_recall_cooldown: c_int,
+    pub max_per_session: c_int,
+    pub mmr_max_cos: f64,
+    pub recency_days: f64,
+    pub cross_harness: [c_char; 16],
+    pub recall_code: c_int,
+    pub threads: c_int,
+    pub embed_threads: c_int,
+    pub cache_percent: c_int,
+    pub auto_rebuild_threshold: c_int,
+    pub github_repo: [c_char; 256],
+    pub backup_schedule: [c_char; 32],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct xksm_engine_info {
+    pub generation: u64,
+    pub memories_active: u64,
+    pub memories_slots: u64,
+    pub sources_count: u64,
+    pub vec_count: u64,
+    pub vec_dim: u32,
+    pub vec_stride_u16: u32,
+    pub vec_slab_bytes: u64,
+    pub meta_hot_bytes: u64,
+    pub text_slab_bytes: u64,
+    pub vocab_words: u64,
+    pub vocab_bytes: u64,
+    pub lex_bytes: u64,
+    pub lex_indexed_slots: u64,
+    pub lex_tail_slots: u64,
+    pub total_disk_bytes: u64,
+    pub engine: [c_char; 32],
+    pub simd: [c_char; 32],
+}
+
 extern "C" {
     pub fn xksm_open(path: *const c_char, out: *mut *mut xksm) -> xksm_status;
     pub fn xksm_close(db: *mut xksm);
@@ -205,6 +250,11 @@ extern "C" {
     pub fn xksm_schema_version(db: *const xksm) -> c_int;
     pub fn xksm_version() -> *const c_char;
     pub fn xksm_simd_name() -> *const c_char;
+    pub fn xksm_set_threads(db: *mut xksm, threads: c_int) -> c_int;
+    pub fn xksm_get_threads(db: *const xksm) -> c_int;
+    pub fn xksm_set_embed_threads(db: *mut xksm, threads: c_int) -> c_int;
+    pub fn xksm_get_embed_threads(db: *const xksm) -> c_int;
+    pub fn xksm_cache_set_percent(db: *mut xksm, percent: c_int) -> c_int;
     pub fn xksm_memory_get(db: *mut xksm, id: i64, out: *mut xksm_memory) -> xksm_status;
     pub fn xksm_memory_free(m: *mut xksm_memory);
     pub fn xksm_memory_delete(db: *mut xksm, id: i64) -> xksm_status;
@@ -294,9 +344,16 @@ extern "C" {
         result: *mut xksm_import_result,
     ) -> xksm_status;
     pub fn xksm_memory_count(db: *mut xksm, ns: *const c_char) -> i64;
+    pub fn xksm_mirror_rebuild(
+        db: *mut xksm,
+        root: *const c_char,
+        written: *mut usize,
+    ) -> xksm_status;
     pub fn xksm_mirror_prune(db: *mut xksm, source: i64) -> xksm_status;
     pub fn xksm_change_counter(db: *mut xksm) -> i64;
     pub fn xksm_sha256_digest(data: *const u8, n: usize, out: *mut u8);
+    pub fn xksm_sha3_512_digest(data: *const u8, n: usize, out: *mut u8);
+    pub fn xksm_mlkem1024_keygen(ek: *mut u8, dk: *mut u8) -> xksm_status;
     pub fn xksm_source_sha256(
         db: *mut xksm,
         source: i64,
@@ -328,6 +385,14 @@ extern "C" {
         ids: *mut *mut i64,
         count: *mut usize,
     ) -> xksm_status;
+    pub fn xksm_auto_threads(recall_out: *mut c_int, embed_out: *mut c_int);
+    pub fn xksm_config_defaults(cfg: *mut xksm_config);
+    pub fn xksm_config_path(buf: *mut c_char, cap: usize) -> xksm_status;
+    pub fn xksm_config_load(cfg: *mut xksm_config) -> xksm_status;
+    pub fn xksm_config_load_file(cfg: *mut xksm_config) -> xksm_status;
+    pub fn xksm_config_save(cfg: *const xksm_config) -> xksm_status;
+    pub fn xksm_engine_stats(db: *mut xksm, out: *mut xksm_engine_info) -> xksm_status;
+    pub fn xksm_lex_rebuild(db: *mut xksm) -> xksm_status;
     pub fn free(p: *mut std::ffi::c_void);
 }
 
@@ -345,5 +410,34 @@ mod tests {
         assert_eq!(XKSM_ENOTFOUND, 5);
         assert_eq!(XKSM_EXISTS, 6);
         assert_eq!(XKSM_ECORRUPT, 7);
+    }
+
+    #[test]
+    fn config_defaults_and_auto_threads_abi() {
+        let mut r: c_int = 0;
+        let mut e: c_int = 0;
+        unsafe { xksm_auto_threads(&mut r, &mut e) };
+        assert!((1..=64).contains(&r), "recall threads out of range: {r}");
+        assert!((1..=128).contains(&e), "embed threads out of range: {e}");
+        assert!(e >= r);
+
+        let mut cfg: xksm_config = unsafe { std::mem::zeroed() };
+        unsafe { xksm_config_defaults(&mut cfg) };
+        assert!((1..=20).contains(&cfg.turn_recall_min));
+        assert!((1..=32).contains(&cfg.turn_recall_max));
+        assert!(cfg.turn_recall_budget >= 400);
+        assert!(cfg.cache_percent >= 5 && cfg.cache_percent <= 50);
+        assert!(cfg.auto_rebuild_threshold >= 50);
+        assert_eq!(cfg.recall_code, 1);
+        assert_eq!(cfg.threads, r);
+        assert_eq!(cfg.embed_threads, e);
+    }
+
+    #[test]
+    fn sha3_512_empty_vector() {
+        let mut out = [0u8; 64];
+        unsafe { xksm_sha3_512_digest(std::ptr::null(), 0, out.as_mut_ptr()) };
+        // FIPS 202 SHA3-512("") starts with a69f73cca23a9ac5
+        assert_eq!(&out[..8], &[0xa6, 0x9f, 0x73, 0xcc, 0xa2, 0x3a, 0x9a, 0xc5]);
     }
 }

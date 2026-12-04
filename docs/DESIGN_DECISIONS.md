@@ -4,19 +4,24 @@ Each entry: source, concept, adaptation, implementation, limitations, alternativ
 "Historical" marks a concept documented in S1/S2; everything else is a modern engineering
 choice.
 
-## D1. SQLite is the authoritative store
+## D1. SQLite is the authoritative store (superseded in v0.6.0 by D34 Artichoke)
 
-- Source: S3. Modern.
-- Implementation: one database file per memory store, WAL journal, every mutation in a
+- Source: S3. Modern. Historical design for `v0.1.0`-`v0.5.0`; replaced in `v0.6.0` by
+  **Artichoke** (D34), removing `libsqlite3` completely from runtime `libxksm`, `xksm`, and
+  `xksm-tui` (only standalone `artichoke` links `libsqlite3` read-only for lossless migration).
+- Implementation (historical): one database file per memory store, WAL journal, every mutation in a
   transaction, `PRAGMA user_version` for the schema version, ordered migrations in C.
 - Limitations: one writer at a time; large vector data is kept outside it (D3).
-- Alternatives: custom log-structured store (more code, no gain at this scale), LMDB (no
-  full-text search).
-- Reason: transactional, portable, public domain, FTS5 built in.
+- Alternatives: custom log-structured store (later adopted as Artichoke in D34 once vector +
+  BM25 + hook latency bottlenecks were measured on 96,910+ real memories), LMDB (no full-text
+  search).
+- Reason: transactional, portable, public domain, FTS5 built in for phases 1-16.
 
-## D2. Lexical retrieval with FTS5 external content
+## D2. Lexical retrieval with FTS5 external content (superseded in v0.6.0 by D34 `lex.inv`)
 
-- Source: S4. Modern.
+- Source: S4. Modern. Historical design for `v0.1.0`-`v0.5.0`; replaced in `v0.6.0` by native
+  on-disk Okapi BM25 `lex.inv` (D34: `1.022 ms/query` vs `5.842 ms/query` FTS5, `5.7x` faster,
+  `94.0%` top-10 overlap, exact `unicode61`+`_` tokenizer parity).
 - Implementation: `memory_fts` is an external-content FTS5 table over `memory.text`, kept in
   sync by triggers, tokenizer `unicode61` with `_` as a token character, ranked by `bm25()`.
   The query layer quotes non-bareword identifiers.
@@ -383,7 +388,7 @@ choice.
   write (tmux 200x50, a 4,141-turn session open); idle CPU 0 ticks in 10 s, 10 writes in 10 s
   cost 1 tick (10 ms); the PostToolUse hook imported 600,700 transcript bytes (88 memories)
   in 0.08 s wall, and returns in under 0.01 s with nothing new.
-- Verification: `tests/tui_golden.sh` (ctest `tui_golden`) runs a headless key script against
+- Verification: `tests/xksm-tui.sh` (ctest `xksm-tui`) runs a headless key script against
   a fixture store, with another process writing a turn into the open session, and compares 19
   screens (text and styled runs) byte for byte, in a UTF-8 and in the C locale (37 compared).
 
@@ -439,3 +444,85 @@ choice.
   installs AGY atomically with `--strict` validation, non-clobberingly merges `omp`
   `mcp.json`, makes Claude Code `PreCompact` synchronous, and supports `--uninstall` without
   ever touching `~/XKS-memories`.
+
+## D34. Artichoke zero-SQLite on-disk vectorized semantic database (`v0.6.0`)
+
+- **Supersedes:** D1 (SQLite store), D2 (FTS5), D17 (SQLite `memory_vec` BLOBs), D25 (separate
+  `.vidx-*`/`.svoc` sidecars), and D31 SQLite `PRAGMA data_version` polling.
+- **Problem:** Even with `.vidx` and `.svoc` mmap workarounds, SQLite imposed B-tree overhead,
+  WAL/FTS5 bloat (`426.41 MiB` for `96,910` memories), `5.842 ms/query` FTS5 latency,
+  `libsqlite3` runtime coupling (requiring SQLite amalgamation for static `musl` builds and
+  blocking Debian 12 / Ubuntu 22.04 stock packages), and syscall polling for cross-process live
+  updates.
+- **Implementation (`src/artichoke/`):**
+  - Directory store (`~/XKS-memories/.index/agents.art/`):
+    - `super.0` / `super.1`: double-buffered 4 KiB MVCC ping-pong superblocks authenticated by
+      FIPS 202 `SHA3-512` (zero-syscall cross-process generation monitoring via `mmap`;
+      automatic torn-write rollback).
+    - `meta_hot.idx`: 64-byte exact cache-line per-memory hot record (`id`, `ns_id`,
+      `category`, `state`, `pinned`, `has_vec`, `text_off`, `text_len`, `importance`,
+      timestamps, `source_id`).
+    - `meta_ext.idx`: 16-byte cold source byte-range array (`source_off`, `source_len`).
+    - `hashes.idx`: 96-byte cryptographic digest array (`SHA-256[32] || SHA3-512[64]`).
+    - `vectors.f16` (+ `vec_<id>.f16`): 64-byte cache-line-aligned dense IEEE-754 F16 slabs.
+    - `text.slab`: append-only UTF-8 memory texts with true physical zero-overwrite
+      secure-delete on `forget`/`delete`.
+    - `sources.idx`, `sources.slab`, `source_meta.slab`: immutable source evidence records and
+      bodies.
+    - `vocab.f16`: zero-copy `mmap` open-addressed F16 semantic vocabulary hash table + PC1 +
+      SIF parameters.
+    - `lex.inv`: native on-disk Okapi BM25 inverted index (`unicode61`+`_` tokenizer,
+      lexicographically sorted dictionary, delta-varint `(slot, tf)` postings, binary-searched
+      `term*` prefix expansion, live delta tail for O(1) instant inserts,
+      `MATCH_ANY`/`MATCH_ALL`/`MATCH_RAW` with `AND`/`OR`/`NOT`/phrases/parens, 16-token
+      `[bracket]` snippets).
+    - `ns.tbl`, `models.tbl`, `sessions.idx`, `kv.bin`, `events.log`, `lock` (`flock` writer
+      serialization; readers are lock-free MVCC).
+  - **4-tier runtime F16 VEX SIMD dispatch (`artichoke_simd.c`):** `avx2+fma+f16c` (256-bit
+    VEX `vcvtph2ps` + 4-way unrolled `vfmadd231ps` + 4-row simultaneous `art_dot4_f16_f32` +
+    software prefetch) -> `sse3+f16c` -> `sse3` -> portable C17 `scalar`.
+  - **Zero SQLite at runtime:** `libxksm.a`, `xksm`, and `xksm-tui` are `ldd`-clean of
+    `libsqlite3`. Only standalone `artichoke` (`tools/artichoke_port.c`: `port`,
+    `verify-parity`, `inspect`, `bench`) links `libsqlite3`, opened strictly read-only.
+- **Measured ground truth (Ryzen 7 5800X, `96,910` real memories / `96,893` active 128-dim
+  vectors):**
+  - Disk footprint: `330.23 MiB` vs `426.41 MiB` SQLite (`-22.6%`).
+  - L3 working set: `24.22 MiB` (`vectors.f16`) + `6.05 MiB` (`meta_hot.idx`) = `30.27 MiB`
+    (fits inside Ryzen 7 5800X `32 MiB` L3 cache).
+  - Vector scan throughput: `0.442 ms/query` (`56.06 GFLOP/s`) on 4 threads; `1.500 ms/query`
+    (`16.53 GFLOP/s`) on 1 thread.
+  - F16 VEX vs F32 ground-truth parity (100 queries): `max |dcos| = 0.000189`, `Recall@10 =
+    0.9960`.
+  - Native Okapi BM25 (`lex.inv`): `1.022 ms/query` vs `5.842 ms/query` SQLite FTS5 (`5.7x`
+    faster), `94.0%` top-10 overlap.
+  - Lossless port: `7.12s` total (`lex.inv` built in `0.60s`), `0` mismatches across `96,910`
+    memories, `53,773` sources, `55,112` KV entries, `154` sessions.
+
+## D35. NSA CNSA 2.0 post-quantum crypto, `.art` archives, and `-keys` escrow (`v0.5.0`-`v0.6.0`)
+
+- **Crypto (`src/core/crypto.c`, zero external crypto libraries):** Pure C17 NIST FIPS 202
+  (`SHA3-256`, `SHA3-512`, `SHAKE128/256`, `HMAC/PBKDF2-HMAC-SHA3-512`), NIST SP 800-38D
+  (`AES-256-GCM` with runtime `AES-NI + PCLMULQDQ` / scalar fallback), and NIST FIPS 203
+  (`ML-KEM-1024` Category 5 KeyGen/Encaps/Decaps with constant-time implicit rejection) in the
+  chunked authenticated `XKSMENC2` container.
+- **Single-file `.art` snapshots (`ARTARC01`):** Consistent MVCC Artichoke snapshots serialize
+  to a single `.art` archive authenticated by a `SHA3-512` trailer, feeding seamlessly into
+  `xksm backup`, `xksm restore`, `xksm sync`, `xksm merge`, `xksm export --format
+  jsonl|md|tree|db --encrypt`, and `xksm backup --schedule hourly|daily|weekly|off`.
+- **Zero-password GitHub private escrow:** `xksm backup --github` encrypts by default and
+  provisions a separate strictly private `<owner>/<repo>-keys` repository, allowing full
+  recovery on a clean host via `gh auth login && xksm restore --github` with zero memorized
+  passphrases.
+
+## D36. Persistent `config.ini` and complete 8-tab self-sufficient Rust TUI (`v0.6.0`)
+
+- **Shared configuration (`src/core/config.c`):** `~/.config/xks-memory/config.ini` persists
+  all 16 tuning parameters (`turn_recall_min`, `turn_recall_max`, `turn_recall_k`,
+  `turn_recall_budget`, `turn_recall_floor`, `turn_recall_cooldown`, `max_per_session`,
+  `mmr_max_cos`, `recency_days`, `cross_harness`, `threads`, `embed_threads`, `cache_percent`,
+  `auto_rebuild_threshold`, `github_repo`, `backup_schedule`) across CLI, hooks, MCP, and TUI,
+  with environment variables overriding `config.ini`.
+- **8-tab Rust TUI (`tui/`, zero external crates, MSRV 1.75, zero SQLite linkage):** expanded
+  from 6 to 8 tabs so zero LLM setup or shell scripting is ever needed: `1 Sessions`,
+  `2 Recall & Explain`, `3 Memories`, `4 Semantic & Engine`, `5 Store & Migration`,
+  `6 Backup, CNSA 2.0 & Sync`, `7 Harnesses & Setup`, and `8 Config & Tuning`.

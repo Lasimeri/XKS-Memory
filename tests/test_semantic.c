@@ -8,12 +8,7 @@
 
 static void remove_db(const char *p)
 {
-    char buf[1024];
-    remove(p);
-    snprintf(buf, sizeof buf, "%s-wal", p);
-    remove(buf);
-    snprintf(buf, sizeof buf, "%s-shm", p);
-    remove(buf);
+    test_remove_db(p);
 }
 
 static uint64_t rng = 0x9e3779b97f4a7c15u;

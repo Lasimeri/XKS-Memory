@@ -107,7 +107,7 @@ XKSM_HOME="$work/restored-home" "$bin/xksm" verify
 if [ -x "$bin/xksm-tui" ]; then
     "$bin/xksm-tui" --version
     printf 'Snap:first\n' > "$work/tui.script"
-    (cd "$work" && "$bin/xksm-tui" --script tui.script --snapshot snap "$XKSM_HOME/.index/agents.xksm" > /dev/null)
+    (cd "$work" && "$bin/xksm-tui" --script tui.script --snapshot snap "$XKSM_HOME/.index/agents.art" > /dev/null)
     if ! grep -q 'placeholder release-check turn' "$work/snap/first.txt"; then
         echo "FAIL: xksm-tui snapshot did not show the turn" >&2
         exit 1
@@ -125,7 +125,7 @@ if [ -e "$bin/xksm" ] || [ -e "$work/prefix/share/xks-memory" ]; then
     echo "FAIL: uninstall left installed files behind" >&2
     exit 1
 fi
-if [ ! -f "$XKSM_HOME/.index/agents.xksm" ]; then
+if [ ! -d "$XKSM_HOME/.index/agents.art" ]; then
     echo "FAIL: uninstall removed memories in $XKSM_HOME" >&2
     exit 1
 fi

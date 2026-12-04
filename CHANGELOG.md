@@ -2,6 +2,87 @@
 
 ## Unreleased
 
+## 0.6.0 - 2026-12-04
+
+**Artichoke** zero-SQLite on-disk vectorized semantic database, 4-tier runtime F16 VEX SIMD
+dispatch, native on-disk Okapi BM25 inverted index (`lex.inv`), standalone `artichoke`
+migration & parity proof tool, single-file `.art` CNSA 2.0 snapshots, persistent `config.ini`,
+and the complete 8-tab self-sufficient Rust TUI (`xksm-tui`).
+
+- **Artichoke Zero-SQLite On-Disk Vectorized Semantic Database (`src/artichoke/`)**:
+  - Completely replaces SQLite in runtime `libxksm.a`, `xksm`, and `xksm-tui`: runtime binaries
+    have **zero SQLite linkage** (`ldd` clean) and static `musl` Linux builds require no SQLite
+    amalgamation.
+  - Directory layout (`~/XKS-memories/.index/agents.art/` or user-specified store path):
+    - `super.0` / `super.1`: double-buffered 4 KiB MVCC ping-pong superblocks authenticated by
+      FIPS 202 `SHA3-512` (zero-syscall cross-process generation monitoring via `mmap` and
+      automatic torn-write rollback).
+    - `meta_hot.idx`: 64-byte exact cache-line per-memory hot record (`id`, `ns_id`, `category`,
+      `state`, `pinned`, `has_vec`, `text_off`, `text_len`, `importance`, timestamps,
+      `source_id`).
+    - `meta_ext.idx`: 16-byte cold source byte-range array (`source_off`, `source_len`).
+    - `hashes.idx`: 96-byte cryptographic digest array (`SHA-256[32] || SHA3-512[64]` per
+      memory).
+    - `vectors.f16` (+ `vec_<id>.f16` for secondary models): 64-byte cache-line-aligned dense
+      IEEE-754 F16 vector slabs.
+    - `text.slab`: append-only UTF-8 memory texts with true physical zero-overwrite
+      secure-delete on `forget`/`delete`.
+    - `sources.idx`, `sources.slab`, `source_meta.slab`: immutable source evidence records and
+      bodies.
+    - `vocab.f16`: zero-copy `mmap` open-addressed F16 semantic vocabulary hash table + PC1 +
+      SIF parameters.
+    - `lex.inv`: native on-disk Okapi BM25 inverted index (`unicode61`+`_` tokenizer,
+      lexicographically sorted dictionary, delta-varint `(slot, tf)` postings, binary-searched
+      `term*` prefix expansion, live delta tail for O(1) instant inserts,
+      `MATCH_ANY`/`MATCH_ALL`/`MATCH_RAW` with `AND`/`OR`/`NOT`/phrases/parens, 16-token
+      `[bracket]` snippets).
+    - `ns.tbl`, `models.tbl`, `sessions.idx`, `kv.bin`, `events.log`, `lock` (`flock` writer
+      serialization; lock-free MVCC readers).
+- **4-Tier Runtime F16 VEX SIMD Dispatch (`src/artichoke/artichoke_simd.c`)**:
+  - Runtime CPUID dispatch selects `avx2+fma+f16c` (256-bit VEX `vcvtph2ps` + 4-way unrolled
+    `vfmadd231ps` + 4-row simultaneous `art_dot4_f16_f32` + software prefetch) -> `sse3+f16c` ->
+    `sse3` -> portable C17 `scalar`.
+  - **Measured Ryzen 7 5800X ground truth (`96,910` real memories / `96,893` active 128-dim
+    vectors)**:
+    - On-disk size: `330.23 MiB` vs `426.41 MiB` SQLite (`-22.6%`).
+    - Active F16 working set: `24.22 MiB` vectors + `6.05 MiB` `meta_hot` = `30.27 MiB` (fits
+      inside Ryzen 7 5800X 32 MiB L3 cache).
+    - Vector scan throughput: `0.442 ms/query` (`56.06 GFLOP/s`) on 4 threads, `1.500 ms/query`
+      (`16.53 GFLOP/s`) on 1 thread.
+    - F32 ground-truth vs F16 VEX parity: `max |dcos| = 0.000189`, `Recall@10 = 0.9960` over
+      100 queries.
+    - Native Okapi BM25 (`lex.inv`): `1.022 ms/query` vs `5.842 ms/query` SQLite FTS5 (`5.7x`
+      faster), `94.0%` top-10 overlap.
+- **Standalone `artichoke` Migration & Parity Tool (`tools/artichoke_port.c`)**:
+  - The ONLY binary linking `libsqlite3` (opened strictly read-only).
+  - Commands: `artichoke port <src.xksm> <dst_dir>`, `artichoke verify-parity <src.xksm>
+    <dst_dir> [--queries N]` (4-stage mathematical parity proof), `artichoke inspect <dst_dir>`,
+    and `artichoke bench <dst_dir> [--queries N] [--threads T]`.
+  - Measured lossless port: `7.12s` total (`lex.inv` built in `0.60s`), `0` mismatches across
+    `96,910` memories, `53,773` sources, `55,112` KV entries, `154` sessions.
+- **Single-File `.art` Backups & CNSA 2.0 Integration**:
+  - Consistent MVCC snapshots serialize into single-file `.art` archives (`ARTARC01` +
+    `SHA3-512` trailer) consumed transparently by `xksm backup`, `xksm restore`, `xksm sync`,
+    `xksm merge`, `xksm export --format jsonl|md|tree|db --encrypt`, zero-password GitHub
+    private `-keys` escrow, and `xksm backup --schedule hourly|daily|weekly|off`.
+- **Persistent Configuration (`~/.config/xks-memory/config.ini`, `src/core/config.c`)**:
+  - Shared across CLI, hooks, MCP, and `xksm-tui` (env vars override `config.ini`):
+    `turn_recall_min`, `turn_recall_max`, `turn_recall_k`, `turn_recall_budget`,
+    `turn_recall_floor`, `turn_recall_cooldown`, `max_per_session`, `mmr_max_cos`,
+    `recency_days`, `cross_harness` (`off|project|all`), `threads`, `embed_threads`,
+    `cache_percent`, `auto_rebuild_threshold`, `github_repo`, `backup_schedule`.
+- **Complete 8-Tab Self-Sufficient Rust TUI (`xksm-tui`, `0.6.0`)**:
+  - Zero external Rust crates (std only, MSRV 1.75), zero SQLite linkage.
+  - Expanded from 6 to 8 tabs so zero LLM setup is ever needed: `1 Sessions`,
+    `2 Recall & Explain` (time bounds, cross-harness, `E` Explain Gate), `3 Memories`
+    (`SHA-256` + `SHA3-512`), `4 Semantic & Engine` (Artichoke F16 SIMD tier, L3 residency,
+    slab breakdown, BM25 rebuild, semantic rebuild/port), `5 Store & Migration`
+    (SQLite->Artichoke port wizard, Verify, Mirror, Doctor), `6 Backup, CNSA 2.0 & Sync`
+    (local/GitHub backup, `-keys` escrow, sync, disk export wizard, key manager, scheduler,
+    restore/merge), `7 Harnesses & Setup` (one-key install/wire/pause/uninstall for Claude
+    Code, AGY, `omp`, Cursor), and `8 Config & Tuning` (live editor for
+    `~/.config/xks-memory/config.ini`).
+
 ## 0.5.0 - 2026-12-04
 
 NSA CNSA 2.0 post-quantum encryption (`ML-KEM-1024 + AES-256-GCM + SHA3-512`), Schema v5
@@ -123,7 +204,7 @@ cross-distro installer & uninstaller, and hardened MSRV 1.75 Rust TUI with Tab 6
     Clippy, `xksm doctor`, backup/verify/restore, upgrade-in-place, and `--uninstall` checks.
   - `tools/port_words.sh` & `tools/port_build.c`: added `.zst`/`.xz` man-page support,
     POSIX-safe binary check, `DT_UNKNOWN` `lstat()` fallback, and `fwrite()`/`fclose()` checks.
-  - Added `tests/install_smoke.sh` and extended `tests/tui_golden.sh` with 5 regression suites.
+  - Added `tests/install_smoke.sh` and extended `tests/xksm-tui.sh` with 5 regression suites.
 
 ## 0.3.0 - 2026-12-03
 
@@ -179,6 +260,6 @@ The library, CLI, terminal interface and Claude Code plugin share one version.
 - `xksm-tui` 0.2.0: no terminal crates (D29): own raw-mode, input and diff-rendering layer in `tui/src/term.rs`; 35 % less CPU than the ratatui build on the same session.
 - Memories in `~/XKS-memories` (D30): `.index/agents.xksm` plus one folder per session with `session.md` and a file per turn, written live; `xksm mirror`; forget and delete remove the files; `tools/install.sh` moves stores from the old location.
 - Live updates (D31): `xksm_change_counter` (library); `xksm-tui` polls it every 200 ms and reloads every list on screen (selection kept, new rows marked `+`, statistics from a per-change snapshot); async `PostToolUse` hook stores tool calls and results during a turn (plugin 0.2.0).
-- `xksm-tui` test harness: headless screen + `--script` / `--snapshot` key-script runner; `tests/tui_golden.sh` (golden screens, UTF-8 and C locale); unit tests of the terminal layer (`cargo test`); CMake builds and tests the TUI against the same tree's library (`XKSM_TUI`, off in sanitizer builds).
+- `xksm-tui` test harness: headless screen + `--script` / `--snapshot` key-script runner; `tests/xksm-tui.sh` (golden screens, UTF-8 and C locale); unit tests of the terminal layer (`cargo test`); CMake builds and tests the TUI against the same tree's library (`XKSM_TUI`, off in sanitizer builds).
 - Integrity (D32): `xksm_sha256_digest`, `xksm_source_sha256`, `xksm_file_matches`, `xksm_verify`, `XKSM_ECORRUPT`; `xksm verify`; the TUI shows and re-checks the SHA-256 of an open memory, its source and its session file, `V` verifies the store. Turn lists newest first, search `o` newest / best first.
 - Release setup: one version for the library, CLI, TUI and plugin, enforced at configure time; `tools/install.sh` checks requirements (SQLite >= 3.42 with FTS5 by a compiled probe), runs the tests before installing, works without Ninja, installs the TUI built by CMake; `tools/release-check.sh` (install from a clean clone or a release tarball into a scratch prefix, locally); `docs/INSTALL.md` (install and recovery).

@@ -8,12 +8,7 @@
 
 static void remove_db(const char *p)
 {
-    char buf[1024];
-    remove(p);
-    snprintf(buf, sizeof buf, "%s-wal", p);
-    remove(buf);
-    snprintf(buf, sizeof buf, "%s-shm", p);
-    remove(buf);
+    test_remove_db(p);
 }
 
 static xksm_cache_info stats(xksm *x)

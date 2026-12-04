@@ -9,7 +9,6 @@
  *   precomputed query vectors (float32[DIM] per query, file order) searched under MODEL. */
 #include "xksm.h"
 
-#include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -104,13 +103,7 @@ int main(int argc, char **argv)
     }
     xksm_match mode = !strcmp(ms, "all") ? XKSM_MATCH_ALL : XKSM_MATCH_ANY;
     xksm *x = NULL;
-    sqlite3 *db = NULL;
-    sqlite3_stmt *src = NULL;
-    if (xksm_open(argv[1], &x) != XKSM_OK || sqlite3_open(argv[1], &db) != SQLITE_OK ||
-        sqlite3_prepare_v2(db,
-                           "SELECT s.uri FROM memory m JOIN source s ON s.id = m.source_id "
-                           "WHERE m.id = ?1",
-                           -1, &src, NULL) != SQLITE_OK)
+    if (xksm_open(argv[1], &x) != XKSM_OK)
         return 1;
     if (use_port && (!getenv("XKSM_PORT") || xksm_semantic_port_load(x, getenv("XKSM_PORT")) != XKSM_OK)) {
         fprintf(stderr, "port: %s\n", xksm_errmsg(x));
@@ -193,12 +186,17 @@ int main(int argc, char **argv)
             char seen[10][128];
             int ns = 0;
             for (size_t i = 0; i < r.count && ns < 10 && !rank; ++i) {
-                sqlite3_reset(src);
-                sqlite3_bind_int64(src, 1, r.hits[i].id);
-                if (sqlite3_step(src) != SQLITE_ROW)
+                xksm_memory mem;
+                if (xksm_memory_get(x, r.hits[i].id, &mem) != XKSM_OK)
+                    continue;
+                char uri[512] = {0};
+                if (mem.source_id)
+                    (void)xksm_source_info(x, mem.source_id, uri, sizeof uri, NULL);
+                xksm_memory_free(&mem);
+                if (!uri[0])
                     continue;
                 char name[128];
-                source_name((const char *)sqlite3_column_text(src, 0), name, sizeof name);
+                source_name(uri, name, sizeof name);
                 int dup = 0;
                 for (int s = 0; s < ns; ++s)
                     dup |= !strcmp(seen[s], name);
@@ -222,8 +220,6 @@ int main(int argc, char **argv)
         printf("%-6s %3d queries  recall@1 %.3f  recall@5 %.3f  recall@10 %.3f  MRR %.3f\n",
                c[i].name, c[i].n, (double)c[i].r1 / c[i].n, (double)c[i].r5 / c[i].n,
                (double)c[i].r10 / c[i].n, c[i].mrr / c[i].n);
-    sqlite3_finalize(src);
-    sqlite3_close(db);
     xksm_close(x);
     return 0;
 }

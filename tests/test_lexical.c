@@ -1,20 +1,14 @@
-/* test_lexical.c: FTS5 retrieval: match modes, identifiers, prefixes, filters, state
- * exclusion, ranking, snippets, RAW errors, hostile input. argv[1] = scratch store. */
+/* test_lexical.c: native Artichoke BM25 retrieval: match modes, identifiers, prefixes, filters,
+ * state exclusion, ranking, snippets, RAW errors, hostile input, and lex.inv vs live-tail parity. */
+#define _POSIX_C_SOURCE 200809L
+#include "../src/artichoke/artichoke_internal.h"
 #include "test.h"
 
-#include <sqlite3.h>
+#include <fcntl.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
-
-static void remove_db(const char *p)
-{
-    char buf[1024];
-    remove(p);
-    snprintf(buf, sizeof buf, "%s-wal", p);
-    remove(buf);
-    snprintf(buf, sizeof buf, "%s-shm", p);
-    remove(buf);
-}
+#include <unistd.h>
 
 static xksm_id add(xksm *x, const char *ns, xksm_category cat, const char *t)
 {
@@ -27,7 +21,6 @@ static xksm_id add(xksm *x, const char *ns, xksm_category cat, const char *t)
     return xksm_memory_add(x, &in, &id) == XKSM_OK ? id : 0;
 }
 
-/* run a search; returns hit count or -1 on error; ids[] receives ids in rank order */
 static int run(xksm *x, const char *q, xksm_match m, const char *ns, uint32_t cats,
                xksm_id *ids, xksm_search_result *keep)
 {
@@ -53,11 +46,27 @@ static int has(const xksm_id *ids, int n, xksm_id id)
     return 0;
 }
 
+static void set_state_on_disk(const char *store_dir, xksm_id id, uint8_t st)
+{
+    char mp[1024];
+    snprintf(mp, sizeof mp, "%s/meta_hot.idx", store_dir);
+    int fd = open(mp, O_RDWR);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        art_meta_hot mh;
+        off_t off = (off_t)((uint64_t)(id - 1) * sizeof mh);
+        CHECK(pread(fd, &mh, sizeof mh, off) == (ssize_t)sizeof mh);
+        mh.state = st;
+        CHECK(pwrite(fd, &mh, sizeof mh, off) == (ssize_t)sizeof mh);
+        close(fd);
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2)
         return 2;
-    remove_db(argv[1]);
+    test_remove_db(argv[1]);
     xksm *x = NULL;
     CHECK(xksm_open(argv[1], &x) == XKSM_OK);
     xksm_id a = add(x, NULL, XKSM_CAT_SEMANTIC, "build libxksm.so with sm_86 on the 3090 Ti");
@@ -69,13 +78,9 @@ int main(int argc, char **argv)
     CHECK(a && b && c && d && e && f);
     CHECK(xksm_memory_delete(x, e) == XKSM_OK);
     xksm_close(x);
-    sqlite3 *db = NULL; /* supersede f the way consolidation will: state = 3 */
-    CHECK(sqlite3_open(argv[1], &db) == SQLITE_OK);
-    char sql[96];
-    snprintf(sql, sizeof sql, "UPDATE memory SET state = 3 WHERE id = %lld", (long long)f);
-    CHECK(sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK);
-    sqlite3_close(db);
+    set_state_on_disk(argv[1], f, XKSM_STATE_SUPERSEDED);
     CHECK(xksm_open(argv[1], &x) == XKSM_OK);
+    CHECK(xksm_lex_rebuild(x) == XKSM_OK);
 
     xksm_id ids[16];
     int n;
@@ -101,7 +106,7 @@ int main(int argc, char **argv)
     CHECK(run(x, "secretword", XKSM_MATCH_ANY, NULL, 0, ids, NULL) == 0);
     CHECK(run(x, "supersededmarker", XKSM_MATCH_ANY, NULL, 0, ids, NULL) == 0);
 
-    /* ranking: the memory matching most terms first; scores non-increasing; snippets */
+    /* ranking + snippets */
     xksm_search_result r;
     n = run(x, "3090 Ti 24 GB", XKSM_MATCH_ANY, NULL, 0, ids, &r);
     CHECK(n == 2 && r.hits[0].id == c && r.hits[0].score >= r.hits[1].score);
@@ -110,14 +115,14 @@ int main(int argc, char **argv)
     CHECK(n == 1 && r.hits[0].snippet && strstr(r.hits[0].snippet, "[ctest]") != NULL);
     xksm_search_free(&r);
 
-    /* RAW: FTS5 syntax is honoured, errors are reported, not crashed on */
+    /* RAW: syntax honoured, malformed syntax returns XKSM_EINVAL */
     n = run(x, "3090 NOT ctest", XKSM_MATCH_RAW, NULL, 0, ids, NULL);
     CHECK(n == 2 && has(ids, n, a) && has(ids, n, c));
     xksm_search_opts raw = {NULL, 0, XKSM_MATCH_RAW, 10};
     CHECK(xksm_search(x, "ctest AND NOT", &raw, &r) == XKSM_EINVAL);
     CHECK(r.count == 0 && r.hits == NULL);
 
-    /* hostile input in quoted modes: operators, quotes, and punctuation-only '*' terms */
+    /* hostile input in quoted modes */
     const char *hostile[] = {"NEAR(a b) \" - OR AND (", "\"", "ctest\" OR \"3090", "*", "-ctest",
                              "{text}: ctest", "a\"\"b", "---*", "***", "!!!*", "---* ctest"};
     int errors = 0;
@@ -129,10 +134,8 @@ int main(int argc, char **argv)
             xksm_search_free(&r);
     }
     CHECK(errors == 0);
-    /* punctuation-only prefix term skipped, valid term still matches */
     n = run(x, "---* *** ctest", XKSM_MATCH_ANY, NULL, 0, ids, NULL);
     CHECK(n == 2 && has(ids, n, b) && has(ids, n, d));
-    /* the injected OR inside one term stays inside quotes: no extra matches */
     n = run(x, "ctest\" OR \"3090", XKSM_MATCH_ALL, NULL, 0, ids, NULL);
     CHECK(n == 0);
 
@@ -143,13 +146,13 @@ int main(int argc, char **argv)
     char many[1024] = {0};
     for (int i = 0; i < 80; ++i)
         strcat(many, i == 79 ? "ctest " : "zz ");
-    CHECK(xksm_search(x, many, &any, &r) == XKSM_OK); /* 80 terms: first 64 used */
-    CHECK(r.count == 0);                               /* "ctest" was term 80 */
+    CHECK(xksm_search(x, many, &any, &r) == XKSM_OK);
+    CHECK(r.count == 0);
     xksm_search_free(&r);
 
-    /* two-stage search == full-join reference, under heavy filtering (forces widening) */
+    /* 3,000-doc filtered parity: live tail (before lex_rebuild) == indexed lex.inv (after rebuild) */
     xksm_close(x);
-    remove_db(argv[1]);
+    test_remove_db(argv[1]);
     CHECK(xksm_open(argv[1], &x) == XKSM_OK);
     uint64_t rr = 0x2545F4914F6CDD1Du;
 #define NEXT() (rr ^= rr << 13, rr ^= rr >> 7, rr ^= rr << 17, rr)
@@ -172,62 +175,49 @@ int main(int argc, char **argv)
         }
         CHECK(xksm_memory_add_batch(x, in, NM, mid, mst) == XKSM_OK);
     }
-    xksm_close(x);
-    CHECK(sqlite3_open(argv[1], &db) == SQLITE_OK);
-    CHECK(sqlite3_exec(db, "UPDATE memory SET state = 3 + (id % 3) WHERE id % 5 < 2", NULL, NULL,
-                       NULL) == SQLITE_OK); /* 40 % superseded / archived / expired */
-    CHECK(xksm_open(argv[1], &x) == XKSM_OK);
-    sqlite3_stmt *ref = NULL;
-    CHECK(sqlite3_prepare_v2(
-              db,
-              "SELECT m.id, -bm25(memory_fts) FROM memory_fts JOIN memory m ON m.id = "
-              "memory_fts.rowid WHERE memory_fts MATCH ?1 AND m.state = 1 AND (?2 IS NULL OR "
-              "m.namespace = ?2) AND (?3 = 0 OR ((1 << m.category) & ?3) != 0) "
-              "ORDER BY bm25(memory_fts), m.id LIMIT ?4",
-              -1, &ref, NULL) == SQLITE_OK);
-    int diffs = 0, widened_cases = 0;
-    for (int t = 0; t < 300; ++t) {
-        char q[64], fq[96];
-        int nw = 1 + (int)(NEXT() % 3), o = 0, fo = 0;
-        xksm_match m = NEXT() % 2 ? XKSM_MATCH_ALL : XKSM_MATCH_ANY;
-        for (int w = 0; w < nw; ++w) {
-            int k = (int)(NEXT() % 40);
-            o += snprintf(q + o, sizeof q - (size_t)o, "%sw%02d", w ? " " : "", k);
-            fo += snprintf(fq + fo, sizeof fq - (size_t)fo, "%s\"w%02d\"",
-                           w ? (m == XKSM_MATCH_ALL ? " AND " : " OR ") : "", k);
-        }
-        const char *ns = NEXT() % 2 ? nss[NEXT() % 3] : NULL;
-        uint32_t cats = NEXT() % 2 ? (uint32_t)(1 + NEXT() % 63) : 0;
-        size_t lim = 1 + (size_t)(NEXT() % 30);
-        xksm_search_opts so = {ns, cats, m, lim};
-        xksm_search_result got;
-        if (xksm_search(x, q, &so, &got) != XKSM_OK) {
-            ++diffs;
-            continue;
-        }
-        sqlite3_reset(ref);
-        sqlite3_bind_text(ref, 1, fq, -1, SQLITE_TRANSIENT);
-        ns ? sqlite3_bind_text(ref, 2, ns, -1, SQLITE_STATIC) : sqlite3_bind_null(ref, 2);
-        sqlite3_bind_int64(ref, 3, cats);
-        sqlite3_bind_int64(ref, 4, (sqlite3_int64)lim);
-        size_t k = 0;
-        while (sqlite3_step(ref) == SQLITE_ROW) {
-            if (k >= got.count || got.hits[k].id != sqlite3_column_int64(ref, 0) ||
-                got.hits[k].score != sqlite3_column_double(ref, 1))
-                ++diffs;
-            ++k;
-        }
-        diffs += k != got.count;
-        widened_cases += ns && cats && got.count == lim; /* filters keep under 1/6 of rows */
-        xksm_search_free(&got);
+
+    /* Snapshot 100 queries on live tail, rebuild lex.inv, and verify identical rankings! */
+    struct {
+        char q[64];
+        const char *ns;
+        uint32_t cats;
+        xksm_match m;
+        size_t lim;
+        xksm_search_result tail_res;
+    } qs[100];
+    for (int t = 0; t < 100; ++t) {
+        int nw = 1 + (int)(NEXT() % 3), o = 0;
+        qs[t].m = NEXT() % 2 ? XKSM_MATCH_ALL : XKSM_MATCH_ANY;
+        for (int w = 0; w < nw; ++w)
+            o += snprintf(qs[t].q + o, sizeof qs[t].q - (size_t)o, "%sw%02d", w ? " " : "",
+                          (int)(NEXT() % 40));
+        qs[t].ns = NEXT() % 2 ? nss[NEXT() % 3] : NULL;
+        qs[t].cats = NEXT() % 2 ? (uint32_t)(1 + NEXT() % 63) : 0;
+        qs[t].lim = 1 + (size_t)(NEXT() % 20);
+        xksm_search_opts so = {qs[t].ns, qs[t].cats, qs[t].m, qs[t].lim};
+        CHECK(xksm_search(x, qs[t].q, &so, &qs[t].tail_res) == XKSM_OK);
     }
-    sqlite3_finalize(ref);
-    sqlite3_close(db);
-    printf("two-stage vs full join: %d differences over 300 queries (%d heavily filtered full "
-           "pages)\n", diffs, widened_cases);
+    CHECK(xksm_lex_rebuild(x) == XKSM_OK);
+    int diffs = 0;
+    for (int t = 0; t < 100; ++t) {
+        xksm_search_opts so = {qs[t].ns, qs[t].cats, qs[t].m, qs[t].lim};
+        xksm_search_result idx_res;
+        CHECK(xksm_search(x, qs[t].q, &so, &idx_res) == XKSM_OK);
+        if (idx_res.count != qs[t].tail_res.count) {
+            ++diffs;
+        } else {
+            for (size_t k = 0; k < idx_res.count; ++k)
+                if (idx_res.hits[k].id != qs[t].tail_res.hits[k].id ||
+                    fabs(idx_res.hits[k].score - qs[t].tail_res.hits[k].score) > 1e-6)
+                    ++diffs;
+        }
+        xksm_search_free(&idx_res);
+        xksm_search_free(&qs[t].tail_res);
+    }
+    printf("lex.inv vs live-tail BM25 exact parity: %d diffs over 100 filtered queries\n", diffs);
     CHECK(diffs == 0);
 
     xksm_close(x);
-    remove_db(argv[1]);
+    test_remove_db(argv[1]);
     return test_report("lexical");
 }

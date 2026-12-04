@@ -378,18 +378,6 @@ static size_t embed_text(const struct xksm_semantic *s, vocab *v, const char *te
     return known;
 }
 
-static int meta_put(sqlite3 *db, const char *key, const void *v, size_t n)
-{
-    sqlite3_stmt *st = NULL;
-    int ok = sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO semantic_meta(key, value) VALUES (?1, ?2)",
-                                -1, &st, NULL) == SQLITE_OK &&
-             sqlite3_bind_text(st, 1, key, -1, SQLITE_STATIC) == SQLITE_OK &&
-             sqlite3_bind_blob64(st, 2, v, n, SQLITE_STATIC) == SQLITE_OK &&
-             sqlite3_step(st) == SQLITE_DONE;
-    sqlite3_finalize(st);
-    return ok;
-}
-
 /* ---- modular stages of xksm_semantic_build -------------------------------------------- */
 typedef struct sem_corpus {
     vocab v;
@@ -415,13 +403,16 @@ static xksm_status sem_collect_tokens(xksm *x, uint32_t minc, sem_corpus *c)
     vocab full = {0};
     uint64_t tcap = 0;
     size_t mcap = 0;
-    xksm_status rc = XKSM_OK;
-    sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(x->db, "SELECT id, text FROM memory WHERE state = 1 ORDER BY id", -1,
-                           &st, NULL) != SQLITE_OK)
-        return xksm__fail(x, XKSM_EIO, "semantic: %s", sqlite3_errmsg(x->db));
-    int step;
-    while ((step = sqlite3_step(st)) == SQLITE_ROW) {
+    xksm_status rc = art_refresh(x->art);
+    if (rc != XKSM_OK)
+        return xksm__fail(x, rc, "semantic: %s", art_errmsg(x->art));
+    uint64_t n_slots = art_memory_slot_count(x->art);
+    for (uint64_t s = 0; s < n_slots; ++s) {
+        art_meta_hot mh;
+        const char *text = NULL;
+        size_t n = 0;
+        if (!art_memory_slot_view(x->art, s, 1, &mh, &text, &n))
+            continue;
         if (c->nm + 1 >= mcap) {
             size_t nc = mcap ? 2 * mcap : 4096;
             xksm_id *a = realloc(c->mid, nc * sizeof *a);
@@ -436,10 +427,9 @@ static xksm_status sem_collect_tokens(xksm *x, uint32_t minc, sem_corpus *c)
             }
             mcap = nc;
         }
-        c->mid[c->nm] = sqlite3_column_int64(st, 0);
+        c->mid[c->nm] = mh.id;
         c->mstart[c->nm] = c->ntok;
-        const char *text = (const char *)sqlite3_column_text(st, 1);
-        size_t n = (size_t)sqlite3_column_bytes(st, 1), pos = 0, len;
+        size_t pos = 0, len;
         char tok[MAXTOK];
         while (text && (len = next_token(text, n, &pos, tok)) > 0) {
             uint32_t w = vocab_find(&full, tok, len, 1);
@@ -464,9 +454,6 @@ static xksm_status sem_collect_tokens(xksm *x, uint32_t minc, sem_corpus *c)
             break;
         ++c->nm;
     }
-    if (rc == XKSM_OK && step != SQLITE_DONE)
-        rc = xksm__fail(x, XKSM_EIO, "semantic: %s", sqlite3_errmsg(x->db));
-    sqlite3_finalize(st);
     if (c->mstart)
         c->mstart[c->nm] = c->ntok;
 
@@ -684,68 +671,62 @@ static xksm_status sem_persist_model(xksm *x, const sem_corpus *c, struct xksm_s
                                      size_t *embedded_out)
 {
     size_t dim = s->dim;
-    int8_t *code = malloc(dim);
-    if (!code)
+    const char **wptrs = malloc((size_t)(c->v.n ? c->v.n : 1u) * sizeof *wptrs);
+    if (!wptrs)
         return XKSM_ENOMEM;
-    if (sqlite3_exec(x->db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
-        free(code);
-        return xksm__fail(x, XKSM_EIO, "semantic begin: %s", sqlite3_errmsg(x->db));
+    for (uint32_t w = 0; w < c->v.n; ++w)
+        wptrs[w] = c->v.arena + c->v.off[w];
+
+    xksm_status rc = art_begin(x->art);
+    if (rc != XKSM_OK) {
+        free(wptrs);
+        return xksm__fail(x, rc, "semantic begin: %s", art_errmsg(x->art));
     }
-    sqlite3_stmt *dv = NULL, *ins = NULL;
-    int ok = sqlite3_exec(x->db,
-                          "DELETE FROM semantic_vocab; DELETE FROM semantic_meta WHERE key <> 'port';"
-                          "DELETE FROM memory_vec WHERE model = '" XKSM_SEMANTIC_MODEL "';"
-                          "DELETE FROM kv WHERE key = 'semantic:embedded_upto';",
-                          NULL, NULL, NULL) == SQLITE_OK &&
-             sqlite3_prepare_v2(x->db,
-                                "INSERT INTO semantic_vocab(id, word, count, vec) VALUES (?1, ?2, ?3, ?4)",
-                                -1, &dv, NULL) == SQLITE_OK &&
-             sqlite3_prepare_v2(x->db,
-                                "INSERT INTO memory_vec(memory_id, model, dim, vec, code, scale) "
-                                "VALUES (?1, '" XKSM_SEMANTIC_MODEL "', ?2, ?3, ?4, ?5)",
-                                -1, &ins, NULL) == SQLITE_OK;
-    for (uint32_t w = 0; ok && w < c->v.n; ++w) {
-        sqlite3_reset(dv);
-        ok = sqlite3_bind_int64(dv, 1, w) == SQLITE_OK &&
-             sqlite3_bind_text(dv, 2, c->v.arena + c->v.off[w], -1, SQLITE_STATIC) == SQLITE_OK &&
-             sqlite3_bind_int64(dv, 3, (sqlite3_int64)c->v.count[w]) == SQLITE_OK &&
-             sqlite3_bind_blob64(dv, 4, s->vec + (size_t)w * dim, dim * sizeof(float),
-                                 SQLITE_STATIC) == SQLITE_OK &&
-             sqlite3_step(dv) == SQLITE_DONE;
+
+    rc = art_vec_clear_model(x->art, XKSM_SEMANTIC_MODEL);
+    if (rc == XKSM_OK)
+        (void)art_kv_delete(x->art, "semantic:embedded_upto");
+
+    if (rc == XKSM_OK) {
+        art_vocab_meta vm = {
+            .nwords = c->v.n,
+            .built_memories = c->nm,
+            .total_count = c->kept_tokens,
+            .dim = (uint32_t)dim,
+            .sif_a = params[5],
+        };
+        memcpy(vm.params, params, sizeof vm.params);
+        rc = art_vocab_write(x->art, &vm, s->pc, wptrs, c->v.count, s->vec);
+        /* Round-trip in-RAM word vectors through F16 so warm and cold embeds are bit-identical. */
+        if (rc == XKSM_OK && c->v.n > 0) {
+            uint16_t *tmp16 = malloc(dim * sizeof *tmp16);
+            if (tmp16) {
+                for (uint32_t w = 0; w < c->v.n; ++w) {
+                    float *row = s->vec + (size_t)w * dim;
+                    art_f32_to_f16_vec(row, tmp16, dim, 0);
+                    art_f16_to_f32_vec(tmp16, row, dim);
+                }
+                free(tmp16);
+            }
+        }
     }
+    free(wptrs);
+
     size_t emb = 0;
-    for (size_t m = 0; ok && m < c->nm; ++m) {
+    for (size_t m = 0; rc == XKSM_OK && m < c->nm; ++m) {
         if (!has[m])
             continue;
         float *row = mv + m * dim;
         xksm__normalize(row, dim);
-        float scale = xksm__lattice_encode(row, dim, code);
-        sqlite3_reset(ins);
-        ok = sqlite3_bind_int64(ins, 1, c->mid[m]) == SQLITE_OK &&
-             sqlite3_bind_int64(ins, 2, (sqlite3_int64)dim) == SQLITE_OK &&
-             sqlite3_bind_blob64(ins, 3, row, dim * sizeof(float), SQLITE_STATIC) == SQLITE_OK &&
-             sqlite3_bind_blob64(ins, 4, code, dim, SQLITE_STATIC) == SQLITE_OK &&
-             sqlite3_bind_double(ins, 5, (double)scale) == SQLITE_OK &&
-             sqlite3_step(ins) == SQLITE_DONE;
-        if (ok)
+        rc = art_vec_put_f32_model(x->art, XKSM_SEMANTIC_MODEL, c->mid[m], row, dim);
+        if (rc == XKSM_OK)
             ++emb;
     }
-    uint64_t d64 = dim, nm64 = c->nm, vn64 = c->v.n, tot64 = c->kept_tokens;
-    ok = ok && meta_put(x->db, "dim", &d64, sizeof d64) &&
-         meta_put(x->db, "pc", s->pc, dim * sizeof(float)) &&
-         meta_put(x->db, "params", params, 6 * sizeof(double)) &&
-         meta_put(x->db, "memories", &nm64, sizeof nm64) &&
-         meta_put(x->db, "vocab_count", &vn64, sizeof vn64) &&
-         meta_put(x->db, "total_count", &tot64, sizeof tot64);
-    sqlite3_finalize(dv);
-    sqlite3_finalize(ins);
-    free(code);
-    if (ok)
-        ok = sqlite3_exec(x->db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
-    if (!ok) {
-        xksm_status rc = xksm__fail(x, XKSM_EIO, "semantic store: %s", sqlite3_errmsg(x->db));
-        sqlite3_exec(x->db, "ROLLBACK", NULL, NULL, NULL);
-        return rc;
+    if (rc == XKSM_OK)
+        rc = art_commit(x->art);
+    if (rc != XKSM_OK) {
+        art_rollback(x->art);
+        return xksm__fail(x, rc, "semantic store: %s", art_errmsg(x->art));
     }
     *embedded_out = emb;
     return XKSM_OK;
@@ -855,11 +836,10 @@ xksm_status xksm_semantic_build(xksm *x, const xksm_semantic_opts *opts,
         xksm__semantic_free(x);
         s->v = c.v;
         memset(&c.v, 0, sizeof c.v); /* ownership transferred to s */
-        s->data_ver = xksm__data_version(x->db);
+        s->data_ver = art_change_counter(x->art);
         s->built_memories = c.nm;
         s->pc_hash = xksm__fnv64(s->pc, dim * sizeof(float));
         x->sem = s;
-        xksm__vector_epoch_bump(x);
     } else if (s) {
         free(s->vec);
         free(s->sif);
@@ -894,92 +874,39 @@ static xksm_status read_sem_meta(xksm *x, sem_meta *m)
 {
     memset(m, 0, sizeof *m);
     m->sif_a = 1e-3;
-    sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(x->db, "SELECT key, value FROM semantic_meta", -1, &st, NULL) !=
-        SQLITE_OK)
-        return xksm__fail(x, XKSM_EIO, "semantic load: %s", sqlite3_errmsg(x->db));
-    xksm_status rc = XKSM_OK;
-    int step;
-    while ((step = sqlite3_step(st)) == SQLITE_ROW) {
-        const char *k = (const char *)sqlite3_column_text(st, 0);
-        const void *b = sqlite3_column_blob(st, 1);
-        size_t n = (size_t)sqlite3_column_bytes(st, 1);
-        if (!k || !b)
-            continue;
-        if (!strcmp(k, "dim") && n == sizeof(uint64_t)) {
-            uint64_t d;
-            memcpy(&d, b, sizeof d);
-            m->dim = (size_t)d;
-        } else if (!strcmp(k, "pc") && n > 0 && n % sizeof(float) == 0) {
-            free(m->pc);
-            m->pc = malloc(n);
-            if (!m->pc) {
-                rc = XKSM_ENOMEM;
-                break;
-            }
-            memcpy(m->pc, b, n);
-            m->pc_bytes = n;
-        } else if (!strcmp(k, "params") && n == 6 * sizeof(double)) {
-            double p[6];
-            memcpy(p, b, sizeof p);
-            m->sif_a = p[5];
-        } else if (!strcmp(k, "memories") && n == sizeof(uint64_t)) {
-            memcpy(&m->memories, b, sizeof m->memories);
-        } else if (!strcmp(k, "vocab_count") && n == sizeof(uint64_t)) {
-            memcpy(&m->vocab_count, b, sizeof m->vocab_count);
-        } else if (!strcmp(k, "total_count") && n == sizeof(uint64_t)) {
-            memcpy(&m->total_count, b, sizeof m->total_count);
-        }
-    }
-    if (rc == XKSM_OK && step != SQLITE_DONE)
-        rc = xksm__fail(x, XKSM_EIO, "semantic load: %s", sqlite3_errmsg(x->db));
-    sqlite3_finalize(st);
-    if (rc != XKSM_OK) {
-        sem_meta_free(m);
-        return rc;
-    }
-    if (!m->dim || !m->pc || m->pc_bytes != m->dim * sizeof(float)) {
+    art_vocab_meta vm;
+    if (!art_vocab_get_meta(x->art, &vm, NULL, 0) || vm.dim == 0 || vm.nwords == 0)
+        return xksm__fail(x, XKSM_ENOTFOUND, "no semantic model built");
+    m->dim = vm.dim;
+    m->pc_bytes = m->dim * sizeof(float);
+    m->pc = malloc(m->pc_bytes);
+    if (!m->pc)
+        return XKSM_ENOMEM;
+    if (!art_vocab_get_meta(x->art, &vm, m->pc, m->dim)) {
         sem_meta_free(m);
         return xksm__fail(x, XKSM_ENOTFOUND, "no semantic model built");
     }
+    m->sif_a = vm.sif_a > 0.0 ? vm.sif_a : 1e-3;
+    m->memories = vm.built_memories;
+    m->vocab_count = vm.nwords;
+    m->total_count = vm.total_count;
     return XKSM_OK;
 }
 
-/* Ensure vocab_count and total_count are known for pre-0.4.0 stores; caches best-effort. */
 static xksm_status ensure_meta_counts(xksm *x, sem_meta *m)
 {
-    if (m->vocab_count > 0 && m->total_count > 0)
-        return XKSM_OK;
-    sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(x->db,
-                           "SELECT count(*), coalesce(sum(count), 0) FROM semantic_vocab", -1, &st,
-                           NULL) != SQLITE_OK)
-        return xksm__fail(x, XKSM_EIO, "semantic counts: %s", sqlite3_errmsg(x->db));
-    int step = sqlite3_step(st);
-    xksm_status rc = XKSM_OK;
-    if (step == SQLITE_ROW) {
-        m->vocab_count = (uint64_t)sqlite3_column_int64(st, 0);
-        m->total_count = (uint64_t)sqlite3_column_int64(st, 1);
-    } else if (step != SQLITE_DONE) {
-        rc = xksm__fail(x, XKSM_EIO, "semantic counts: %s", sqlite3_errmsg(x->db));
-    }
-    sqlite3_finalize(st);
-    if (rc != XKSM_OK)
-        return rc;
+    (void)x;
     if (m->vocab_count == 0 || m->total_count == 0)
         return xksm__fail(x, XKSM_ENOTFOUND, "semantic model is empty");
-    /* Best-effort persist into semantic_meta so subsequent cold calls are O(1). */
-    (void)meta_put(x->db, "vocab_count", &m->vocab_count, sizeof m->vocab_count);
-    (void)meta_put(x->db, "total_count", &m->total_count, sizeof m->total_count);
     return XKSM_OK;
 }
 
-/* Check if x->sem is still fresh against cross-process rebuilds via PRAGMA data_version. */
+/* Check if x->sem is still fresh against cross-process rebuilds via superblock generation. */
 static int sem_is_fresh(xksm *x)
 {
     if (!x->sem)
         return 0;
-    int64_t dv = xksm__data_version(x->db);
+    int64_t dv = art_change_counter(x->art);
     if (dv >= 0 && dv == x->sem->data_ver)
         return 1;
     sem_meta m;
@@ -999,7 +926,7 @@ static int sem_is_fresh(xksm *x)
     return 0;
 }
 
-/* load the full persisted model into x->sem (for bulk updates or first-ever .ptgt build) */
+/* load the full persisted model from zero-copy vocab.f16 into x->sem */
 static xksm_status load_model(xksm *x)
 {
     if (sem_is_fresh(x))
@@ -1018,57 +945,27 @@ static xksm_status load_model(xksm *x)
     m.pc = NULL;
     s->built_memories = m.memories;
     s->pc_hash = xksm__fnv64(s->pc, s->dim * sizeof(float));
-    s->data_ver = xksm__data_version(x->db);
+    s->data_ver = art_change_counter(x->art);
 
-    uint64_t total = 0, cap = 0;
-    if (m.vocab_count > 0 && m.vocab_count <= (1u << 26)) {
-        uint32_t vn = (uint32_t)m.vocab_count;
-        if (!vocab_reserve(&s->v, vn, (size_t)vn * 10u)) {
-            rc = XKSM_ENOMEM;
-        } else {
-            s->vec = malloc(sizeof *s->vec * (size_t)vn * s->dim);
-            if (!s->vec)
-                rc = XKSM_ENOMEM;
-            else
-                cap = vn;
-        }
+    uint64_t total = 0;
+    uint32_t vn = (uint32_t)m.vocab_count;
+    if (!vocab_reserve(&s->v, vn, (size_t)vn * 10u) ||
+        !(s->vec = malloc(sizeof *s->vec * (size_t)vn * s->dim))) {
+        rc = XKSM_ENOMEM;
     }
-    sqlite3_stmt *st = NULL;
-    if (rc == XKSM_OK &&
-        sqlite3_prepare_v2(x->db, "SELECT id, word, count, vec FROM semantic_vocab ORDER BY id",
-                           -1, &st, NULL) != SQLITE_OK)
-        rc = xksm__fail(x, XKSM_EIO, "semantic load: %s", sqlite3_errmsg(x->db));
-    int step = SQLITE_DONE;
-    while (rc == XKSM_OK && (step = sqlite3_step(st)) == SQLITE_ROW) {
-        const char *w = (const char *)sqlite3_column_text(st, 1);
-        const void *vb = sqlite3_column_blob(st, 3);
-        size_t vn = (size_t)sqlite3_column_bytes(st, 3);
-        if (!w || !vb || vn != s->dim * sizeof(float))
+    for (uint32_t i = 0; rc == XKSM_OK && i < vn; ++i) {
+        const char *w = NULL;
+        uint64_t cnt = 0;
+        if (!art_vocab_get_by_id(x->art, i, &w, &cnt, s->vec + (size_t)i * s->dim, s->dim) || !w)
             continue;
         uint32_t id = vocab_find(&s->v, w, strlen(w), 1);
         if (id == UINT32_MAX) {
             rc = XKSM_ENOMEM;
             break;
         }
-        s->v.count[id] = (uint64_t)sqlite3_column_int64(st, 2);
-        total += s->v.count[id];
-        if (id >= cap) {
-            uint64_t nc = cap ? 2 * cap : 4096;
-            while (id >= nc)
-                nc *= 2;
-            float *nv = realloc(s->vec, sizeof *nv * (size_t)nc * s->dim);
-            if (!nv) {
-                rc = XKSM_ENOMEM;
-                break;
-            }
-            s->vec = nv;
-            cap = nc;
-        }
-        memcpy(s->vec + (size_t)id * s->dim, vb, s->dim * sizeof(float));
+        s->v.count[id] = cnt;
+        total += cnt;
     }
-    if (rc == XKSM_OK && st && step != SQLITE_DONE)
-        rc = xksm__fail(x, XKSM_EIO, "semantic load: %s", sqlite3_errmsg(x->db));
-    sqlite3_finalize(st);
     if (rc == XKSM_OK && s->v.n && total > 0) {
         s->sif = malloc(sizeof *s->sif * s->v.n);
         if (!s->sif)
@@ -1091,21 +988,11 @@ static xksm_status load_model(xksm *x)
 /* O(1) dim query without loading full vocabulary when x->sem is NULL. */
 size_t xksm_semantic_dim(xksm *x)
 {
-    if (!x)
+    if (!x || !x->art)
         return 0;
     if (sem_is_fresh(x))
         return x->sem->dim;
-    sem_meta m;
-    if (read_sem_meta(x, &m) != XKSM_OK)
-        return 0;
-    size_t dim = m.dim;
-    sem_meta_free(&m);
-    sqlite3_stmt *st = NULL;
-    int has_any = sqlite3_prepare_v2(x->db, "SELECT 1 FROM semantic_vocab LIMIT 1", -1, &st, NULL) ==
-                      SQLITE_OK &&
-                  sqlite3_step(st) == SQLITE_ROW;
-    sqlite3_finalize(st);
-    return has_any ? dim : 0;
+    return art_vocab_dim(x->art);
 }
 
 /* ---- query token deduplication -------------------------------------------------------- */
@@ -1204,32 +1091,15 @@ static xksm_status cold_embed_plain(xksm *x, const char *text, size_t len, float
     uint8_t *found = calloc(nq ? nq : 1, 1);
     float *sifs = calloc(nq ? nq : 1, sizeof *sifs);
     float *vecs = malloc((nq ? nq : 1) * dim * sizeof *vecs);
-    sqlite3_stmt *st = NULL;
-    if (!found || !sifs || !vecs) {
+    if (!found || !sifs || !vecs)
         rc = XKSM_ENOMEM;
-    } else if (sqlite3_prepare_v2(x->db, "SELECT count, vec FROM semantic_vocab WHERE word = ?1",
-                                  -1, &st, NULL) != SQLITE_OK) {
-        rc = xksm__fail(x, XKSM_EIO, "semantic lookup: %s", sqlite3_errmsg(x->db));
-    }
     for (size_t i = 0; rc == XKSM_OK && i < nq; ++i) {
-        sqlite3_reset(st);
-        sqlite3_bind_text(st, 1, qt[i].tok, (int)qt[i].len, SQLITE_STATIC);
-        int step = sqlite3_step(st);
-        if (step == SQLITE_ROW) {
-            uint64_t cnt = (uint64_t)sqlite3_column_int64(st, 0);
-            const float *wv = (const float *)sqlite3_column_blob(st, 1);
-            size_t vn = (size_t)sqlite3_column_bytes(st, 1);
-            if (!wv || vn != dim * sizeof(float))
-                continue;
+        uint64_t cnt = 0;
+        if (art_vocab_lookup(x->art, qt[i].tok, NULL, &cnt, vecs + i * dim, dim)) {
             found[i] = 1;
             sifs[i] = (float)(m.sif_a / (m.sif_a + (double)cnt / (double)m.total_count));
-            memcpy(vecs + i * dim, wv, dim * sizeof(float));
-        } else if (step != SQLITE_DONE) {
-            rc = xksm__fail(x, XKSM_EIO, "semantic lookup: %s", sqlite3_errmsg(x->db));
-            break;
         }
     }
-    sqlite3_finalize(st);
     memset(out, 0, sizeof(float) * dim);
     size_t known = 0;
     for (size_t si = 0; rc == XKSM_OK && si < nseq; ++si) {
@@ -1296,10 +1166,10 @@ enum { TGT_HEADER = 256 };
 
 static int tgt_path(xksm *x, char *out, size_t cap)
 {
-    const char *f = sqlite3_db_filename(x->db, "main");
+    const char *f = art_path(x->art);
     if (!f || !*f || getenv("XKSM_NO_VIDX"))
         return 0;
-    int n = snprintf(out, cap, "%s.ptgt", f);
+    int n = snprintf(out, cap, "%s/port.ptgt", f);
     return n > 0 && (size_t)n < cap;
 }
 
@@ -1499,27 +1369,14 @@ static int thit_desc(const void *a, const void *b)
     return p->i < q->i ? -1 : p->i > q->i;
 }
 
-/* the port recorded in the store (semantic_meta key port), loaded on first use */
+/* the port recorded in the store (kv key semantic:port), loaded on first use */
 static xksm_status ensure_port(xksm *x)
 {
-    sqlite3_stmt *st = NULL;
     char path[4096] = {0};
-    if (sqlite3_prepare_v2(x->db, "SELECT value FROM semantic_meta WHERE key = 'port'", -1, &st,
-                           NULL) != SQLITE_OK)
-        return xksm__fail(x, XKSM_EIO, "port lookup: %s", sqlite3_errmsg(x->db));
-    int step = sqlite3_step(st);
-    if (step == SQLITE_ROW) {
-        const void *b = sqlite3_column_blob(st, 0);
-        size_t n = (size_t)sqlite3_column_bytes(st, 0);
-        if (b && n < sizeof path)
-            memcpy(path, b, n);
-    } else if (step != SQLITE_DONE) {
-        sqlite3_finalize(st);
-        return xksm__fail(x, XKSM_EIO, "port lookup: %s", sqlite3_errmsg(x->db));
-    }
-    sqlite3_finalize(st);
-    if (!path[0])
-        return XKSM_OK; /* none recorded */
+    size_t n = 0;
+    if (art_kv_get(x->art, "semantic:port", path, sizeof path - 1, &n) != XKSM_OK || n == 0)
+        return XKSM_OK;
+    path[n < sizeof path ? n : sizeof path - 1] = 0;
     return xksm_semantic_port_load(x, path);
 }
 
@@ -1586,16 +1443,9 @@ static int try_cold_embed_expanded(xksm *x, const char *text, size_t len,
 
     size_t pd = xksm__port_dim(x->port);
     int8_t *qcode = malloc(pd);
-    sqlite3_stmt *st_w = NULL, *st_id = NULL;
-    if (!qcode) {
+    float *wbuf = malloc(dim * sizeof *wbuf);
+    if (!qcode || !wbuf)
         rc = XKSM_ENOMEM;
-    } else if (sqlite3_prepare_v2(x->db,
-                                  "SELECT id, count, vec FROM semantic_vocab WHERE word = ?1", -1,
-                                  &st_w, NULL) != SQLITE_OK ||
-               sqlite3_prepare_v2(x->db, "SELECT count, vec FROM semantic_vocab WHERE id = ?1", -1,
-                                  &st_id, NULL) != SQLITE_OK) {
-        rc = xksm__fail(x, XKSM_EIO, "semantic lookup: %s", sqlite3_errmsg(x->db));
-    }
 
     size_t known = 0, added = 0;
     memset(out, 0, sizeof(float) * dim);
@@ -1608,27 +1458,16 @@ static int try_cold_embed_expanded(xksm *x, const char *text, size_t len,
 
         for (size_t qi = 0; qi < nq && rc == XKSM_OK; ++qi) {
             uint32_t wid = UINT32_MAX;
-            sqlite3_reset(st_w);
-            sqlite3_bind_text(st_w, 1, qt[qi].tok, (int)qt[qi].len, SQLITE_STATIC);
-            int step = sqlite3_step(st_w);
-            if (step == SQLITE_ROW) {
-                wid = (uint32_t)sqlite3_column_int64(st_w, 0);
-                uint64_t cnt = (uint64_t)sqlite3_column_int64(st_w, 1);
-                const float *wv = (const float *)sqlite3_column_blob(st_w, 2);
-                size_t vn = (size_t)sqlite3_column_bytes(st_w, 2);
-                if (wv && vn == dim * sizeof(float)) {
-                    float sif = (float)(m.sif_a / (m.sif_a + (double)cnt / (double)m.total_count));
-                    for (size_t occ = 0; occ < qt[qi].occ; ++occ) {
-                        for (size_t d = 0; d < dim; ++d)
-                            out[d] += sif * wv[d];
-                        ++known;
-                    }
-                } else {
-                    wid = UINT32_MAX;
+            uint64_t cnt = 0;
+            if (art_vocab_lookup(x->art, qt[qi].tok, &wid, &cnt, wbuf, dim)) {
+                float sif = (float)(m.sif_a / (m.sif_a + (double)cnt / (double)m.total_count));
+                for (size_t occ = 0; occ < qt[qi].occ; ++occ) {
+                    for (size_t d = 0; d < dim; ++d)
+                        out[d] += sif * wbuf[d];
+                    ++known;
                 }
-            } else if (step != SQLITE_DONE) {
-                rc = xksm__fail(x, XKSM_EIO, "semantic lookup: %s", sqlite3_errmsg(x->db));
-                break;
+            } else {
+                wid = UINT32_MAX;
             }
 
             if (xksm__port_stop(qt[qi].tok, qt[qi].len) || (wid != UINT32_MAX && o.unknown_only))
@@ -1658,15 +1497,8 @@ static int try_cold_embed_expanded(xksm *x, const char *text, size_t len,
                 uint32_t t = tb->tid[hit[h].i];
                 if (t == wid)
                     continue;
-                sqlite3_reset(st_id);
-                sqlite3_bind_int64(st_id, 1, (sqlite3_int64)t);
-                int tstep = sqlite3_step(st_id);
-                if (tstep == SQLITE_ROW) {
-                    uint64_t tcnt = (uint64_t)sqlite3_column_int64(st_id, 0);
-                    const float *tv = (const float *)sqlite3_column_blob(st_id, 1);
-                    size_t tvn = (size_t)sqlite3_column_bytes(st_id, 1);
-                    if (!tv || tvn != dim * sizeof(float))
-                        continue;
+                uint64_t tcnt = 0;
+                if (art_vocab_get_by_id(x->art, t, NULL, &tcnt, wbuf, dim)) {
                     if (dbg)
                         fprintf(stderr, "expand %.*s -> id=%u (%.3f)\n", (int)qt[qi].len,
                                 qt[qi].tok, t, (double)hit[h].score);
@@ -1674,19 +1506,15 @@ static int try_cold_embed_expanded(xksm *x, const char *text, size_t len,
                     float coeff = alpha * hit[h].score * tsif;
                     for (size_t occ = 0; occ < qt[qi].occ; ++occ)
                         for (size_t d = 0; d < dim; ++d)
-                            out[d] += coeff * tv[d];
+                            out[d] += coeff * wbuf[d];
                     ++taken;
-                } else if (tstep != SQLITE_DONE) {
-                    rc = xksm__fail(x, XKSM_EIO, "semantic id lookup: %s", sqlite3_errmsg(x->db));
-                    break;
                 }
             }
             added += taken * qt[qi].occ;
         }
     }
 
-    sqlite3_finalize(st_w);
-    sqlite3_finalize(st_id);
+    free(wbuf);
     free(qcode);
     free(qt);
     munmap(tmap, tmap_len);
@@ -1825,13 +1653,14 @@ xksm_status xksm_semantic_embed_expanded(xksm *x, const char *text, size_t len,
 
 xksm_status xksm_semantic_port_set(xksm *x, const char *path)
 {
-    if (!x || !path || strlen(path) >= 4096)
+    if (!x || !x->art || !path || strlen(path) >= 4096)
         return XKSM_EINVAL;
     xksm_status rc = xksm_semantic_port_load(x, path);
     if (rc != XKSM_OK)
         return rc;
-    if (!meta_put(x->db, "port", path, strlen(path)))
-        return xksm__fail(x, XKSM_EIO, "port record: %s", sqlite3_errmsg(x->db));
+    rc = art_kv_put(x->art, "semantic:port", path, strlen(path));
+    if (rc != XKSM_OK)
+        return xksm__fail(x, rc, "port record: %s", art_errmsg(x->art));
     return XKSM_OK;
 }
 
@@ -1885,178 +1714,95 @@ xksm_status xksm__semantic_recall_nosnip(xksm *x, const char *text, const xksm_e
 
 size_t xksm_semantic_built_memories(xksm *x)
 {
-    if (!x)
+    if (!x || !x->art)
         return 0;
-    sqlite3_stmt *st = NULL;
-    size_t n = 0;
-    if (sqlite3_prepare_v2(x->db, "SELECT value FROM semantic_meta WHERE key = 'memories'", -1, &st,
-                           NULL) == SQLITE_OK &&
-        sqlite3_step(st) == SQLITE_ROW) {
-        const void *b = sqlite3_column_blob(st, 0);
-        if (b && sqlite3_column_bytes(st, 0) == (int)sizeof(uint64_t)) {
-            uint64_t v;
-            memcpy(&v, b, sizeof v);
-            n = (size_t)v;
-        }
-    }
-    sqlite3_finalize(st);
-    return n;
+    return art_vocab_built_memories(x->art);
 }
 
 xksm_status xksm_semantic_update(xksm *x, size_t *embedded)
 {
-    if (!x)
+    if (!x || !x->art)
         return XKSM_EINVAL;
     if (embedded)
         *embedded = 0;
-    /* Check if any model exists before doing work (O(1) when nothing is unembedded). */
     size_t dim = xksm_semantic_dim(x);
     if (dim == 0)
         return xksm__fail(x, XKSM_ENOTFOUND, "no semantic model built");
 
+    (void)art_refresh(x->art);
     char wv[32] = {0};
     size_t wl = 0;
-    int64_t upto = 0, top = 0;
+    int64_t upto = 0;
     if (xksm_kv_get(x, "semantic:embedded_upto", wv, sizeof wv - 1, &wl) == XKSM_OK)
         upto = atoll(wv);
-    {
-        sqlite3_stmt *mx = NULL;
-        if (sqlite3_prepare_v2(x->db, "SELECT coalesce(max(id), 0) FROM memory", -1, &mx, NULL) !=
-            SQLITE_OK) {
-            sqlite3_finalize(mx);
-            return xksm__fail(x, XKSM_EIO, "semantic update: %s", sqlite3_errmsg(x->db));
-        }
-        int step = sqlite3_step(mx);
-        if (step == SQLITE_ROW)
-            top = sqlite3_column_int64(mx, 0);
-        else if (step != SQLITE_DONE) {
-            sqlite3_finalize(mx);
-            return xksm__fail(x, XKSM_EIO, "semantic update: %s", sqlite3_errmsg(x->db));
-        }
-        sqlite3_finalize(mx);
-    }
+    uint64_t n_slots = art_memory_slot_count(x->art);
+    int64_t top = (int64_t)n_slots;
     if (top <= upto)
-        return XKSM_OK; /* fast exit: nothing new since watermark! */
+        return XKSM_OK;
 
-    sqlite3_stmt *st = NULL;
     xksm_id *ids = NULL;
     size_t n = 0, cap = 0;
     xksm_status rc = XKSM_OK;
-    if (sqlite3_prepare_v2(x->db,
-                           "SELECT m.id FROM memory m WHERE m.id > ?1 AND m.id <= ?2 AND m.state = 1 "
-                           "AND NOT EXISTS (SELECT 1 FROM memory_vec v WHERE v.memory_id = m.id AND "
-                           "v.model = '" XKSM_SEMANTIC_MODEL "') ORDER BY m.id",
-                           -1, &st, NULL) != SQLITE_OK ||
-        sqlite3_bind_int64(st, 1, upto) != SQLITE_OK ||
-        sqlite3_bind_int64(st, 2, top) != SQLITE_OK) {
-        sqlite3_finalize(st);
-        return xksm__fail(x, XKSM_EIO, "semantic update: %s", sqlite3_errmsg(x->db));
-    }
-    int step;
-    while ((step = sqlite3_step(st)) == SQLITE_ROW) {
+    for (uint64_t s = (upto > 0 ? (uint64_t)upto : 0ull); s < n_slots; ++s) {
+        art_meta_hot mh;
+        if (!art_memory_slot_view(x->art, s, 1, &mh, NULL, NULL))
+            continue;
+        if (mh.has_vec)
+            continue;
         if (n == cap) {
             cap = cap ? 2 * cap : 256;
             xksm_id *ni = realloc(ids, sizeof *ni * cap);
-            if (!ni) {
-                rc = XKSM_ENOMEM;
-                break;
-            }
+            if (!ni) { rc = XKSM_ENOMEM; break; }
             ids = ni;
         }
-        ids[n++] = sqlite3_column_int64(st, 0);
+        ids[n++] = mh.id;
     }
-    if (rc == XKSM_OK && step != SQLITE_DONE)
-        rc = xksm__fail(x, XKSM_EIO, "semantic update: %s", sqlite3_errmsg(x->db));
-    sqlite3_finalize(st);
 
     size_t done = 0;
-    int destructive = 0;
     if (rc == XKSM_OK && n > 0) {
-        /* For a small batch (e.g. 1..8 new turns in a hook), point-lookup embedding avoids
-         * loading the entire 105k-row vocab table! For larger batches, load_model is faster. */
-        int use_cold = !sem_is_fresh(x) && n <= 8;
+        int use_cold = !sem_is_fresh(x) && n <= 32;
         if (!use_cold && (rc = load_model(x)) != XKSM_OK) {
             free(ids);
             return rc;
         }
         float *v = malloc(sizeof *v * dim);
-        int8_t *code = malloc(dim);
-        if (!v || !code) {
-            free(v);
-            free(code);
+        if (!v) {
             free(ids);
             return XKSM_ENOMEM;
         }
-        int64_t old_max = 0;
-        {
-            sqlite3_stmt *mx = NULL;
-            if (sqlite3_prepare_v2(x->db,
-                                   "SELECT coalesce(max(memory_id), 0) FROM memory_vec "
-                                   "WHERE model = '" XKSM_SEMANTIC_MODEL "'",
-                                   -1, &mx, NULL) == SQLITE_OK &&
-                sqlite3_step(mx) == SQLITE_ROW)
-                old_max = sqlite3_column_int64(mx, 0);
-            sqlite3_finalize(mx);
+        rc = art_begin(x->art);
+        if (rc != XKSM_OK) {
+            free(v);
+            free(ids);
+            return xksm__fail(x, rc, "semantic update: %s", art_errmsg(x->art));
         }
-        if (sqlite3_exec(x->db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
-            rc = xksm__fail(x, XKSM_EIO, "semantic update: %s", sqlite3_errmsg(x->db));
-        } else {
-            sqlite3_stmt *ins = NULL;
-            if (sqlite3_prepare_v2(x->db,
-                                   "INSERT OR REPLACE INTO memory_vec(memory_id, model, dim, vec, "
-                                   "code, scale) VALUES (?1, '" XKSM_SEMANTIC_MODEL
-                                   "', ?2, ?3, ?4, ?5)",
-                                   -1, &ins, NULL) != SQLITE_OK) {
-                rc = xksm__fail(x, XKSM_EIO, "semantic update: %s", sqlite3_errmsg(x->db));
+        for (size_t i = 0; i < n && rc == XKSM_OK; ++i) {
+            xksm_memory m;
+            if (xksm_memory_get(x, ids[i], &m) != XKSM_OK)
+                continue;
+            int has_vec = 0;
+            if (use_cold) {
+                xksm_status er = cold_embed_plain(x, m.text, m.text_len, v, dim);
+                if (er == XKSM_OK)
+                    has_vec = 1;
+                else if (er != XKSM_EINVAL)
+                    rc = er;
+            } else {
+                has_vec = embed_text(x->sem, &x->sem->v, m.text, m.text_len, v) > 0;
             }
-            for (size_t i = 0; i < n && rc == XKSM_OK; ++i) {
-                xksm_memory m;
-                if (xksm_memory_get(x, ids[i], &m) != XKSM_OK)
-                    continue;
-                int has_vec = 0;
-                if (use_cold) {
-                    xksm_status er = cold_embed_plain(x, m.text, m.text_len, v, dim);
-                    if (er == XKSM_OK)
-                        has_vec = 1;
-                    else if (er != XKSM_EINVAL)
-                        rc = er;
-                } else {
-                    has_vec = embed_text(x->sem, &x->sem->v, m.text, m.text_len, v) > 0;
-                }
-                xksm_memory_free(&m);
-                if (rc == XKSM_OK && has_vec) {
-                    xksm__normalize(v, dim);
-                    float scale = xksm__lattice_encode(v, dim, code);
-                    sqlite3_reset(ins);
-                    if (sqlite3_bind_int64(ins, 1, ids[i]) != SQLITE_OK ||
-                        sqlite3_bind_int64(ins, 2, (sqlite3_int64)dim) != SQLITE_OK ||
-                        sqlite3_bind_blob64(ins, 3, v, dim * sizeof(float), SQLITE_STATIC) != SQLITE_OK ||
-                        sqlite3_bind_blob64(ins, 4, code, dim, SQLITE_STATIC) != SQLITE_OK ||
-                        sqlite3_bind_double(ins, 5, (double)scale) != SQLITE_OK ||
-                        sqlite3_step(ins) != SQLITE_DONE) {
-                        rc = xksm__fail(x, XKSM_EIO, "semantic update insert: %s",
-                                        sqlite3_errmsg(x->db));
-                    } else {
-                        if (ids[i] <= old_max)
-                            destructive = 1;
-                        ++done;
-                    }
-                }
+            xksm_memory_free(&m);
+            if (rc == XKSM_OK && has_vec) {
+                xksm__normalize(v, dim);
+                rc = art_vec_put_f32_model(x->art, XKSM_SEMANTIC_MODEL, ids[i], v, dim);
+                if (rc == XKSM_OK)
+                    ++done;
             }
-            sqlite3_finalize(ins);
-            if (rc == XKSM_OK && sqlite3_exec(x->db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK)
-                rc = xksm__fail(x, XKSM_EIO, "semantic update commit: %s", sqlite3_errmsg(x->db));
-            if (rc != XKSM_OK)
-                sqlite3_exec(x->db, "ROLLBACK", NULL, NULL, NULL);
         }
+        if (rc == XKSM_OK)
+            rc = art_commit(x->art);
+        else
+            art_rollback(x->art);
         free(v);
-        free(code);
-        if (rc == XKSM_OK && done > 0) {
-            if (destructive)
-                xksm__vector_epoch_bump(x);
-            else
-                xksm__vindex_free(x);
-        }
     }
     if (rc == XKSM_OK && top > upto) {
         snprintf(wv, sizeof wv, "%lld", (long long)top);
@@ -2072,21 +1818,12 @@ size_t xksm_semantic_port_path(xksm *x, char *buf, size_t cap)
 {
     if (buf && cap)
         buf[0] = 0;
-    if (!x)
+    if (!x || !x->art)
         return 0;
-    sqlite3_stmt *st = NULL;
     size_t n = 0;
-    if (sqlite3_prepare_v2(x->db, "SELECT value FROM semantic_meta WHERE key = 'port'", -1, &st,
-                           NULL) == SQLITE_OK &&
-        sqlite3_step(st) == SQLITE_ROW) {
-        const void *b = sqlite3_column_blob(st, 0);
-        n = (size_t)sqlite3_column_bytes(st, 0);
-        if (b && buf && cap) {
-            size_t k = n < cap - 1 ? n : cap - 1;
-            memcpy(buf, b, k);
-            buf[k] = 0;
-        }
-    }
-    sqlite3_finalize(st);
+    if (art_kv_get(x->art, "semantic:port", buf, cap ? cap - 1 : 0, &n) != XKSM_OK)
+        return 0;
+    if (buf && cap)
+        buf[n < cap - 1 ? n : cap - 1] = 0;
     return n;
 }

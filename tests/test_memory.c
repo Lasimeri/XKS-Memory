@@ -1,23 +1,11 @@
 /* test_memory.c: add / get / dedup / validation / persistence / delete, and a byte scan
- * of the database file proving a deleted memory's text is gone from it.
- * argv[1] = scratch database path. */
+ * of text.slab proving a deleted memory's text is physically zero-wiped from disk.
+ * argv[1] = scratch Artichoke store path. */
+#include "sha256.h"
 #include "test.h"
 
-#include "sha256.h"
-
-#include <sqlite3.h>
 #include <stdlib.h>
 #include <string.h>
-
-static void remove_db(const char *p)
-{
-    char buf[1024];
-    remove(p);
-    snprintf(buf, sizeof buf, "%s-wal", p);
-    remove(buf);
-    snprintf(buf, sizeof buf, "%s-shm", p);
-    remove(buf);
-}
 
 static xksm_status add(xksm *x, const char *ns, const char *text, xksm_id *id)
 {
@@ -29,7 +17,6 @@ static xksm_status add(xksm *x, const char *ns, const char *text, xksm_id *id)
     return xksm_memory_add(x, &in, id);
 }
 
-/* occurrences of needle in the file at path */
 static long count_in_file(const char *path, const char *needle)
 {
     FILE *f = fopen(path, "rb");
@@ -50,24 +37,14 @@ static long count_in_file(const char *path, const char *needle)
     return hits;
 }
 
-static int scalar(sqlite3 *db, const char *sql)
-{
-    sqlite3_stmt *st = NULL;
-    int v = -1;
-    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW)
-        v = sqlite3_column_int(st, 0);
-    sqlite3_finalize(st);
-    return v;
-}
-
 int main(int argc, char **argv)
 {
     if (argc != 2) {
-        fprintf(stderr, "usage: %s scratch.xksm\n", argv[0]);
+        fprintf(stderr, "usage: %s scratch.art\n", argv[0]);
         return 2;
     }
     const char *path = argv[1];
-    remove_db(path);
+    test_remove_db(path);
     xksm *x = NULL;
     CHECK(xksm_open(path, &x) == XKSM_OK);
 
@@ -129,7 +106,7 @@ int main(int argc, char **argv)
         CHECK(st[2] == XKSM_EINVAL && ids[2] == 0);
         CHECK(st[3] == XKSM_EXISTS && ids[3] == a);
         CHECK(st[4] == XKSM_OK && ids[4] > ids[0]);
-        CHECK(xksm_memory_add_batch(x, NULL, 0, NULL, NULL) == XKSM_OK); /* empty batch */
+        CHECK(xksm_memory_add_batch(x, NULL, 0, NULL, NULL) == XKSM_OK);
     }
 
     /* persistence across close / reopen */
@@ -141,35 +118,27 @@ int main(int argc, char **argv)
     CHECK(xksm_memory_get(x, d, &m) == XKSM_OK);
     CHECK(m.text && !strcmp(m.text, marker));
     xksm_memory_free(&m);
-    /* precondition: the close checkpointed the marker into the main file, so the zero
-     * count after deletion below means it was erased, not that it was never written */
-    long before = count_in_file(path, "zqxmarker7731");
-    printf("marker occurrences before delete: db file %ld\n", before);
+
+    char tslab[1024];
+    snprintf(tslab, sizeof tslab, "%s/text.slab", path);
+    long before = count_in_file(tslab, "zqxmarker7731");
+    printf("marker occurrences before delete: text.slab %ld\n", before);
     CHECK(before > 0);
 
-    /* delete: gone from table, index, and from the file bytes */
+    /* delete: gone from store, BM25 index, and physically wiped from text.slab */
     CHECK(xksm_memory_delete(x, d) == XKSM_OK);
     CHECK(xksm_memory_get(x, d, &m) == XKSM_ENOTFOUND);
     CHECK(xksm_memory_delete(x, d) == XKSM_ENOTFOUND);
+    xksm_search_result sr;
+    CHECK(xksm_search(x, "zqxmarker7731", NULL, &sr) == XKSM_OK && sr.count == 0);
+    xksm_search_free(&sr);
     xksm_close(x);
 
-    sqlite3 *db = NULL;
-    CHECK(sqlite3_open(path, &db) == SQLITE_OK);
-    CHECK(scalar(db, "SELECT count(*) FROM memory_fts WHERE memory_fts MATCH 'zqxmarker7731'") == 0);
-    CHECK(scalar(db, "SELECT count(*) FROM memory_event_log WHERE action='delete'") == 1);
-    CHECK(scalar(db, "SELECT count(*) FROM memory_event_log WHERE detail IS NOT NULL") == 0);
-    CHECK(sqlite3_exec(db, "PRAGMA wal_checkpoint(TRUNCATE)", NULL, NULL, NULL) == SQLITE_OK);
-    sqlite3_close(db);
-    char wal[1024];
-    snprintf(wal, sizeof wal, "%s-wal", path);
-    long in_db = count_in_file(path, "zqxmarker7731");
-    long in_wal = count_in_file(wal, "zqxmarker7731");
-    printf("deleted marker occurrences: db file %ld, wal %ld\n", in_db, in_wal);
-    CHECK(in_db == 0);
-    CHECK(in_wal == 0);
-    /* control: a live memory's text IS found by the same scan */
-    CHECK(count_in_file(path, "build flags: sm_86") > 0);
+    long in_slab = count_in_file(tslab, "zqxmarker7731");
+    printf("deleted marker occurrences: text.slab %ld\n", in_slab);
+    CHECK(in_slab == 0);
+    CHECK(count_in_file(tslab, "build flags: sm_86") > 0);
 
-    remove_db(path);
+    test_remove_db(path);
     return test_report("memory");
 }

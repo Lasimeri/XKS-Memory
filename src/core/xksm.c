@@ -1,8 +1,8 @@
-/* xksm.c: handle lifecycle and shared core utilities. */
+/* xksm.c: handle lifecycle and shared core utilities (zero-SQLite Artichoke engine). */
 #define _POSIX_C_SOURCE 200809L
+#include "../semantic/port.h"
 #include "internal.h"
 #include "pool.h"
-#include "../semantic/port.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -34,30 +34,13 @@ xksm_status xksm__fail(xksm *x, xksm_status s, const char *fmt, ...)
     return s;
 }
 
-static int parse_env_threads(const char *name, int def)
-{
-    const char *e = getenv(name);
-    if (!e || !*e)
-        return def;
-    errno = 0;
-    char *end = NULL;
-    long v = strtol(e, &end, 10);
-    if (errno != 0 || end == e || *end != '\0')
-        return def;
-    if (v < 1)
-        return 1;
-    if (v > XKSM_THREADS_MAX)
-        return XKSM_THREADS_MAX;
-    return (int)v;
-}
-
 static int set_pool_threads(struct xksm_pool **pool, unsigned *field, int threads)
 {
     unsigned t = threads < 1                  ? 1u
                  : threads > XKSM_THREADS_MAX ? (unsigned)XKSM_THREADS_MAX
                                               : (unsigned)threads;
     if (t != *field) {
-        xksm__pool_destroy(*pool); /* rebuilt at the new size on next use */
+        xksm__pool_destroy(*pool);
         *pool = NULL;
         *field = t;
     }
@@ -76,44 +59,21 @@ xksm_status xksm_open(const char *path, xksm **out)
     if (!x)
         return XKSM_ENOMEM;
     *out = x;
-    x->threads = (unsigned)parse_env_threads("XKSM_THREADS", XKSM_THREADS_DEFAULT);
-    x->threads_embed = (unsigned)parse_env_threads("XKSM_EMBED_THREADS", XKSM_EMBED_THREADS_DEFAULT);
 
-    int rc = sqlite3_open_v2(path, &x->db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
-    if (rc != SQLITE_OK)
-        return xksm__fail(x, XKSM_EIO, "open %s: %s", path,
-                          x->db ? sqlite3_errmsg(x->db) : sqlite3_errstr(rc));
+    xksm_config cfg;
+    xksm_config_load(&cfg);
+    x->threads = (unsigned)cfg.threads;
+    x->threads_embed = (unsigned)cfg.embed_threads;
 
-    /* Set busy_timeout BEFORE PRAGMA journal_mode = WAL. SQLite can still return
-     * SQLITE_BUSY immediately (bypassing the busy handler) when multiple connections
-     * concurrently promote a brand-new 0-byte DB to WAL mode; retry with short backoff. */
-    sqlite3_busy_timeout(x->db, 10000);
+    xksm_status rc = art_open(path, 0, &x->art);
+    if (rc != XKSM_OK)
+        return xksm__fail(x, rc, "%s", art_errmsg(x->art));
+    x->schema = art_schema_version(x->art);
 
-    static const char *const k_pragmas = "PRAGMA journal_mode = WAL;"
-                                         "PRAGMA synchronous = NORMAL;"
-                                         "PRAGMA foreign_keys = ON;"
-                                         "PRAGMA secure_delete = ON;";
-    char *err = NULL;
-    int prc = SQLITE_OK;
-    for (int attempt = 0; attempt < 64; ++attempt) {
-        sqlite3_free(err);
-        err = NULL;
-        prc = sqlite3_exec(x->db, k_pragmas, NULL, NULL, &err);
-        if (prc == SQLITE_OK)
-            break;
-        if (prc != SQLITE_BUSY && prc != SQLITE_LOCKED)
-            break;
-        struct timespec ts = {0, (long)(1000000 + (attempt % 8) * 1000000)};
-        nanosleep(&ts, NULL);
-    }
-    if (prc != SQLITE_OK) {
-        xksm_status s = xksm__fail(x, XKSM_EIO, "pragmas: %s", err ? err : sqlite3_errstr(prc));
-        sqlite3_free(err);
-        return s;
-    }
-    sqlite3_free(err);
-    xksm_status s = xksm__migrate(x);
-    return s == XKSM_OK ? xksm__cache_init(x) : s;
+    rc = xksm__cache_init(x);
+    if (rc == XKSM_OK && cfg.cache_percent != XKSM_CACHE_PCT_DEFAULT)
+        (void)xksm_cache_set_percent(x, cfg.cache_percent);
+    return rc;
 }
 
 void xksm_close(xksm *x)
@@ -122,13 +82,10 @@ void xksm_close(xksm *x)
         return;
     xksm__semantic_free(x);
     xksm__port_close(x->port);
-    xksm__vindex_free(x);
     xksm__pool_destroy(x->pool);
     xksm__pool_destroy(x->pool_embed);
     xksm__cache_free(x);
-    xksm__memory_finalize(x);
-    sqlite3_close(x->db_ro);
-    sqlite3_close(x->db);
+    art_close(x->art);
     free(x);
 }
 
@@ -140,6 +97,44 @@ int xksm_schema_version(const xksm *x)
 const char *xksm_errmsg(const xksm *x)
 {
     return x ? x->err : "null handle";
+}
+
+xksm_status xksm_engine_stats(xksm *x, xksm_engine_info *out)
+{
+    if (!x || !x->art || !out)
+        return XKSM_EINVAL;
+    memset(out, 0, sizeof *out);
+    art_engine_stats es;
+    art_get_stats(x->art, &es);
+    out->generation = es.generation;
+    out->memories_active = es.memories_active;
+    out->memories_slots = es.memories_slots;
+    out->sources_count = es.sources_count;
+    out->vec_count = es.vec_count;
+    out->vec_dim = es.vec_dim;
+    out->vec_stride_u16 = es.vec_stride_u16;
+    out->vec_slab_bytes = es.vec_slab_bytes;
+    out->meta_hot_bytes = es.meta_hot_bytes;
+    out->text_slab_bytes = es.text_slab_bytes;
+    out->vocab_words = es.vocab_words;
+    out->vocab_bytes = es.vocab_bytes;
+    out->lex_bytes = es.lex_bytes;
+    out->lex_indexed_slots = es.lex_indexed_slots;
+    out->lex_tail_slots = es.lex_tail_slots;
+    out->total_disk_bytes = es.total_disk_bytes;
+    snprintf(out->engine, sizeof out->engine, "artichoke-v1");
+    snprintf(out->simd, sizeof out->simd, "%s", art_simd_name());
+    return XKSM_OK;
+}
+
+xksm_status xksm_lex_rebuild(xksm *x)
+{
+    if (!x || !x->art)
+        return XKSM_EINVAL;
+    xksm_status rc = art_lex_rebuild(x->art);
+    if (rc != XKSM_OK)
+        return xksm__fail(x, rc, "lex rebuild: %s", art_errmsg(x->art));
+    return XKSM_OK;
 }
 
 int64_t xksm__now_us(void)
@@ -197,17 +192,6 @@ int xksm__open_temp(const char *base_path, char *tmp_out, size_t tmp_cap)
             return -1;
     }
     return -1;
-}
-
-int64_t xksm__data_version(sqlite3 *db)
-{
-    sqlite3_stmt *st = NULL;
-    int64_t v = -1;
-    if (sqlite3_prepare_v2(db, "PRAGMA data_version", -1, &st, NULL) == SQLITE_OK &&
-        sqlite3_step(st) == SQLITE_ROW)
-        v = sqlite3_column_int64(st, 0);
-    sqlite3_finalize(st);
-    return v;
 }
 
 struct xksm_pool *xksm__pool(xksm *x)

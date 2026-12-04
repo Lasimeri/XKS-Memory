@@ -98,6 +98,6 @@ sh "$src/tools/install.sh" --prefix "$prefix" --no-claude --uninstall
 [ ! -e "$HOME/.omp/agent/hooks/pre/xks-memory.ts" ] || fail "uninstall did not remove default omp hook"
 [ ! -e "$HOME/.omp/profiles/custom/agent/hooks/pre/xks-memory.ts" ] || fail "uninstall did not remove profile omp hook"
 grep -q '"other-tool"' "$HOME/.omp/agent/mcp.json" || fail "uninstall clobbered sibling MCP server"
-[ -f "$XKSM_HOME/.index/agents.xksm" ] || fail "uninstall touched memories in $XKSM_HOME!"
+[ -d "$XKSM_HOME/.index/agents.art" ] || fail "uninstall touched memories in $XKSM_HOME!"
 
 echo "== install_smoke: ALL CHECKS PASSED"

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(xks_memory VERSION 0.5.0 LANGUAGES C)
+project(xks_memory VERSION 0.6.0 LANGUAGES C)
 
 # one version: the public header, this project, the TUI crate and the Claude Code plugin must
 # agree, or configuring fails (a release can never ship two version numbers)
@@ -28,22 +28,30 @@ option(XKSM_WERROR "Treat warnings as errors" ON)
 set(XKSM_SQLITE_AMALGAMATION "" CACHE FILEPATH "Optional path to sqlite3.c amalgamation for static builds")
 
 find_package(Threads REQUIRED)
-if(XKSM_SQLITE_AMALGAMATION)
-  get_filename_component(_xksm_sq_dir "${XKSM_SQLITE_AMALGAMATION}" DIRECTORY)
-  add_library(xksm_sqlite_amalg STATIC "${XKSM_SQLITE_AMALGAMATION}")
-  target_include_directories(xksm_sqlite_amalg PUBLIC "${_xksm_sq_dir}")
-  target_compile_definitions(xksm_sqlite_amalg PUBLIC
-    SQLITE_ENABLE_FTS5=1
-    SQLITE_THREADSAFE=1
-    SQLITE_DEFAULT_MEMSTATUS=0
-    SQLITE_OMIT_LOAD_EXTENSION=1)
-  set(XKSM_SQLITE_TARGET xksm_sqlite_amalg)
-else()
-  find_package(SQLite3 3.42 REQUIRED)
-  if(TARGET SQLite3::SQLite3)
-    set(XKSM_SQLITE_TARGET SQLite3::SQLite3)
+option(XKSM_BUILD_PORT "Build standalone artichoke SQL-to-Artichoke migration tool (links SQLite3 read-only)" ON)
+set(XKSM_SQLITE_TARGET "")
+if(XKSM_BUILD_PORT)
+  if(XKSM_SQLITE_AMALGAMATION)
+    get_filename_component(_xksm_sq_dir "${XKSM_SQLITE_AMALGAMATION}" DIRECTORY)
+    add_library(xksm_sqlite_amalg STATIC "${XKSM_SQLITE_AMALGAMATION}")
+    target_include_directories(xksm_sqlite_amalg PUBLIC "${_xksm_sq_dir}")
+    target_compile_definitions(xksm_sqlite_amalg PUBLIC
+      SQLITE_ENABLE_FTS5=1
+      SQLITE_THREADSAFE=1
+      SQLITE_DEFAULT_MEMSTATUS=0
+      SQLITE_OMIT_LOAD_EXTENSION=1)
+    set(XKSM_SQLITE_TARGET xksm_sqlite_amalg)
   else()
-    set(XKSM_SQLITE_TARGET SQLite::SQLite3)
+    find_package(SQLite3 QUIET)
+    if(SQLite3_FOUND)
+      if(TARGET SQLite3::SQLite3)
+        set(XKSM_SQLITE_TARGET SQLite3::SQLite3)
+      else()
+        set(XKSM_SQLITE_TARGET SQLite::SQLite3)
+      endif()
+    else()
+      message(STATUS "xksm: SQLite3 not found; skipping standalone artichoke SQL-porting binary (runtime xksm is zero-SQLite)")
+    endif()
   endif()
 endif()
 
@@ -53,7 +61,11 @@ if(XKSM_WERROR)
 endif()
 
 add_library(xksm
+  src/artichoke/artichoke_simd.c
+  src/artichoke/artichoke_store.c
+  src/artichoke/artichoke_lex.c
   src/core/xksm.c
+  src/core/config.c
   src/core/kv.c
   src/core/session.c
   src/core/mirror.c
@@ -61,7 +73,6 @@ add_library(xksm
   src/core/backup.c
   src/core/crypto.c
   src/core/sha256.c
-  src/storage/schema.c
   src/memory/memory.c
   src/cache/cache.c
   src/ingest/import.c
@@ -80,8 +91,8 @@ add_library(xksm
   src/vector/backend.c)
 target_include_directories(xksm
   PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include
-  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
-target_link_libraries(xksm PUBLIC ${XKSM_SQLITE_TARGET} Threads::Threads m)
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/core ${CMAKE_CURRENT_SOURCE_DIR}/src/artichoke)
+target_link_libraries(xksm PUBLIC Threads::Threads m)
 target_compile_options(xksm PRIVATE ${XKSM_WARN})
 
 add_executable(xksm_cli cli/main.c cli/harness.c)
@@ -89,13 +100,23 @@ set_target_properties(xksm_cli PROPERTIES OUTPUT_NAME xksm)
 target_link_libraries(xksm_cli PRIVATE xksm)
 target_compile_options(xksm_cli PRIVATE ${XKSM_WARN})
 
+if(XKSM_SQLITE_TARGET)
+  add_executable(artichoke_cli tools/artichoke_port.c)
+  set_target_properties(artichoke_cli PROPERTIES OUTPUT_NAME artichoke)
+  target_link_libraries(artichoke_cli PRIVATE xksm ${XKSM_SQLITE_TARGET})
+  target_include_directories(artichoke_cli PRIVATE src/core src/artichoke)
+  target_compile_options(artichoke_cli PRIVATE ${XKSM_WARN})
+  install(TARGETS artichoke_cli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
+
 enable_testing()
-foreach(t schema sha256 crypto memory cache import structured agents vector search lexical vecstore hybrid linalg semantic concurrency corrupt_edges backup)
+foreach(t artichoke schema sha256 crypto memory cache import structured agents vector search lexical vecstore hybrid linalg semantic concurrency corrupt_edges backup)
   add_executable(test_${t} tests/test_${t}.c)
   target_link_libraries(test_${t} PRIVATE xksm)
-  target_include_directories(test_${t} PRIVATE src/core)
+  target_include_directories(test_${t} PRIVATE src/core src/artichoke)
   target_compile_options(test_${t} PRIVATE ${XKSM_WARN})
 endforeach()
+add_test(NAME artichoke COMMAND test_artichoke ${CMAKE_CURRENT_BINARY_DIR}/test_artichoke)
 add_test(NAME schema COMMAND test_schema ${CMAKE_CURRENT_BINARY_DIR}/test_schema.xksm)
 add_test(NAME sha256 COMMAND test_sha256)
 add_test(NAME crypto COMMAND test_crypto ${CMAKE_CURRENT_BINARY_DIR})
@@ -217,8 +238,8 @@ if(XKSM_TUI)
             CARGO_TARGET_DIR=${XKSM_TUI_TARGET_DIR}
             ${CARGO} test --release --offline --locked --quiet
             --manifest-path ${CMAKE_CURRENT_SOURCE_DIR}/tui/Cargo.toml)
-  add_test(NAME tui_golden COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/tui_golden.sh
-           ${XKSM_TUI_BIN} $<TARGET_FILE:xksm_cli> ${CMAKE_CURRENT_BINARY_DIR}/tui_golden)
+  add_test(NAME xksm-tui COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/xksm-tui.sh
+           ${XKSM_TUI_BIN} $<TARGET_FILE:xksm_cli> ${CMAKE_CURRENT_BINARY_DIR}/xksm-tui-scratch)
 endif()
 # tests that may initialize an OpenCL platform: driver-internal allocations are suppressed
 set_property(TEST semantic APPEND PROPERTY ENVIRONMENT

@@ -249,46 +249,30 @@ xksm_status xksm_import_buffer(xksm *x, const char *uri, const void *data, size_
     }
 
     xksm_status rc = XKSM_OK;
-    sqlite3_stmt *st = NULL;
     int64_t now = xksm__now_us();
-    if (sqlite3_exec(x->db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
-        rc = xksm__fail(x, XKSM_EIO, "begin: %s", sqlite3_errmsg(x->db));
+    if ((rc = art_begin(x->art)) != XKSM_OK) {
+        rc = xksm__fail(x, rc, "begin: %s", art_errmsg(x->art));
         goto out;
     }
     /* identical source already stored: report it, write nothing */
-    if (sqlite3_prepare_v2(x->db, "SELECT id FROM source WHERE sha256 = ?1", -1, &st, NULL) !=
-            SQLITE_OK ||
-        sqlite3_bind_blob(st, 1, sum, 32, SQLITE_STATIC) != SQLITE_OK)
-        goto sql_error;
-    int step = sqlite3_step(st);
-    if (step == SQLITE_ROW) {
-        res->source_id = sqlite3_column_int64(st, 0);
-        sqlite3_finalize(st);
-        st = NULL;
-        sqlite3_exec(x->db, "COMMIT", NULL, NULL, NULL);
-        rc = XKSM_EXISTS;
-        goto out;
+    {
+        int64_t existing_sid = 0;
+        if (art_source_find_sha256(x->art, sum, &existing_sid) == XKSM_EXISTS) {
+            res->source_id = existing_sid;
+            (void)art_commit(x->art);
+            rc = XKSM_EXISTS;
+            goto out;
+        }
     }
-    if (step != SQLITE_DONE)
-        goto sql_error;
-    sqlite3_finalize(st);
-    st = NULL;
 
-    if (sqlite3_prepare_v2(x->db,
-                           "INSERT INTO source(kind, uri, sha256, bytes, imported_us, body) "
-                           "VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                           -1, &st, NULL) != SQLITE_OK ||
-        sqlite3_bind_text(st, 1, kind_name[fmt], -1, SQLITE_STATIC) != SQLITE_OK ||
-        sqlite3_bind_text(st, 2, uri, -1, SQLITE_STATIC) != SQLITE_OK ||
-        sqlite3_bind_blob(st, 3, sum, 32, SQLITE_STATIC) != SQLITE_OK ||
-        sqlite3_bind_int64(st, 4, (sqlite3_int64)len) != SQLITE_OK ||
-        sqlite3_bind_int64(st, 5, now) != SQLITE_OK ||
-        sqlite3_bind_blob64(st, 6, len ? data : "", len, SQLITE_STATIC) != SQLITE_OK ||
-        sqlite3_step(st) != SQLITE_DONE)
-        goto sql_error;
-    sqlite3_finalize(st);
-    st = NULL;
-    res->source_id = sqlite3_last_insert_rowid(x->db);
+    {
+        int64_t sid = 0;
+        rc = art_source_put_ex(x->art, 0, kind_name[fmt], uri, len ? data : "", len, 1, sum, now,
+                               &sid);
+        if (rc != XKSM_OK)
+            goto art_error;
+        res->source_id = sid;
+    }
 
     for (size_t i = 0; i < sp.n; ++i) {
         xksm_memory_in in = {0};
@@ -311,7 +295,7 @@ xksm_status xksm_import_buffer(xksm *x, const char *uri, const void *data, size_
             if (need > hcap) {
                 char *nb = realloc(hbuf, need);
                 if (!nb) {
-                    sqlite3_exec(x->db, "ROLLBACK", NULL, NULL, NULL);
+                    art_rollback(x->art);
                     rc = XKSM_ENOMEM;
                     memset(res, 0, sizeof *res);
                     goto out;
@@ -330,26 +314,23 @@ xksm_status xksm_import_buffer(xksm *x, const char *uri, const void *data, size_
         else if (s == XKSM_EXISTS)
             ++res->duplicates;
         else { /* EINVAL here would be a chunker bug: refuse the whole import */
-            sqlite3_exec(x->db, "ROLLBACK", NULL, NULL, NULL);
+            art_rollback(x->art);
             rc = s;
             memset(res, 0, sizeof *res);
             goto out;
         }
     }
     res->chunks = sp.n;
-    if (sqlite3_exec(x->db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK)
-        goto sql_error;
+    if ((rc = art_commit(x->art)) != XKSM_OK)
+        goto art_error;
     xksm__cache_records_delta(x, (int64_t)res->added);
     goto out;
 
-sql_error:
-    rc = xksm__fail(x, XKSM_EIO, "import %s: %s", uri, sqlite3_errmsg(x->db));
-    sqlite3_finalize(st);
-    st = NULL;
-    sqlite3_exec(x->db, "ROLLBACK", NULL, NULL, NULL);
+art_error:
+    rc = xksm__fail(x, rc == XKSM_OK ? XKSM_EIO : rc, "import %s: %s", uri, art_errmsg(x->art));
+    art_rollback(x->art);
     memset(res, 0, sizeof *res);
 out:
-    sqlite3_finalize(st);
     free(sp.v);
     free(rec_of);
     xksm__records_free(&recs);

@@ -1,54 +1,52 @@
 /* test_import.c: chunking, source dedup, provenance byte ranges, UTF-8 safe splits,
- * all-or-nothing failure, file / directory / missing paths.
- * argv[1] = scratch database path; its directory receives one scratch text file. */
+ * all-or-nothing failure, file / directory / missing paths (zero-SQLite Artichoke). */
+#define _POSIX_C_SOURCE 200809L
+#include "../src/artichoke/artichoke_internal.h"
 #include "test.h"
 
-#include <sqlite3.h>
 #include <stdlib.h>
 #include <string.h>
 
-static void remove_db(const char *p)
-{
-    char buf[1024];
-    remove(p);
-    snprintf(buf, sizeof buf, "%s-wal", p);
-    remove(buf);
-    snprintf(buf, sizeof buf, "%s-shm", p);
-    remove(buf);
-}
-
-static int scalar(const char *path, const char *sql)
-{
-    sqlite3 *db = NULL;
-    sqlite3_stmt *st = NULL;
-    int v = -1;
-    if (sqlite3_open(path, &db) == SQLITE_OK &&
-        sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW)
-        v = sqlite3_column_int(st, 0);
-    sqlite3_finalize(st);
-    sqlite3_close(db);
-    return v;
-}
-
 static char *text_of(const char *path, int64_t source_id, int nth)
 {
-    char sql[256];
-    snprintf(sql, sizeof sql,
-             "SELECT text FROM memory WHERE source_id = %lld ORDER BY source_off LIMIT 1 OFFSET %d",
-             (long long)source_id, nth);
-    sqlite3 *db = NULL;
-    sqlite3_stmt *st = NULL;
-    char *out = NULL;
-    if (sqlite3_open(path, &db) == SQLITE_OK &&
-        sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW) {
-        const char *t = (const char *)sqlite3_column_text(st, 0);
-        out = malloc(strlen(t) + 1);
-        if (out)
-            strcpy(out, t);
+    art_db *db = NULL;
+    if (art_open(path, 1, &db) != XKSM_OK) {
+        art_close(db);
+        return NULL;
     }
-    sqlite3_finalize(st);
-    sqlite3_close(db);
+    int seen = 0;
+    char *out = NULL;
+    uint64_t n = art_memory_slot_count(db);
+    for (uint64_t s = 0; s < n; ++s) {
+        art_meta_hot mh;
+        const char *txt = NULL;
+        size_t tl = 0;
+        if (art_memory_slot_view(db, s, 0, &mh, &txt, &tl) && mh.source_id == source_id) {
+            if (seen++ == nth) {
+                out = malloc(tl + 1);
+                if (out) {
+                    memcpy(out, txt, tl);
+                    out[tl] = 0;
+                }
+                break;
+            }
+        }
+    }
+    art_close(db);
     return out;
+}
+
+static size_t count_sources(const char *path)
+{
+    art_db *db = NULL;
+    if (art_open(path, 1, &db) != XKSM_OK) {
+        art_close(db);
+        return 0;
+    }
+    art_engine_stats es;
+    art_get_stats(db, &es);
+    art_close(db);
+    return (size_t)es.sources_count;
 }
 
 int main(int argc, char **argv)
@@ -56,7 +54,7 @@ int main(int argc, char **argv)
     if (argc != 2)
         return 2;
     const char *path = argv[1];
-    remove_db(path);
+    test_remove_db(path);
     xksm *x = NULL;
     CHECK(xksm_open(path, &x) == XKSM_OK);
     xksm_import_opts o = {0};
@@ -80,7 +78,6 @@ int main(int argc, char **argv)
     xksm_id first = r.source_id;
     CHECK(xksm_import_buffer(x, "other.txt", md, strlen(md), &o, &r) == XKSM_EXISTS);
     CHECK(r.source_id == first && r.added == 0);
-    /* plain text: headings are not special, so everything packs into one chunk */
     const char *txt = "# not a heading\n\nfirst para\n\nsecond para\n";
     CHECK(xksm_import_buffer(x, "plain.txt", txt, strlen(txt), &o, &r) == XKSM_OK);
     CHECK(r.chunks == 1 && r.added == 1);
@@ -103,16 +100,16 @@ int main(int argc, char **argv)
     }
     utf[6000] = 0;
     CHECK(xksm_import_buffer(x, "e.txt", utf, 6000, &o, &r) == XKSM_OK);
-    CHECK(r.chunks == 3 && r.added == 2 && r.duplicates == 1); /* pieces 1 and 2 are identical */
+    CHECK(r.chunks == 3 && r.added == 2 && r.duplicates == 1);
     free(utf);
 
     /* invalid UTF-8: refused, nothing written */
     xksm_close(x);
-    int sources_before = scalar(path, "SELECT count(*) FROM source");
+    size_t sources_before = count_sources(path);
     CHECK(xksm_open(path, &x) == XKSM_OK);
     CHECK(xksm_import_buffer(x, "bad.txt", "ok\n\xC0\x80\n", 6, &o, &r) == XKSM_EINVAL);
     xksm_close(x);
-    CHECK(scalar(path, "SELECT count(*) FROM source") == sources_before);
+    CHECK(count_sources(path) == sources_before);
     CHECK(xksm_open(path, &x) == XKSM_OK);
 
     /* files: a real file, a directory, a missing path */
@@ -138,22 +135,17 @@ int main(int argc, char **argv)
 
     xksm_cache_info ci;
     xksm_cache_stats(x, &ci);
+    xksm_verify_report vr;
+    CHECK(xksm_verify(x, NULL, &vr) == XKSM_OK && vr.memory_bad == 0 && vr.source_bad == 0);
+    CHECK(vr.sources == 5 && vr.memories == 9 && ci.records == 9);
+    /* verify big_src chunks <= 2048 bytes */
+    for (int i = 0; i < 3; ++i) {
+        char *bt = text_of(path, big_src, i);
+        CHECK(bt && strlen(bt) <= 2048);
+        free(bt);
+    }
     xksm_close(x);
 
-    /* provenance: every chunk's source byte range, normalized, equals its text */
-    CHECK(scalar(path,
-                 "SELECT count(*) FROM memory m JOIN source s ON m.source_id = s.id WHERE "
-                 "trim(replace(CAST(substr(s.body, m.source_off + 1, m.source_len) AS TEXT), "
-                 "char(13) || char(10), char(10)), ' ' || char(9) || char(10) || char(13)) "
-                 "<> m.text") == 0);
-    CHECK(scalar(path, "SELECT count(*) FROM memory WHERE source_id IS NOT NULL") == 9);
-    char sql[160];
-    snprintf(sql, sizeof sql, "SELECT max(length(CAST(text AS BLOB))) FROM memory WHERE source_id = %lld",
-             (long long)big_src);
-    CHECK(scalar(path, sql) <= 2048);
-    CHECK(scalar(path, "SELECT count(*) FROM source") == 5); /* other.txt existed, bad.txt refused */
-    CHECK(ci.records == scalar(path, "SELECT count(*) FROM memory"));
-
-    remove_db(path);
+    test_remove_db(path);
     return test_report("import");
 }

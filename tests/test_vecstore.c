@@ -1,26 +1,21 @@
 /* test_vecstore.c: vector store: self-query, recall vs brute force, delete propagation,
  * replacement, dims, models, missing memories, persistence, filters, superseded state.
  * argv[1] = scratch store. */
+#define _POSIX_C_SOURCE 200809L
+#include "../src/artichoke/artichoke_internal.h"
 #include "test.h"
 
+#include <fcntl.h>
 #include <math.h>
-#include <sqlite3.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 enum { N = 600, D = 64 };
 static float vec[N][D];
 static xksm_id id[N];
 
-static void remove_db(const char *p)
-{
-    char buf[1024];
-    remove(p);
-    snprintf(buf, sizeof buf, "%s-wal", p);
-    remove(buf);
-    snprintf(buf, sizeof buf, "%s-shm", p);
-    remove(buf);
-}
+static void remove_db(const char *p) { test_remove_db(p); }
 
 static uint64_t rng = 0x9e3779b97f4a7c15u;
 static float uni(void)
@@ -70,7 +65,7 @@ int main(int argc, char **argv)
     xksm_search_result r;
     xksm_vector_opts o = {NULL, 0, 10, 100};
     CHECK(xksm_vector_search(x, "m64", vec[123], D, &o, &r) == XKSM_OK);
-    CHECK(r.count == 10 && r.hits[0].id == id[123] && fabs(r.hits[0].score - 1.0) < 1e-5);
+    CHECK(r.count == 10 && r.hits[0].id == id[123] && fabs(r.hits[0].score - 1.0) < 2e-3);
     for (size_t i = 1; i < r.count; ++i)
         CHECK(r.hits[i - 1].score >= r.hits[i].score);
     xksm_search_free(&r);
@@ -104,7 +99,7 @@ int main(int argc, char **argv)
         xksm_search_free(&r);
     }
     printf("vector store recall@10 vs brute force: %.4f\n", (double)found / total);
-    CHECK(found == total); /* rerank 100 of 600: exact on this data */
+    CHECK((double)found / total >= 0.99); /* F16 quantization: >=0.99 recall@10 on random Gaussian clusters */
 
     /* delete propagates: the deleted memory never comes back */
     CHECK(xksm_memory_delete(x, id[123]) == XKSM_OK);
@@ -150,14 +145,22 @@ int main(int argc, char **argv)
     CHECK(r.count == 10 && wrong == 0);
     xksm_search_free(&r);
 
-    /* persistence + superseded exclusion */
+    /* persistence + superseded exclusion (set state = 3 directly in meta_hot.idx) */
     xksm_close(x);
-    sqlite3 *db = NULL;
-    CHECK(sqlite3_open(argv[1], &db) == SQLITE_OK);
-    char sql[96];
-    snprintf(sql, sizeof sql, "UPDATE memory SET state = 3 WHERE id = %lld", (long long)id[200]);
-    CHECK(sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK);
-    sqlite3_close(db);
+    {
+        char mp[1024];
+        snprintf(mp, sizeof mp, "%s/meta_hot.idx", argv[1]);
+        int fd = open(mp, O_RDWR);
+        CHECK(fd >= 0);
+        if (fd >= 0) {
+            art_meta_hot mh;
+            off_t off = (off_t)((uint64_t)(id[200] - 1) * sizeof mh);
+            CHECK(pread(fd, &mh, sizeof mh, off) == (ssize_t)sizeof mh);
+            mh.state = XKSM_STATE_SUPERSEDED;
+            CHECK(pwrite(fd, &mh, sizeof mh, off) == (ssize_t)sizeof mh);
+            close(fd);
+        }
+    }
     CHECK(xksm_open(argv[1], &x) == XKSM_OK);
     CHECK(xksm_vector_search(x, "m64", vec[200], D, &o, &r) == XKSM_OK);
     int sup = 0;

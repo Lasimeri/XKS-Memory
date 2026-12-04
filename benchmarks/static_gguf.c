@@ -14,7 +14,6 @@
 
 #include <fcntl.h>
 #include <math.h>
-#include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -573,30 +572,28 @@ int main(int argc, char **argv)
     printf("vocab %u pieces, dim %u, max piece %u bytes, parsed in %.3f s\n", m.nvocab, m.dim,
            m.maxlen, now_s() - t0);
 
-    sqlite3 *db = NULL;
-    sqlite3_stmt *st = NULL;
-    if (sqlite3_open(argv[2], &db) != SQLITE_OK ||
-        sqlite3_prepare_v2(db, "SELECT id, text FROM memory WHERE state = 1 ORDER BY id", -1, &st,
-                           NULL) != SQLITE_OK)
+    xksm *x_rd = NULL;
+    xksm_id *all_ids = NULL;
+    size_t n_all = 0;
+    if (xksm_open(argv[2], &x_rd) != XKSM_OK ||
+        xksm_memory_ids(x_rd, NULL, 0, 0, &all_ids, &n_all) != XKSM_OK)
         return 1;
-    size_t cap = 4096, n = 0;
-    xksm_id *ids = malloc(sizeof *ids * cap);
-    char **texts = malloc(sizeof *texts * cap);
-    while (sqlite3_step(st) == SQLITE_ROW) {
-        if (n == cap) {
-            cap *= 2;
-            ids = realloc(ids, sizeof *ids * cap);
-            texts = realloc(texts, sizeof *texts * cap);
-        }
-        ids[n] = sqlite3_column_int64(st, 0);
-        const char *t = (const char *)sqlite3_column_text(st, 1);
-        texts[n] = malloc(strlen(t) + 32);
+    size_t n = 0;
+    xksm_id *ids = malloc(sizeof *ids * (n_all ? n_all : 1));
+    char **texts = malloc(sizeof *texts * (n_all ? n_all : 1));
+    for (size_t i = 0; i < n_all; ++i) {
+        xksm_memory mem;
+        if (xksm_memory_get(x_rd, all_ids[i], &mem) != XKSM_OK)
+            continue;
+        ids[n] = mem.id;
+        texts[n] = malloc(mem.text_len + 32);
         strcpy(texts[n], "search_document: ");
-        strcat(texts[n], t);
+        strcat(texts[n], mem.text);
+        xksm_memory_free(&mem);
         ++n;
     }
-    sqlite3_finalize(st);
-    sqlite3_close(db);
+    free(all_ids);
+    xksm_close(x_rd);
 
     size_t bufcap = 1 << 20, tcap = 1 << 18;
     char *buf = malloc(bufcap * 2);

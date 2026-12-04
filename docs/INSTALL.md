@@ -1,67 +1,64 @@
-# Installing, backing up, and recovering XKS-Memory
+# Installing, migrating, backing up, and recovering XKS-Memory
 
-XKS-Memory is distributed as source only. Everything below starts from a clone of the
-repository; no pre-compiled binary is used or needed. The same steps rebuild a machine whose
-copy of the source was lost.
+XKS-Memory is built from source (or packaged as a zero-glibc static `musl` Linux binary via
+`tools/build-static-linux.sh`). Everything below starts from a clone of the repository; the
+same steps rebuild a machine whose local copy was lost.
 
 ## 1. What lives where
 
-Three things exist, and only the first is in the repository:
-
 | What | Where | Recoverable from |
 |---|---|---|
-| The program (C library, `xksm` CLI, `xksm-tui`, agent integrations) | this repository; installed to `~/.local` (or `--prefix DIR`) | a clone of the repository (this guide) |
-| Your memories | `~/XKS-memories/` (`$XKSM_HOME`): `.index/agents.xksm` (+ `-wal`, `-shm`) is the authoritative store; `HARNESS/DATE_SESSION/*.md` are readable copies of each turn; `.backups/` holds atomic local snapshots (mode `600`); `.exports/` holds exported Markdown sessions (mode `600`); `.vidx-*` and `.ptgt` beside the index are derived caches | a verified live-safe backup (`xksm backup` or `xksm backup --github`); never in the repository |
-| The semantic port (optional) | the file recorded in the store (`xksm port`), typically outside both | a copy of the file, or rebuilt (section 6) |
+| The program (C library, `xksm` CLI, `xksm-tui`, optional `artichoke` tool, agent integrations) | this repository; installed to `~/.local` (or `--prefix DIR`) | a clone of the repository (this guide) |
+| Configuration | `~/.config/xks-memory/config.ini` (shared across CLI, hooks, MCP, and `xksm-tui` Tab 8) | recreated with defaults or edited in `xksm-tui` Tab `8 Config & Tuning` |
+| Your memories | `~/XKS-memories/` (`$XKSM_HOME`, mode `700`): `.index/agents.art/` is the zero-SQLite Artichoke MVCC authoritative store (`super.0`/`super.1`, `meta_hot.idx`, `meta_ext.idx`, `hashes.idx`, `vectors.f16`, `text.slab`, `sources.{idx,slab}`, `source_meta.slab`, `vocab.f16`, `lex.inv`, `ns.tbl`, `models.tbl`, `sessions.idx`, `kv.bin`, `events.log`, `lock`); `HARNESS/DATE_SESSION/*.md` are readable mirrors of each turn; `.backups/` holds single-file `.art` snapshots (mode `600`); `.exports/` holds plain or CNSA 2.0 encrypted disk exports (mode `600`) | a verified `.art` backup (`xksm backup` or `xksm backup --github` + `-keys` escrow); never in the repository |
+| The semantic port (optional) | the `.port` file recorded in the store (`xksm port`), typically outside both | a copy of the file, or rebuilt (section 7) |
 
 ## 2. Requirements
 
+Runtime binaries (`libxksm.a`, `xksm`, `xksm-tui`) have **zero SQLite dependency** (`ldd` clean).
+
 | Needed | Version | Why |
 |---|---|---|
-| C compiler | C17 (`gcc`, `clang`) | the library, CLI, and TUI POSIX shim (`termshim.c`) |
+| C compiler | C17 (`gcc`, `clang`) | `libxksm`, `xksm`, `artichoke`, and TUI POSIX shim (`termshim.c`) |
 | CMake | 3.20 or newer | build |
-| SQLite development files | **3.42 or newer**, with FTS5 | the store (FTS5 `secure-delete` + `VACUUM INTO`) |
-| `sqlite3` command | any | test suite store inspection (optional under `--no-test`) |
 | Ninja | optional | faster builds; otherwise the default generator |
-| Rust (`cargo`) | optional, **MSRV >= 1.75** | `xksm-tui` (zero external crates, offline build; older Cargo automatically falls back to `-DXKSM_TUI=OFF`) |
-| OpenCL | optional | opt-in GPU path of the word-vector table build |
+| Rust (`cargo`) | optional, **MSRV >= 1.75** | `xksm-tui` (zero external crates, zero SQLite linkage, offline build; older Cargo automatically falls back to `-DXKSM_TUI=OFF`) |
+| SQLite development files (`libsqlite3`) | **optional** | ONLY needed if building the standalone `artichoke` SQLite->Artichoke migration tool (`artichoke port` / `verify-parity`, opened strictly read-only) |
+| `gh` CLI | optional | private GitHub CNSA 2.0 encrypted backup, `-keys` escrow, restore, and `xksm sync` |
+| OpenCL | optional | opt-in GPU path of the word-vector table build (`gpu = 1` or `2`) |
 
-`tools/install.sh --check` probes every requirement (compiling and running a real SQLite
-probe honoring `CFLAGS`, `LDFLAGS`, and `pkg-config`) and prints distro package commands:
-
-```sh
-sudo pacman -S --needed base-devel cmake ninja sqlite rust                         # Arch, CachyOS
-sudo apt install build-essential cmake ninja-build libsqlite3-dev sqlite3 cargo     # Ubuntu 24.04+, Debian 13+
-sudo dnf install gcc cmake ninja-build sqlite-devel sqlite cargo                    # Fedora
-```
-
-**Debian 12 (bookworm) and Ubuntu 22.04 (jammy) note:** Debian 12 ships SQLite 3.40 and Ubuntu
-22.04 ships SQLite 3.37, which are older than the required SQLite 3.42. Build SQLite >= 3.42
-from the official amalgamation into a local prefix (for example `~/.local/opt/sqlite`) and run:
+`tools/install.sh --check` probes every requirement and prints distro package commands:
 
 ```sh
-CFLAGS="-I$HOME/.local/opt/sqlite/include" \
-LDFLAGS="-L$HOME/.local/opt/sqlite/lib -Wl,-rpath,$HOME/.local/opt/sqlite/lib" \
-CMAKE_PREFIX_PATH="$HOME/.local/opt/sqlite" \
-tools/install.sh
+sudo pacman -S --needed base-devel cmake ninja rust                # Arch, CachyOS (+ sqlite for artichoke migration tool)
+sudo apt install build-essential cmake ninja-build cargo           # Ubuntu 22.04/24.04+, Debian 12/13+ (+ libsqlite3-dev for artichoke)
+sudo dnf install gcc cmake ninja-build cargo                       # Fedora (+ sqlite-devel for artichoke)
 ```
 
-**Host-CPU portability:** `libxksm` selects `avx2+fma` -> `ssse3+sse3` -> `scalar` at runtime
-via CPUID (and SHA-NI -> `scalar` for SHA-256). No specialized accelerator hardware is
-required. Windows is not supported.
+**Static zero-glibc Linux x86_64 binaries (`musl`):** because `libxksm`, `xksm`, and `xksm-tui`
+have zero SQLite dependency, static Linux builds need no SQLite amalgamation:
+
+```sh
+tools/build-static-linux.sh
+```
+
+**Host-CPU portability:** `libxksm` selects 4-tier F16 VEX SIMD at runtime via CPUID
+(`avx2+fma+f16c` -> `sse3+f16c` -> `sse3` -> `scalar`), plus SHA-NI -> `scalar` for SHA-256 and
+AES-NI+PCLMULQDQ -> `scalar` for AES-256-GCM. No specialized accelerator hardware is required.
+Windows is not supported.
 
 ## 3. Install from a fresh clone
 
 ```sh
 git clone https://github.com/Lasimeri/XKS-Memory
 cd XKS-Memory
-git checkout v0.4.0              # a release tag, or stay on main
+git checkout v0.6.0              # a release tag, or stay on main
 tools/install.sh
 ```
 
 `tools/install.sh` checks requirements, builds in `build-install/` (Release, clearing stale
 CMake caches automatically across upgrades), runs the full test suite (nothing is installed if
-any test fails; `--no-test` skips tests and builds only `xksm` + `xksm-tui`), installs to
+any test fails; `--no-test` skips tests and builds only runtime targets), installs to
 `~/.local` (`--prefix DIR` for custom paths), stamps `$PREFIX/bin/xksm` into wrapper scripts so
 custom prefixes work even off `PATH`, creates `~/XKS-memories` (mode `700`), and wires
 installed harnesses:
@@ -75,55 +72,91 @@ installed harnesses:
 - `--uninstall`: cleanly remove binaries, headers, libraries, share files, and plugin links
   while **never touching** `~/XKS-memories`
 
-Re-running `tools/install.sh` upgrades cleanly in place; your memories are never touched.
+Re-running `tools/install.sh` upgrades cleanly in place; your memories are never touched. You
+can also wire, pause, or uninstall any harness interactively from `xksm-tui` Tab
+`7 Harnesses & Setup`.
 
 Check the installation:
 
 ```sh
-xksm version                     # xksm 0.4.0, schema 4
-xksm doctor                      # binary, SIMD tier, store permissions, and agent hooks
-xksm verify                      # recompute every SHA-256 of the store
-xksm-tui                         # 6-view terminal interface
+xksm version                     # xksm 0.6.0
+xksm doctor                      # binary, F16 SIMD tier, store permissions, and agent hooks
+xksm verify                      # recompute every SHA-256 + SHA3-512 of the store
+xksm-tui                         # 8-tab self-sufficient terminal interface
 ```
 
-## 4. Live-safe backup (never use raw `cp` on a live WAL store)
+## 4. Migrating from a legacy SQLite store (`artichoke`)
 
-Because SQLite runs in WAL mode, copying `agents.xksm` with plain `cp` while agents are
-writing can capture a torn or inconsistent snapshot. Always use `xksm backup` (atomic
-`VACUUM INTO` snapshot with `sqlite3_backup` fallback, created mode `600`, WAL-free):
+If you are upgrading from `v0.5.0` or earlier (`~/XKS-memories/.index/agents.xksm`), migrate
+losslessly using the standalone `artichoke` tool (the ONLY binary linking `libsqlite3`, opened
+strictly read-only):
 
 ```sh
-xksm backup                                   # local snapshot in ~/XKS-memories/.backups/
-xksm backup /backup/agents-2026-12-04.xksm    # snapshot to an explicit path
-xksm backup --verify /backup/agents-2026-12-04.xksm
-xksm backup --github                          # enforced-private GitHub backup repo (requires gh CLI)
+artichoke port ~/XKS-memories/.index/agents.xksm ~/XKS-memories/.index/agents.art
+artichoke verify-parity ~/XKS-memories/.index/agents.xksm ~/XKS-memories/.index/agents.art --queries 100
+artichoke inspect ~/XKS-memories/.index/agents.art
+artichoke bench ~/XKS-memories/.index/agents.art --queries 100 --threads 4
 ```
 
-You can also create, verify, and merge local backups interactively from Tab `6 Backup` inside
-`xksm-tui`.
+Measured on Ryzen 7 5800X (`96,910` real memories, `53,773` sources, `55,112` KV entries, `154`
+sessions): `artichoke port` completes in `7.12s` (`lex.inv` built in `0.60s`), reducing disk
+footprint from `426.41 MiB` (SQLite) to `330.23 MiB` (`-22.6%`), with `0` mismatches across all
+4 parity stages.
 
-## 5. Restore or merge memories
+You can also run the full SQLite -> Artichoke migration and verification wizard interactively
+from `xksm-tui` Tab `5 Store & Migration`.
 
-Restore a verified backup snapshot on a fresh machine (or merge two machines' stores without
-creating duplicates):
+## 5. CNSA 2.0 backup, scheduling, and encrypted disk export
+
+Artichoke packs a consistent lock-free MVCC snapshot into a single-file `.art` archive
+(`ARTARC01` + FIPS 202 `SHA3-512` trailer, mode `600`). Remote backups and encrypted exports
+wrap the payload in the pure C17 **NSA CNSA 2.0** `XKSMENC2` container (`ML-KEM-1024` FIPS 203
+Category 5 + `AES-256-GCM` + `SHA3-512`).
 
 ```sh
-xksm restore /backup/agents-2026-12-04.xksm   # verifies snapshot, installs mode 600, rebuilds session mirrors
-xksm verify                                   # confirm every memory, source, and session file hashes cleanly
+# Local single-file .art snapshots (mode 600)
+xksm backup                                                   # ~/XKS-memories/.backups/<timestamp>.art
+xksm backup /backup/agents-2026-12-04.art                     # explicit destination path
+xksm backup --verify /backup/agents-2026-12-04.art            # verify ARTARC01 SHA3-512 + every memory hash
+
+# Private GitHub CNSA 2.0 backup + zero-password -keys escrow (requires gh auth login)
+xksm backup --github                                          # encrypts with ML-KEM-1024 + AES-256-GCM
+                                                              # auto-provisions private <owner>/<repo>-keys escrow
+
+# Automated scheduled backups
+xksm backup --schedule hourly                                 # hourly | daily | weekly | off
+
+# Plain or CNSA 2.0 encrypted disk exports (+ .sha3-512 digest sidecar)
+xksm export --format jsonl --to /backup/mem.jsonl.enc --encrypt
+xksm export --format md    --to /backup/mem.md.enc    --encrypt
+xksm export --format tree  --to /backup/mem-tree.enc  --encrypt
+xksm export --format db    --to /backup/mem.art.enc   --encrypt
+xksm export --decrypt --from /backup/mem.art.enc --to /backup/mem.art
 ```
 
-To merge memories from another snapshot into your live store (idempotent deduplication by
-`(namespace, sha256)`):
+Every backup, key management, escrow, export, and scheduling action is also available inside
+`xksm-tui` Tab `6 Backup, CNSA 2.0 & Sync`.
+
+## 6. Restore, merge, and bi-directional sync
+
+Recover cleanly on a brand-new machine with zero memorized passphrases:
 
 ```sh
-xksm merge /backup/other-machine.xksm
+# Zero-password recovery from private GitHub backup + <owner>/<repo>-keys escrow
+gh auth login
+xksm restore --github                                         # pulls keys from -keys, decrypts, restores agents.art/, rebuilds mirrors
+xksm verify                                                   # verify SHA-256 + SHA3-512 across all memories and mirrors
 ```
 
-A store from an older release migrates forward automatically on first open; a store newer than
-the binary is refused without modification. Pre-0.2 stores in `~/.local/share/xksm` are moved
-into `~/XKS-memories/.index` with mode `600` automatically by `tools/install.sh`.
+Or restore / merge from a local `.art` snapshot, or run bi-directional sync across machines:
 
-Without a backup snapshot, earlier sessions can still be reconstructed from local agent
+```sh
+xksm restore /backup/agents-2026-12-04.art                    # restore local .art snapshot + rebuild mirrors
+xksm merge /backup/other-machine.art                          # idempotent dedup merge by (namespace, SHA-256)
+xksm sync                                                     # bi-directional CNSA 2.0 GitHub sync
+```
+
+Without any backup snapshot, earlier sessions can still be reconstructed from local agent
 transcripts:
 
 ```sh
@@ -131,14 +164,27 @@ xksm transcripts                 # Claude Code (~/.claude/projects/*/*.jsonl)
 xksm transcripts --harness agy   # AGY (~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl)
 ```
 
-## 6. The semantic port (optional)
+## 7. Persistent configuration (`~/.config/xks-memory/config.ini`)
 
-Recall works out of the box without a port: BM25 on the typed words plus the store's own
-word-vector table. A semantic port adds offline word-relation expansion. If you have a saved
-port file, attach it with:
+Tune recall, diversity, thread pools, cache sizing, GitHub repo, and backup scheduling once in
+`~/.config/xks-memory/config.ini` (or live in `xksm-tui` Tab `8 Config & Tuning`). All CLI
+commands, hooks, MCP servers, and the TUI share this file; environment variables always take
+precedence over `config.ini`.
+
+Supported keys:
+`turn_recall_min`, `turn_recall_max`, `turn_recall_k`, `turn_recall_budget`,
+`turn_recall_floor`, `turn_recall_cooldown`, `max_per_session`, `mmr_max_cos`, `recency_days`,
+`cross_harness` (`off|project|all`), `threads`, `embed_threads`, `cache_percent`,
+`auto_rebuild_threshold`, `github_repo`, `backup_schedule`.
+
+## 8. The semantic port (optional)
+
+Recall works out of the box without a port: native `lex.inv` Okapi BM25 on the typed words plus
+the store's own `vocab.f16` word-vector table. A semantic port adds offline word-relation
+expansion. If you have a saved port file, attach it with:
 
 ```sh
-xksm port ~/XKS-memories/.index/agents.xksm /path/to/xksm-port-nomic-f32-v2.port
+xksm port ~/XKS-memories/.index/agents.art /path/to/xksm-port-nomic-f32-v2.port
 ```
 
 To rebuild a port file once offline (requires a local `llama.cpp` build and an embedding GGUF):
@@ -147,16 +193,16 @@ To rebuild a port file once offline (requires a local `llama.cpp` build and an e
 cmake -S . -B build -DXKSM_LLAMA_DIR=/path/to/llama.cpp -DXKSM_LLAMA_BUILD=/path/to/llama.cpp/build
 cmake --build build --target port_build
 tools/port_words.sh words.txt /usr/share/doc /usr/share/man
-build/port_build MODEL.f32.gguf ~/XKS-memories/.index/agents.xksm OUT.port --words=words.txt REPO_DIR...
-xksm port ~/XKS-memories/.index/agents.xksm OUT.port
+build/port_build MODEL.f32.gguf ~/XKS-memories/.index/agents.art OUT.port --words=words.txt REPO_DIR...
+xksm port ~/XKS-memories/.index/agents.art OUT.port
 ```
 
 Details: [EMBEDDING.md](EMBEDDING.md) section 5. No neural model ever runs at query time.
 
-## 7. Agent harnesses
+## 9. Agent harnesses
 
-- **Claude Code:** registered automatically by `tools/install.sh`. Manually:
-  `claude plugin marketplace add ~/.local/share/xks-memory/claude-code` and
+- **Claude Code:** registered automatically by `tools/install.sh` (or `xksm-tui` Tab 7).
+  Manually: `claude plugin marketplace add ~/.local/share/xks-memory/claude-code` and
   `claude plugin install xks-memory@xks-memory`.
 - **Antigravity CLI (`agy`):** installed atomically to `~/.gemini/config/plugins/xks-memory/`
   by `tools/install.sh` and checked with `agy plugin validate --strict`. Uses
@@ -165,11 +211,11 @@ Details: [EMBEDDING.md](EMBEDDING.md) section 5. No neural model ever runs at qu
   non-clobbering JSON merge of `xks-memory` into `mcp.json` across `~/.omp/agent/` and any
   existing `~/.omp/profiles/*/agent/`). Existing sibling MCP servers are never overwritten.
 - **Cursor (3.30+):** installed to `$PREFIX/share/xks-memory/cursor/`; see
-  `integrations/cursor/README.md` to add the hooks to `~/.cursor/hooks.json`.
+  `integrations/cursor/README.md` (or use `xksm-tui` Tab 7) to wire `~/.cursor/hooks.json`.
 
 Details: [AGENTS_INTEGRATION.md](AGENTS_INTEGRATION.md).
 
-## 8. Building by hand, testing, and release verification
+## 10. Building by hand, testing, and release verification
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -190,5 +236,5 @@ or memories):
 ```sh
 tests/install_smoke.sh
 tools/release-check.sh
-tools/release-check.sh --tag v0.4.0 https://github.com/Lasimeri/XKS-Memory
+tools/release-check.sh --tag v0.6.0 https://github.com/Lasimeri/XKS-Memory
 ```

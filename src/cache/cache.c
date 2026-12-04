@@ -15,7 +15,7 @@ typedef struct entry {
 } entry;
 
 struct xksm_cache {
-    sqlite3 *db;
+    art_db *db;
     entry *e;        /* dense entries [0, size) */
     uint32_t size, cap, hand;
     int32_t *slot;   /* index table: entry number or -1; length 1 << bits */
@@ -167,15 +167,12 @@ static void ensure_counted(struct xksm_cache *c)
 {
     if (!c || c->counted || !c->db)
         return;
-    sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(c->db, "SELECT count(*) FROM memory", -1, &st, NULL) == SQLITE_OK &&
-        sqlite3_step(st) == SQLITE_ROW) {
-        c->records = sqlite3_column_int64(st, 0);
+    int64_t cnt = art_memory_count(c->db, NULL);
+    if (cnt >= 0) {
+        c->records = cnt;
         c->counted = 1;
-    }
-    sqlite3_finalize(st);
-    if (c->counted)
         resize(c);
+    }
 }
 
 xksm_status xksm__cache_init(xksm *x)
@@ -183,7 +180,7 @@ xksm_status xksm__cache_init(xksm *x)
     struct xksm_cache *c = calloc(1, sizeof *c);
     if (!c)
         return XKSM_ENOMEM;
-    c->db = x->db;
+    c->db = x->art;
     c->pct = XKSM_CACHE_PCT_DEFAULT;
     c->counted = 0; /* lazy: avoid full-table SELECT count(*) on every xksm_open */
     x->cache = c;

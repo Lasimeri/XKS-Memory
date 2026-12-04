@@ -1,16 +1,19 @@
 ┌ XKS-Memory  [all harnesses]  12 memories  live, last change ##:##:## +1  fixture.xksm ───────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ 1 Sessions | 2 Search | 3 Memories | 4 Embedding | 5 Store | 6 Backup                                                                                                                                │
+│ 1 Sessions | 2 Recall | 3 Memories | 4 Engine | 5 Store | 6 Backup | 7 Harnesses | 8 Config                                                                                                          │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
-┌ Embedding ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│Word-vector table  not built yet (the hooks build it at 200 memories; b builds it now)                                                                                                                │
-│  store now holds 12 memories (+0.0 % since the build; the hooks rebuild at +25 %)                                                                                                                    │
-│  count-based: PPMI over word co-occurrence, randomized SVD on host CPU (avx2+fma, 4-core pool); no neural model                                                                                      │
-│Port  none recorded (recall works without expansion; p sets one)                                                                                                                                      │
-│  static word vectors made once offline by an embedding model; used to relate query words to store words                                                                                              │
-│Recall  hybrid: BM25 on the typed query (own thread) + RRF with the lattice vector scan over the port-expanded query                                                                                  │
-│                                                                                                                                                                                                      │
+┌ Semantic & Artichoke Engine ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│Engine / SIMD   artichoke-v1   F16 VEX SIMD: avx2+fma+f16c   gen 42   schema 5                                                                                                                        │
+│vectors.f16     0 vecs x dim=0 (stride 0 u16)   0.00 MiB   L3-resident (< 32 MiB): YES                                                                                                                │
+│meta_hot.idx    0.00 MiB   (12 active / 12 slots, 12 sources)                                                                                                                                         │
+│text.slab       0.00 MiB   total disk: 0.04 MiB                                                                                                                                                       │
+│vocab.f16       0 words (0.00 MiB)   built from 0 memories (dim 0, growth +0.0 %)                                                                                                                     │
+│lex.inv BM25    0.00 MiB   (0 indexed slots, 12 live tail slots)                                                                                                                                      │
+│Worker threads  active: recall 8 / embed 16   auto-detect: recall 8 / embed 16 (scales up to 64C/128T)                                                                                                │
+│Semantic port   none recorded (P sets one)                                                                                                                                                            │
+│Actions         B build semantic model   U update fold-in   L rebuild lex.inv   P set port   T live artichoke bench                                                                                   │
+│Architecture    count-based PPMI + randomized SVD + F16 VEX SIMD scan + native BM25 inverted index (zero SQLite)                                                                                      │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
-┌ Embedding coverage (memories without a vector have no word known to the table) ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+┌ Namespace vector coverage (memories without a vector have no word known to vocab.f16) ───────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
 │namespace                                                                      memories                               embedded                                coverage                                │
 │claude-code                                                                    6                                      0                                       0.00 %                                  │
 │claude-code-trace                                                              3                                      0                                       0.00 %                                  │
@@ -42,30 +45,27 @@
 │                                                                                                                                                                                                      │
 │                                                                                                                                                                                                      │
 │                                                                                                                                                                                                      │
-│                                                                                                                                                                                                      │
-│                                                                                                                                                                                                      │
-│                                                                                                                                                                                                      │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 claude-code: 6 memories shown, newest first
-b rebuild table  u embed missing  p set port  ? help
+B build model  U update fold-in  L rebuild lex.inv  P set port  T artichoke bench  ? help
 --- styles
 0: 0+1=9,0 1+87=9,0,b 88+112=9,0
-1: 0+1=9,0 12+3=9,0 23+3=9,0 36+3=9,0 39+11=7,0,b 50+3=9,0 60+3=9,0 199+1=9,0
+1: 0+1=9,0 12+3=9,0 23+3=9,0 36+3=9,0 39+8=7,0,b 47+3=9,0 57+3=9,0 68+3=9,0 82+3=9,0 199+1=9,0
 2: 0+200=9,0
-3: 0+1=9,0 1+11=9,0,b 12+188=9,0
-4: 0+1=9,0 1+19=0,0,b 199+1=9,0
-5: 0+1=9,0 199+1=9,0
-6: 0+1=9,0 199+1=9,0
-7: 0+1=9,0 1+6=0,0,b 199+1=9,0
-8: 0+1=9,0 199+1=9,0
-9: 0+1=9,0 1+8=0,0,b 199+1=9,0
-10: 0+1=9,0 199+1=9,0
-11: 0+200=9,0
-12: 0+1=9,0 1+80=9,0,b 81+119=9,0
-13: 0+1=9,0 1+9=0,0,b 80+8=0,0,b 119+8=0,0,b 159+8=0,0,b 199+1=9,0
-14: 0+1=9,0 199+1=9,0
-15: 0+1=9,0 199+1=9,0
-16: 0+1=9,0 199+1=9,0
+3: 0+1=9,0 1+29=9,0,b 30+170=9,0
+4: 0+1=9,0 1+16=0,0,b 17+62=7,0 199+1=9,0
+5: 0+1=9,0 1+16=0,0,b 17+70=3,0 199+1=9,0
+6: 0+1=9,0 1+16=0,0,b 199+1=9,0
+7: 0+1=9,0 1+16=0,0,b 199+1=9,0
+8: 0+1=9,0 1+16=0,0,b 199+1=9,0
+9: 0+1=9,0 1+16=0,0,b 199+1=9,0
+10: 0+1=9,0 1+16=0,0,b 17+86=3,0 199+1=9,0
+11: 0+1=9,0 1+16=0,0,b 17+26=8,0 199+1=9,0
+12: 0+1=9,0 1+16=0,0,b 17+99=4,0 199+1=9,0
+13: 0+1=9,0 1+16=0,0,b 17+96=9,0 199+1=9,0
+14: 0+200=9,0
+15: 0+1=9,0 1+87=9,0,b 88+112=9,0
+16: 0+1=9,0 1+9=0,0,b 80+8=0,0,b 119+8=0,0,b 159+8=0,0,b 199+1=9,0
 17: 0+1=9,0 199+1=9,0
 18: 0+1=9,0 199+1=9,0
 19: 0+1=9,0 199+1=9,0
@@ -98,4 +98,4 @@ b rebuild table  u embed missing  p set port  ? help
 46: 0+1=9,0 199+1=9,0
 47: 0+200=9,0
 48: 0+43=4,0
-49: 0+52=9,0
+49: 0+89=9,0

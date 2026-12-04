@@ -1,100 +1,72 @@
 /* test_schema.c: fresh create, idempotent reopen, refusal of a newer schema,
- * constraint enforcement, FTS trigger sync. argv[1] = scratch database path. */
+ * constraint enforcement, BM25 sync on insert/delete. argv[1] = scratch store path. */
+#define _POSIX_C_SOURCE 200809L
+#include "../src/artichoke/artichoke_internal.h"
+#include "../src/core/crypto.h"
 #include "test.h"
 
-#include <sqlite3.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
-
-static void remove_db(const char *p)
-{
-    char buf[1024];
-    remove(p);
-    snprintf(buf, sizeof buf, "%s-wal", p);
-    remove(buf);
-    snprintf(buf, sizeof buf, "%s-shm", p);
-    remove(buf);
-}
-
-static int exec_ok(sqlite3 *db, const char *sql)
-{
-    return sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK;
-}
-
-static int count(sqlite3 *db, const char *sql)
-{
-    sqlite3_stmt *st = NULL;
-    int n = -1;
-    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW)
-        n = sqlite3_column_int(st, 0);
-    sqlite3_finalize(st);
-    return n;
-}
+#include <unistd.h>
 
 int main(int argc, char **argv)
 {
     if (argc != 2) {
-        fprintf(stderr, "usage: %s scratch.xksm\n", argv[0]);
+        fprintf(stderr, "usage: %s scratch.art\n", argv[0]);
         return 2;
     }
     const char *path = argv[1];
-    remove_db(path);
+    test_remove_db(path);
 
     xksm *x = NULL;
     CHECK(xksm_open(path, &x) == XKSM_OK);
     CHECK(xksm_schema_version(x) == XKSM_SCHEMA_VERSION);
     xksm_close(x);
 
-    /* reopen: no migration re-run, same version */
+    /* reopen: idempotent, same schema version */
     CHECK(xksm_open(path, &x) == XKSM_OK);
     CHECK(xksm_schema_version(x) == XKSM_SCHEMA_VERSION);
+
+    /* constraints: bad category rejected */
+    xksm_memory_in bad = {.category = (xksm_category)9, .text = "x", .text_len = 1};
+    xksm_id bid = 0;
+    CHECK(xksm_memory_add(x, &bad, &bid) == XKSM_EINVAL);
+
+    /* BM25 sync: insert, search, delete, verify gone */
+    xksm_memory_in ok = {.category = XKSM_CAT_SEMANTIC, .text = "compile with sm_86", .text_len = 18};
+    xksm_id id = 0;
+    CHECK(xksm_memory_add(x, &ok, &id) == XKSM_OK && id == 1);
+    xksm_search_result sr;
+    CHECK(xksm_search(x, "sm_86", NULL, &sr) == XKSM_OK && sr.count == 1 && sr.hits[0].id == id);
+    xksm_search_free(&sr);
+    CHECK(xksm_lex_rebuild(x) == XKSM_OK);
+    CHECK(xksm_search(x, "sm_86", NULL, &sr) == XKSM_OK && sr.count == 1 && sr.hits[0].id == id);
+    xksm_search_free(&sr);
+    CHECK(xksm_memory_delete(x, id) == XKSM_OK);
+    CHECK(xksm_search(x, "sm_86", NULL, &sr) == XKSM_OK && sr.count == 0);
+    xksm_search_free(&sr);
     xksm_close(x);
 
-    sqlite3 *db = NULL;
-    CHECK(sqlite3_open(path, &db) == SQLITE_OK);
-    CHECK(count(db, "SELECT count(*) FROM sqlite_schema WHERE name IN "
-                    "('source','memory','memory_fts','memory_event_log')") == 4);
-
-    /* constraints: bad category and short checksum are rejected */
-    CHECK(!exec_ok(db, "INSERT INTO memory(category,text,created_us,modified_us,checksum) "
-                       "VALUES (9,'x',0,0,zeroblob(32))"));
-    CHECK(!exec_ok(db, "INSERT INTO memory(category,text,created_us,modified_us,checksum) "
-                       "VALUES (2,'x',0,0,zeroblob(31))"));
-
-    /* FTS sync through triggers: insert, update, delete */
-    CHECK(exec_ok(db, "INSERT INTO memory(category,text,created_us,modified_us,checksum) "
-                      "VALUES (2,'compile with sm_86',0,0,zeroblob(32))"));
-    CHECK(count(db, "SELECT count(*) FROM memory_fts WHERE memory_fts MATCH 'sm_86'") == 1);
-    CHECK(exec_ok(db, "UPDATE memory SET text='compile with sm_89' WHERE id=1"));
-    CHECK(count(db, "SELECT count(*) FROM memory_fts WHERE memory_fts MATCH 'sm_86'") == 0);
-    CHECK(count(db, "SELECT count(*) FROM memory_fts WHERE memory_fts MATCH 'sm_89'") == 1);
-    CHECK(exec_ok(db, "DELETE FROM memory WHERE id=1"));
-    CHECK(count(db, "SELECT count(*) FROM memory_fts WHERE memory_fts MATCH 'sm_89'") == 0);
-    CHECK(exec_ok(db, "INSERT INTO memory_fts(memory_fts) VALUES('integrity-check')"));
-
-    /* an older store is migrated forward: simulate v1 (before memory_vec and the semantic
-     * tables) and reopen; every later migration must replay cleanly */
-    CHECK(exec_ok(db, "DROP TABLE memory_vec; DROP TABLE semantic_vocab; DROP TABLE semantic_meta; "
-                      "DROP TABLE kv; DROP TABLE session"));
-    CHECK(exec_ok(db, "PRAGMA user_version = 1"));
-    CHECK(exec_ok(db, "INSERT INTO memory(category,text,created_us,modified_us,checksum) "
-                      "VALUES (2,'kept across migration',0,0,zeroblob(32))"));
-    sqlite3_close(db);
-    CHECK(xksm_open(path, &x) == XKSM_OK);
-    CHECK(xksm_schema_version(x) == XKSM_SCHEMA_VERSION);
-    xksm_close(x);
-    CHECK(sqlite3_open(path, &db) == SQLITE_OK);
-    CHECK(count(db, "SELECT count(*) FROM sqlite_schema WHERE name IN ('memory_vec', "
-                    "'semantic_vocab', 'semantic_meta', 'kv', 'session')") == 5);
-    CHECK(count(db, "SELECT count(*) FROM memory WHERE text = 'kept across migration'") == 1);
-
-    /* a store from the future is refused, not downgraded */
-    CHECK(exec_ok(db, "PRAGMA user_version = 99"));
-    sqlite3_close(db);
+    /* a store from the future (schema = 99) is refused, not downgraded */
+    for (int i = 0; i < 2; ++i) {
+        char sp[1024];
+        snprintf(sp, sizeof sp, "%s/super.%d", path, i);
+        int fd = open(sp, O_RDWR);
+        CHECK(fd >= 0);
+        if (fd >= 0) {
+            art_superblock sb;
+            CHECK(pread(fd, &sb, sizeof sb, 0) == (ssize_t)sizeof sb);
+            sb.schema = 99u;
+            xksm__sha3_512(&sb, offsetof(art_superblock, sha3_512), sb.sha3_512);
+            CHECK(pwrite(fd, &sb, sizeof sb, 0) == (ssize_t)sizeof sb);
+            close(fd);
+        }
+    }
     CHECK(xksm_open(path, &x) == XKSM_ESCHEMA);
     CHECK(strstr(xksm_errmsg(x), "newer") != NULL);
     xksm_close(x);
 
-    remove_db(path);
+    test_remove_db(path);
     return test_report("schema");
 }

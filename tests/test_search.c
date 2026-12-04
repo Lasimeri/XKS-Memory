@@ -121,15 +121,19 @@ int main(int argc, char **argv)
     CHECK(xksm__f32_rerank(v, D, q, cand, nc, 0, rr) == 0);
     CHECK(rr[0].score >= rr[K - 1].score);
 
-    /* handle setting */
+    /* handle setting (auto-core scaling up to 64 cores / 128 threads) */
     xksm *x = NULL;
     test_remove_db(argv[1]);
+    int auto_r = 0, auto_e = 0;
+    xksm_auto_threads(&auto_r, &auto_e);
+    CHECK(auto_r >= 1 && auto_r <= 64 && auto_e >= 1 && auto_e <= XKSM_THREADS_MAX);
     CHECK(xksm_open(argv[1], &x) == XKSM_OK);
-    CHECK(xksm_get_threads(x) == XKSM_THREADS_DEFAULT && XKSM_THREADS_DEFAULT == 4);
-    CHECK(xksm_get_embed_threads(x) == XKSM_EMBED_THREADS_DEFAULT && XKSM_EMBED_THREADS_DEFAULT == 4);
+    CHECK(xksm_get_threads(x) >= 1 && xksm_get_threads(x) <= XKSM_THREADS_MAX);
+    CHECK(xksm_get_embed_threads(x) >= 1 && xksm_get_embed_threads(x) <= XKSM_THREADS_MAX);
+    int orig_r = xksm_get_threads(x);
     CHECK(xksm_set_embed_threads(x, 2) == 2 && xksm_get_embed_threads(x) == 2);
     CHECK(xksm_set_embed_threads(x, 0) == 1 && xksm_set_embed_threads(x, 999) == XKSM_THREADS_MAX);
-    CHECK(xksm_set_embed_threads(x, 4) == 4 && xksm_get_threads(x) == XKSM_THREADS_DEFAULT);
+    CHECK(xksm_set_embed_threads(x, 4) == 4 && xksm_get_threads(x) == orig_r);
     CHECK(xksm_set_threads(x, 0) == 1 && xksm_set_threads(x, 1000) == 128);
     CHECK(xksm_set_threads(x, 16) == 16 && xksm_get_threads(x) == 16);
     xksm_close(x);

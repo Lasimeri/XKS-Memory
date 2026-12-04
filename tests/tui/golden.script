@@ -1,5 +1,5 @@
 # golden.script: every view, popup, the live update and the integrity checks, 200x50.
-# Run by tests/tui_golden.sh (fixture: fixture.sh, session files under ./root).
+# Run by tests/xksm-tui.sh (fixture: fixture.sh, session files under ./root).
 # no key pressed: the newest session is selected and its turns show, newest first
 Snap:00-start
 Exec:printf 'placeholder new turn while untouched' | "$XKSM_CLI" turn --harness omp --session o-one --role user --cwd /tmp/placeholder-project --time-us 1793894620000000

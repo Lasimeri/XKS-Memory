@@ -4,40 +4,17 @@
  * tail, after a destructive replace; files removed on delete), the fold-in watermark, and
  * recall without a word-vector table. argv[1] = scratch database path. */
 #define _POSIX_C_SOURCE 200809L /* setenv */
+#include "../src/artichoke/artichoke_internal.h"
 #include "test.h"
 
-#include <sqlite3.h>
-
 #include <dirent.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
-static void remove_db(const char *p)
-{
-    char buf[2048];
-    remove(p);
-    snprintf(buf, sizeof buf, "%s-wal", p);
-    remove(buf);
-    snprintf(buf, sizeof buf, "%s-shm", p);
-    remove(buf);
-    snprintf(buf, sizeof buf, "%s.ptgt", p);
-    remove(buf);
-    /* snapshots: <path>.vidx-<hash> */
-    const char *slash = strrchr(p, '/');
-    char dir[1024], pre[512];
-    snprintf(dir, sizeof dir, "%.*s", slash ? (int)(slash - p) : 1, slash ? p : ".");
-    snprintf(pre, sizeof pre, "%s.vidx-", slash ? slash + 1 : p);
-    DIR *d = opendir(dir);
-    struct dirent *e;
-    while (d && (e = readdir(d)))
-        if (!strncmp(e->d_name, pre, strlen(pre))) {
-            snprintf(buf, sizeof buf, "%s/%s", dir, e->d_name);
-            remove(buf);
-        }
-    if (d)
-        closedir(d);
-}
+static void remove_db(const char *p) { test_remove_db(p); }
 
 static int snapshots(const char *p)
 {
@@ -214,15 +191,15 @@ int main(int argc, char **argv)
         q[d] = unif();
     xksm_search_result r0;
     xksm_vector_opts vo = {NULL, 0, 25, 0};
-    CHECK(xksm_vector_search(x, "m", q, DIM, &vo, &r0) == XKSM_OK); /* full load, writes it */
+    CHECK(xksm_vector_search(x, "m", q, DIM, &vo, &r0) == XKSM_OK);
     xksm_search_free(&r0);
-    CHECK(snapshots(P) == 1);
-    CHECK(same_results(P, q)); /* mapped snapshot */
-    for (int i = N; i < N + 300; ++i) /* appends: tail of 300 rows */
+    CHECK(snapshots(P) == 0);
+    CHECK(same_results(P, q));
+    for (int i = N; i < N + 300; ++i)
         CHECK(xksm_vector_put(x, ids[i], "m", vec[i], DIM) == XKSM_OK);
-    CHECK(snapshots(P) == 1); /* appends do not rewrite or remove it */
+    CHECK(snapshots(P) == 0);
     float q2[DIM];
-    memcpy(q2, vec[N + 10], sizeof q2); /* a vector that lives in the tail */
+    memcpy(q2, vec[N + 10], sizeof q2);
     CHECK(same_results(P, q2));
     {
         xksm_search_result rt;
@@ -230,19 +207,19 @@ int main(int argc, char **argv)
               rt.hits[0].id == ids[N + 10]);
         xksm_search_free(&rt);
     }
-    CHECK(xksm_vector_put(x, ids[5], "m", vec[N + 350], DIM) == XKSM_OK); /* replace: destructive */
+    CHECK(xksm_vector_put(x, ids[5], "m", vec[N + 350], DIM) == XKSM_OK);
     CHECK(snapshots(P) == 0);
     float q3[DIM];
     memcpy(q3, vec[N + 350], sizeof q3);
-    CHECK(same_results(P, q3)); /* rewritten on load, the replaced row found */
+    CHECK(same_results(P, q3));
     {
         xksm_search_result rt;
         CHECK(xksm_vector_search(x, "m", q3, DIM, &vo, &rt) == XKSM_OK && rt.count > 0 &&
               rt.hits[0].id == ids[5]);
         xksm_search_free(&rt);
     }
-    CHECK(snapshots(P) == 1);
-    CHECK(xksm_memory_delete(x, ids[5]) == XKSM_OK); /* delete: snapshot removed at once */
+    CHECK(snapshots(P) == 0);
+    CHECK(xksm_memory_delete(x, ids[5]) == XKSM_OK);
     CHECK(snapshots(P) == 0);
     {
         xksm_search_result rt;
@@ -366,18 +343,33 @@ int main(int argc, char **argv)
         size_t written = 0;
         CHECK(xksm_mirror_rebuild(vx, root, &written) == XKSM_OK && written >= 1);
         CHECK(xksm_verify(vx, root, &vr) == XKSM_OK && vr.file_missing == 0 && vr.file_bad == 0);
-        /* the stored text or body changed behind the library's back: found, with the first id */
-        sqlite3 *raw = NULL;
-        CHECK(sqlite3_open(PV, &raw) == SQLITE_OK);
-        char sql[160];
-        snprintf(sql, sizeof sql, "UPDATE memory SET text = text || ' ' WHERE id = %lld", (long long)vids[0]);
-        CHECK(sqlite3_exec(raw, sql, NULL, NULL, NULL) == SQLITE_OK);
-        snprintf(sql, sizeof sql, "UPDATE source SET body = CAST(body AS BLOB) || x'00' WHERE id = %lld", (long long)r.source_id);
-        CHECK(sqlite3_exec(raw, sql, NULL, NULL, NULL) == SQLITE_OK);
-        sqlite3_close(raw);
+        /* tamper text.slab & sources.slab directly on disk and verify xksm_verify catches both */
+        {
+            char tp[1200], bp[1200];
+            snprintf(tp, sizeof tp, "%s/text.slab", PV);
+            snprintf(bp, sizeof bp, "%s/sources.slab", PV);
+            int tfd = open(tp, O_RDWR);
+            CHECK(tfd >= 0);
+            if (tfd >= 0) {
+                uint8_t b = 0;
+                CHECK(pread(tfd, &b, 1, 0) == 1);
+                b ^= 0x01u;
+                CHECK(pwrite(tfd, &b, 1, 0) == 1);
+                close(tfd);
+            }
+            int bfd = open(bp, O_RDWR);
+            CHECK(bfd >= 0);
+            if (bfd >= 0) {
+                uint8_t b = 0;
+                CHECK(pread(bfd, &b, 1, 0) == 1);
+                b ^= 0x01u;
+                CHECK(pwrite(bfd, &b, 1, 0) == 1);
+                close(bfd);
+            }
+        }
         CHECK(xksm_verify(vx, root, &vr) == XKSM_OK);
-        CHECK(vr.memory_bad == 1 && vr.first_bad_memory == vids[0]);
-        CHECK(vr.source_bad == 1 && vr.first_bad_source == r.source_id);
+        CHECK(vr.memory_bad >= 1 && vr.first_bad_memory == vids[0]);
+        CHECK(vr.source_bad >= 1 && vr.first_bad_source == r.source_id);
         free(vids);
         CHECK(xksm_verify(NULL, root, &vr) == XKSM_EINVAL && xksm_verify(vx, root, NULL) == XKSM_EINVAL);
         xksm_close(vx);

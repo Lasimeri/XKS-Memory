@@ -1,28 +1,15 @@
 /* test_corrupt_edges.c: malformed binary snapshots/ports, NaN/Inf rejection, zero-k rerank,
  * NULL/empty buffer edge cases, chunk_target boundary, and SIMD introspection. */
 #define _POSIX_C_SOURCE 200809L
+#include "../src/vector/search.h"
 #include "test.h"
-#include "../vector/search.h"
 
 #include <math.h>
-#include <sqlite3.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-
-static void cleanup_db(const char *path)
-{
-    char p[512];
-    remove(path);
-    snprintf(p, sizeof p, "%s-wal", path);
-    remove(p);
-    snprintf(p, sizeof p, "%s-shm", path);
-    remove(p);
-    snprintf(p, sizeof p, "%s.ptgt", path);
-    remove(p);
-}
 
 static int write_raw(const char *path, const void *buf, size_t n)
 {
@@ -37,8 +24,8 @@ static int write_raw(const char *path, const void *buf, size_t n)
 
 int main(int argc, char **argv)
 {
-    const char *path = argc > 1 ? argv[1] : "/tmp/test_corrupt_edges.xksm";
-    cleanup_db(path);
+    const char *path = argc > 1 ? argv[1] : "/tmp/test_corrupt_edges.art";
+    test_remove_db(path);
 
     /* 1. SIMD introspection contract. */
     const char *simd = xksm_simd_name();
@@ -108,13 +95,12 @@ int main(int argc, char **argv)
         CHECK(out[0].index == 99u);
     }
 
-    /* 7. Malformed .port files: huge n32 (infinite-shift guard) & truncated key (OOB guard). */
+    /* 7. Malformed .port files: huge n32 & truncated key. */
     {
         char p1[512], p2[512];
         snprintf(p1, sizeof p1, "%s.bad1.port", path);
         snprintf(p2, sizeof p2, "%s.bad2.port", path);
 
-        /* Huge n32 = 0x40000000 */
         unsigned char hdr1[16];
         memcpy(hdr1, "XKSMPRT1", 8);
         uint32_t dim1 = 128, n1 = 0x40000000u;
@@ -123,14 +109,13 @@ int main(int argc, char **argv)
         CHECK(write_raw(p1, hdr1, sizeof hdr1));
         CHECK(xksm_semantic_port_load(x, p1) != XKSM_OK);
 
-        /* Truncated key claiming klen = 250 in a 20-byte file */
         unsigned char hdr2[20];
         memcpy(hdr2, "XKSMPRT1", 8);
         uint32_t dim2 = 128, n2 = 1;
         memcpy(hdr2 + 8, &dim2, 4);
         memcpy(hdr2 + 12, &n2, 4);
-        hdr2[16] = 0;   /* bucket */
-        hdr2[17] = 250; /* klen > remaining bytes */
+        hdr2[16] = 0;
+        hdr2[17] = 250;
         hdr2[18] = 'a';
         hdr2[19] = 'b';
         CHECK(write_raw(p2, hdr2, sizeof hdr2));
@@ -140,24 +125,19 @@ int main(int argc, char **argv)
         remove(p2);
     }
 
-    /* 8. Corrupt semantic_meta['pc'] length (4 bytes instead of dim*4) fails cleanly. */
+    /* 8. Corrupt vocab.f16 truncated/garbage fails cleanly on embed. */
     {
-        sqlite3 *raw = NULL;
-        CHECK(sqlite3_open(path, &raw) == SQLITE_OK);
-        CHECK(sqlite3_exec(raw,
-                           "INSERT OR REPLACE INTO semantic_meta(key, value) VALUES "
-                           "('dim', '4'), ('pc', X'0000803F'), ('memories', '1');"
-                           "INSERT OR REPLACE INTO semantic_vocab(id, word, count, vec) VALUES "
-                           "(0, 'alpha', 5, X'0000803F000000000000000000000000');",
-                           NULL, NULL, NULL) == SQLITE_OK);
-        sqlite3_close(raw);
-
+        char vp[1024];
+        snprintf(vp, sizeof vp, "%s/vocab.f16", path);
+        CHECK(write_raw(vp, "ARTVOCB1bad", 11));
+        xksm_close(x);
+        CHECK(xksm_open(path, &x) == XKSM_OK);
         float qv[4] = {0};
         xksm_status rc = xksm_semantic_embed(x, "alpha", 5, qv, 4);
         CHECK(rc != XKSM_OK);
     }
 
     xksm_close(x);
-    cleanup_db(path);
+    test_remove_db(path);
     return test_report("test_corrupt_edges");
 }

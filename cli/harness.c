@@ -288,7 +288,7 @@ int xksm_cli_default_store(char *out, size_t cap, int create_dirs)
         return 0;
     if (create_dirs && mkdir(dir, 0700) != 0 && errno != EEXIST)
         return 0;
-    int sn = snprintf(out, cap, "%s/agents.xksm", dir);
+    int sn = snprintf(out, cap, "%s/agents.art", dir);
     return sn > 0 && (size_t)sn < cap;
 }
 
@@ -774,15 +774,19 @@ static void ingest_transcript(const hctx *h, const char *path, const char *sessi
 static void maintain(xksm *x, int allow_build)
 {
     if (allow_build) {
+        xksm_config bcfg;
+        xksm_config_load(&bcfg);
+        size_t thresh = (size_t)(bcfg.auto_rebuild_threshold >= 50 ? bcfg.auto_rebuild_threshold : 200);
         int64_t live = xksm_memory_count(x, NULL);
         size_t built = xksm_semantic_built_memories(x), total = live > 0 ? (size_t)live : 0;
-        int need = (built == 0 && total >= 200) || (built && total * 4 >= built * 5);
+        int need = (built == 0 && total >= (thresh < 200 ? thresh : 200)) ||
+                   (built && total >= built + thresh);
         if (need) {
             int lfd = -1;
-            const char *dbf = sqlite3_db_filename(x->db, "main");
+            const char *dbf = art_path(x->art);
             if (dbf && *dbf) {
                 char lpath[4200];
-                int ln = snprintf(lpath, sizeof lpath, "%s.build.lock", dbf);
+                int ln = snprintf(lpath, sizeof lpath, "%s/build.lock", dbf);
                 if (ln > 0 && (size_t)ln < sizeof lpath) {
                     lfd = open(lpath, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
                     if (lfd >= 0 && flock(lfd, LOCK_EX | LOCK_NB) != 0) {
@@ -914,6 +918,35 @@ static uint64_t next_turn_seq(const hctx *h, const char *sid)
     return (uint64_t)v;
 }
 
+static int body_has_code_content(const char *body, size_t bl)
+{
+    if (!body || bl < 16)
+        return 0;
+    if (find_sub(body, bl, "```", 3) || find_sub(body, bl, "#include", 8) ||
+        find_sub(body, bl, "typedef ", 8) || find_sub(body, bl, "struct ", 7) ||
+        find_sub(body, bl, "fn ", 3) || find_sub(body, bl, "impl ", 5) ||
+        find_sub(body, bl, "static ", 7) || find_sub(body, bl, "def ", 4) ||
+        find_sub(body, bl, "class ", 6) || find_sub(body, bl, "function ", 9) ||
+        find_sub(body, bl, "diff --git", 10) || find_sub(body, bl, "tool call: Edit", 15) ||
+        find_sub(body, bl, "tool call: Write", 16))
+        return 1;
+    /* Heuristic: multi-line with braces + arrow/scope/semicolon */
+    size_t nls = 0, code_sig = 0;
+    for (size_t i = 0; i < bl && i < 1024; ++i) {
+        if (body[i] == '\n')
+            ++nls;
+        else if (body[i] == '{' || body[i] == '}' || body[i] == ';')
+            ++code_sig;
+    }
+    return nls >= 2 && code_sig >= 4;
+}
+
+static int body_has_code(const char *ns, const char *body, size_t bl)
+{
+    (void)ns;
+    return body_has_code_content(body, bl);
+}
+
 static size_t format_hits_ids(xksm *x, const xksm_id *ids, size_t n, const char *exclude_session,
                               size_t k, size_t per_hit, size_t total_cap, int show_harness,
                               xksm_id *shown_ids, buf *out)
@@ -940,20 +973,33 @@ static size_t format_hits_ids(xksm *x, const xksm_id *ids, size_t n, const char 
             bl -= (size_t)(nl + 1 - body);
             body = nl + 1;
         }
-        size_t keep = xksm__utf8_cut(body, bl, per_hit);
+        int is_code = body_has_code(m.ns, body, bl);
+        size_t eff_per = is_code ? (per_hit + per_hit / 2) : per_hit;
+        size_t keep = xksm__utf8_cut(body, bl, eff_per);
         buf ln = {0};
         char head[256];
+        const char *rlabel = is_code ? (role[0] ? role : "code") : (role[0] ? role : "note");
         int hl = show_harness
-                     ? snprintf(head, sizeof head, "[%s | %s | %s | session %.8s | memory %lld] ", t,
-                                har[0] ? har : "-", role[0] ? role : "note", sid[0] ? sid : "-",
-                                (long long)m.id)
-                     : snprintf(head, sizeof head, "[%s | %s | session %.8s | memory %lld] ", t,
-                                role[0] ? role : "note", sid[0] ? sid : "-", (long long)m.id);
+                     ? snprintf(head, sizeof head, "[%s | %s | %s%s | session %.8s | memory %lld]%s",
+                                t, har[0] ? har : "-", rlabel, is_code ? "/code" : "",
+                                sid[0] ? sid : "-", (long long)m.id, is_code ? "\n" : " ")
+                     : snprintf(head, sizeof head, "[%s | %s%s | session %.8s | memory %lld]%s", t,
+                                rlabel, is_code ? "/code" : "", sid[0] ? sid : "-", (long long)m.id,
+                                is_code ? "\n" : " ");
         size_t hn = clamp_sn(hl, sizeof head);
         int ok = hn > 0 && bput(&ln, head, hn);
-        for (size_t j = 0; ok && j < keep; ++j) {
-            char c = body[j] == '\n' || body[j] == '\r' || body[j] == '\t' ? ' ' : body[j];
-            ok = bput(&ln, &c, 1);
+        if (is_code) {
+            /* Preserve newlines & indentation cleanly for code-bearing memories */
+            for (size_t j = 0; ok && j < keep; ++j) {
+                if (body[j] == '\r')
+                    continue;
+                ok = bput(&ln, &body[j], 1);
+            }
+        } else {
+            for (size_t j = 0; ok && j < keep; ++j) {
+                char c = body[j] == '\n' || body[j] == '\r' || body[j] == '\t' ? ' ' : body[j];
+                ok = bput(&ln, &c, 1);
+            }
         }
         ok = ok && (keep == bl || bputs(&ln, " [...]")) && bput(&ln, "\n", 1);
         if (ok && out->n + ln.n <= total_cap) {
@@ -1275,23 +1321,7 @@ static double vec_cos_dot(const float *a, const float *b, size_t dim)
 
 static int fetch_mem_vec(xksm *x, xksm_id id, float *out, size_t dim)
 {
-    sqlite3_stmt *st = NULL;
-    int ok = 0;
-    if (sqlite3_prepare_v2(x->db,
-                           "SELECT vec FROM memory_vec WHERE memory_id = ?1 AND model = ?2", -1,
-                           &st, NULL) == SQLITE_OK &&
-        sqlite3_bind_int64(st, 1, id) == SQLITE_OK &&
-        sqlite3_bind_text(st, 2, XKSM_SEMANTIC_MODEL, -1, SQLITE_STATIC) == SQLITE_OK &&
-        sqlite3_step(st) == SQLITE_ROW) {
-        const void *b = sqlite3_column_blob(st, 0);
-        size_t nb = (size_t)sqlite3_column_bytes(st, 0);
-        if (b && nb == dim * sizeof(float)) {
-            memcpy(out, b, nb);
-            ok = 1;
-        }
-    }
-    sqlite3_finalize(st);
-    return ok;
+    return x && x->art && art_vec_get_f32(x->art, id, out, dim) == XKSM_OK;
 }
 
 static size_t turn_context_eval(const hctx *h, const char *query, const char *session,
@@ -1300,9 +1330,12 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
                                 int64_t after_us, int64_t before_us, double recency_override,
                                 const char *cross_override, FILE *explain_out, buf *out)
 {
+    xksm_config cfg;
+    xksm_config_load(&cfg);
+
     /* Dynamic per-turn recall range relative to eligible gate-passing recalled memory count:
      * mid-turn defaults [1..8] hits / [900..4800] chars; prompt-turn [1..10] / [1200..6000].
-     * Explicit --k N or XKSM_TURN_RECALL_K / XKSM_RECALL_K pins k_min == k_max. */
+     * Explicit --k N, config turn_recall_k, or XKSM_TURN_RECALL_K / XKSM_RECALL_K pins k_min == k_max. */
     size_t k_min, k_max;
     if (k_override) {
         k_min = k_max = k_override;
@@ -1313,10 +1346,12 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
             size_t fk = env_size(is_mid_turn ? "XKSM_TURN_RECALL_K" : "XKSM_RECALL_K",
                                  is_mid_turn ? 3 : 4);
             k_min = k_max = fk;
+        } else if (cfg.turn_recall_k > 0) {
+            k_min = k_max = (size_t)cfg.turn_recall_k;
         } else {
-            k_min = env_size(is_mid_turn ? "XKSM_TURN_K_MIN" : "XKSM_RECALL_K_MIN", 1);
-            k_max = env_size(is_mid_turn ? "XKSM_TURN_K_MAX" : "XKSM_RECALL_K_MAX",
-                             is_mid_turn ? 8 : 10);
+            k_min = (size_t)(cfg.turn_recall_min > 0 ? cfg.turn_recall_min : 1);
+            k_max = (size_t)(is_mid_turn ? cfg.turn_recall_max
+                                         : (cfg.turn_recall_max > 10 ? cfg.turn_recall_max : 10));
         }
     }
     if (!k_max || !query || !*query)
@@ -1328,15 +1363,17 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
 
     size_t cap_min = is_mid_turn ? 900 : 1200;
     size_t cap_max = cap_override ? cap_override
-                                  : (is_mid_turn ? env_size("XKSM_TURN_CHARS", 4800)
-                                                 : env_size("XKSM_CONTEXT_CHARS", 6000));
+                                  : (is_mid_turn ? (size_t)cfg.turn_recall_budget
+                                                 : env_size("XKSM_CONTEXT_CHARS",
+                                                            (size_t)(cfg.turn_recall_budget > 6000
+                                                                         ? cfg.turn_recall_budget
+                                                                         : 6000)));
     if (cap_max > 9500)
         cap_max = 9500;
     if (cap_min > cap_max)
         cap_min = cap_max;
 
-    /* Cooldown is disabled by default (0); set XKSM_INJECT_COOLDOWN=N (>0) to opt in. */
-    uint64_t cooldown = (uint64_t)env_size("XKSM_INJECT_COOLDOWN", 0);
+    uint64_t cooldown = (uint64_t)(cfg.turn_recall_cooldown > 0 ? cfg.turn_recall_cooldown : 0);
     double min_cos = is_mid_turn ? env_double("XKSM_TURN_MIN_COS", 0.55)
                                  : env_double("XKSM_PROMPT_MIN_COS", 0.50);
     double hi_cos = env_double("XKSM_TURN_HI_COS", 0.78);
@@ -1344,20 +1381,25 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
     size_t built = xksm_semantic_built_memories(h->x);
     if (min_bm25 < 0.0)
         min_bm25 = built >= 500 ? 15.0 : (built >= 50 ? 6.0 : 0.0);
-    double recency_days = recency_override >= 0.0 ? recency_override
-                                                  : env_double("XKSM_RECENCY_DAYS", 30.0);
+    double recency_days = recency_override >= 0.0 ? recency_override : cfg.recency_days;
     int cross_mode = cross_override ? parse_cross_mode(cross_override)
-                                    : parse_cross_mode(getenv("XKSM_CROSS_HARNESS"));
-    size_t max_per_sess = env_size("XKSM_MAX_PER_SESSION", 2);
-    double mmr_max_cos = env_double("XKSM_MMR_MAX_COS", 0.90);
+                                    : parse_cross_mode(cfg.cross_harness);
+    int recall_code = cfg.recall_code != 0;
+    size_t max_per_sess = (size_t)(cfg.max_per_session >= 0 ? cfg.max_per_session : 2);
+    double mmr_max_cos = cfg.mmr_max_cos;
+
+    char trace_ns[80];
+    snprintf(trace_ns, sizeof trace_ns, "%s-trace", h->ns);
 
     inj_entry inj[INJ_MAX];
     size_t ninj = (track_session && cooldown > 0 && session && *session) ? inj_load(h, session, inj) : 0;
 
     xksm_hybrid_opts ho = {0};
-    ho.ns = cross_mode > 0 ? NULL : h->ns;
-    ho.limit = k_max * 4 + 24;
-    ho.depth = ho.limit > 64 ? ho.limit : 64;
+    /* When recall_code is enabled, search across both verbal (<harness>) and code/tool
+     * (<harness>-trace) namespaces while enforcing strict harness isolation below. */
+    ho.ns = (cross_mode > 0 || recall_code) ? NULL : h->ns;
+    ho.limit = k_max * 6 + 32;
+    ho.depth = ho.limit > 96 ? ho.limit : 96;
     ho.after_us = after_us;
     ho.before_us = before_us;
     ho.recency_half_life_days = recency_days;
@@ -1379,11 +1421,12 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
 
     if (explain_out) {
         fprintf(explain_out,
-                "xksm explain: harness=%s mode=%s cross=%s built=%zu dim=%zu "
+                "xksm explain: harness=%s mode=%s cross=%s recall_code=%d built=%zu dim=%zu "
                 "min_cos=%.2f hi_cos=%.2f min_bm25=%.1f recency_days=%.1f "
                 "max_per_session=%zu mmr_max_cos=%.2f pool=%zu\n",
-                h->harness, is_mid_turn ? "turn" : "prompt", cross_mode_name(cross_mode), built,
-                dim, min_cos, hi_cos, min_bm25, recency_days, max_per_sess, mmr_max_cos, r.count);
+                h->harness, is_mid_turn ? "turn" : "prompt", cross_mode_name(cross_mode),
+                recall_code, built, dim, min_cos, hi_cos, min_bm25, recency_days, max_per_sess,
+                mmr_max_cos, r.count);
         fprintf(explain_out, "%-4s %-8s %-12s %-14s %7s %7s %7s %7s %-4s %s\n", "RAW", "MEM_ID",
                 "NS", "SESSION", "VCOS", "EFFCOS", "BM25", "RRF", "PROJ", "DECISION");
     }
@@ -1398,7 +1441,6 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
                             hh->lexical_score, hh->score, 0, "DROP:cooldown");
                 continue;
             }
-            /* Fast pre-check before touching SQLite memory_get / session lookup. */
             if (have_vec) {
                 double max_cos = hh->vector_score + (use_proj ? 0.06 : 0.0);
                 int can_dual = hh->vector_rank > 0 && max_cos >= min_cos &&
@@ -1433,14 +1475,35 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
                     if (m.source_id)
                         xksm_source_info(h->x, m.source_id, uri, sizeof uri, NULL);
                     uri_parts(uri, har, sizeof har, msid, sizeof msid, role, sizeof role);
+                    int has_code_text = body_has_code_content(m.text, m.text_len);
                     xksm_memory_free(&m);
-                    if (cross_mode > 0 && ns_is_trace(mns)) {
+                    int is_own_verbal = !strcmp(mns, h->ns);
+                    int is_own_trace = !strcmp(mns, trace_ns);
+                    if (cross_mode == 0 && !is_own_verbal && !(recall_code && is_own_trace)) {
+                        if (explain_out)
+                            fprintf(explain_out,
+                                    "%-4zu %-8lld %-12.12s %-14.14s %7.4f %7.4f %7.2f %7.4f %-4d %s\n",
+                                    i + 1, (long long)hh->id, mns, msid[0] ? msid : "-",
+                                    hh->vector_score, hh->vector_score, hh->lexical_score,
+                                    hh->score, 0, "DROP:other_harness");
+                        continue;
+                    }
+                    if (ns_is_trace(mns) && (!recall_code || !is_own_trace)) {
                         if (explain_out)
                             fprintf(explain_out,
                                     "%-4zu %-8lld %-12.12s %-14.14s %7.4f %7.4f %7.2f %7.4f %-4d %s\n",
                                     i + 1, (long long)hh->id, mns, msid[0] ? msid : "-",
                                     hh->vector_score, hh->vector_score, hh->lexical_score,
                                     hh->score, 0, "DROP:trace_ns");
+                        continue;
+                    }
+                    if (is_own_trace && !has_code_text) {
+                        if (explain_out)
+                            fprintf(explain_out,
+                                    "%-4zu %-8lld %-12.12s %-14.14s %7.4f %7.4f %7.2f %7.4f %-4d %s\n",
+                                    i + 1, (long long)hh->id, mns, msid[0] ? msid : "-",
+                                    hh->vector_score, hh->vector_score, hh->lexical_score,
+                                    hh->score, 0, "DROP:trace_noncode");
                         continue;
                     }
                     if (session && *session && msid[0] && !strcmp(msid, session)) {
@@ -1454,7 +1517,7 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
                     }
                     if (use_proj && slist && msid[0])
                         same_proj = cwd_matches_project(session_cwd_of(slist, nslist, msid), cwd);
-                    if (cross_mode == 1 && strcmp(mns, h->ns) != 0 && !same_proj) {
+                    if (cross_mode == 1 && !is_own_verbal && !is_own_trace && !same_proj) {
                         if (explain_out)
                             fprintf(explain_out,
                                     "%-4zu %-8lld %-12.12s %-14.14s %7.4f %7.4f %7.2f %7.4f %-4d %s\n",
@@ -3514,22 +3577,32 @@ static int reconstruct_zstd_db(const char *index_dir, const char *dst_db)
     return ok;
 }
 
-static int sqlite_integrity_ok(const char *db_path)
+static int artichoke_integrity_ok(const char *db_path)
 {
-    sqlite3 *db = NULL;
-    if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
-        sqlite3_close(db);
+    if (!db_path || !*db_path)
         return 0;
+    char tmp_dir[256] = {0};
+    const char *check_dir = db_path;
+    if (art_file_is_archive(db_path)) {
+        snprintf(tmp_dir, sizeof tmp_dir, "/tmp/xksm-verify-XXXXXX");
+        if (!mkdtemp(tmp_dir))
+            return 0;
+        if (art_restore_archive(db_path, tmp_dir) != XKSM_OK) {
+            rm_tree_rf(tmp_dir);
+            return 0;
+        }
+        check_dir = tmp_dir;
     }
-    sqlite3_stmt *st = NULL;
+    art_db *db = NULL;
     int ok = 0;
-    if (sqlite3_prepare_v2(db, "PRAGMA integrity_check", -1, &st, NULL) == SQLITE_OK &&
-        sqlite3_step(st) == SQLITE_ROW) {
-        const char *res = (const char *)sqlite3_column_text(st, 0);
-        ok = res && !strcmp(res, "ok") && sqlite3_step(st) == SQLITE_DONE;
+    if (art_open(check_dir, 1, &db) == XKSM_OK) {
+        xksm_verify_report vr;
+        if (art_verify(db, NULL, &vr) == XKSM_OK && vr.memory_bad == 0 && vr.source_bad == 0)
+            ok = 1;
     }
-    sqlite3_finalize(st);
-    sqlite3_close(db);
+    art_close(db);
+    if (tmp_dir[0])
+        rm_tree_rf(tmp_dir);
     return ok;
 }
 
@@ -3718,7 +3791,7 @@ static int verify_backup_dir(const char *dir, const backup_secret *sec, int verb
         snprintf(rec, sizeof rec, "%s/agents.xksm", tdir);
         int was_enc = 0;
         if (reconstruct_backup_db(dir, rec, sec, &was_enc))
-            db_ok = sqlite_integrity_ok(rec);
+            db_ok = artichoke_integrity_ok(rec);
         rm_tree_rf(tdir);
     }
     if (!db_ok) {
@@ -5013,8 +5086,8 @@ int xksm_cli_restore(int argc, char **argv)
             fprintf(stderr, "xksm restore: cannot create target store directory\n");
             goto out;
         }
-        if (!copy_file_mode(db_src, target, 0600)) {
-            fprintf(stderr, "xksm restore: failed to copy database to %s\n", target);
+        if (art_restore_archive(db_src, target) != XKSM_OK) {
+            fprintf(stderr, "xksm restore: failed to restore Artichoke archive into %s\n", target);
             goto out;
         }
         xksm *x = NULL;
@@ -5547,12 +5620,12 @@ int xksm_cli_doctor(void)
         ++warns;
     }
 
-    if (have_store && stat(store, &sb) == 0 && S_ISREG(sb.st_mode)) {
+    if (have_store && stat(store, &sb) == 0 && S_ISDIR(sb.st_mode)) {
         unsigned mode = (unsigned)(sb.st_mode & 0777);
-        if (mode == 0600)
-            printf("[PASS] store file: %s (mode 0600, %lld bytes)\n", store, (long long)sb.st_size);
+        if (mode == 0700)
+            printf("[PASS] store dir: %s (Artichoke, mode 0700)\n", store);
         else {
-            printf("[WARN] store file: %s has mode %04o (fix: chmod 600 %s)\n", store, mode, store);
+            printf("[WARN] store dir: %s has mode %04o (fix: chmod 700 %s)\n", store, mode, store);
             ++warns;
         }
         xksm *x = NULL;

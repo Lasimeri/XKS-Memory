@@ -1,7 +1,7 @@
 #!/bin/sh
 # install.sh: build XKS-Memory from source, test it, and install it as its own application,
 # separate from this repository. Works from a fresh clone; nothing pre-compiled is used.
-# Memories live in ~/XKS-memories ($XKSM_HOME): .index/agents.xksm (the search index) and one
+# Memories live in ~/XKS-memories ($XKSM_HOME): .index/agents.art (Artichoke store) and one
 # folder per session with a file per turn; never in the repository or the install prefix.
 #   tools/install.sh [OPTIONS]
 #     --prefix DIR   install prefix (default ~/.local): DIR/bin/xksm, DIR/bin/xksm-tui, ...
@@ -56,7 +56,7 @@ root="${XKSM_HOME:-$HOME/XKS-memories}"
 # ---- uninstall (never touches memories in $root) ------------------------------------------
 if [ "$uninstall" = 1 ]; then
     echo "== uninstall XKS-Memory from $prefix"
-    rm -f "$prefix/bin/xksm" "$prefix/bin/xksm-tui" "$prefix/lib/libxksm.a" "$prefix/include/xksm.h"
+    rm -f "$prefix/bin/xksm" "$prefix/bin/xksm-tui" "$prefix/bin/artichoke" "$prefix/lib/libxksm.a" "$prefix/include/xksm.h"
     rm -rf "$prefix/share/xks-memory" "$prefix/share/doc/xks_memory"
     if [ "$agy_reg" = 1 ] && [ -e "$HOME/.gemini/config/plugins/xks-memory" ]; then
         rm -rf "$HOME/.gemini/config/plugins/xks-memory"
@@ -124,27 +124,16 @@ if have cmake; then
     fi
 fi
 
+# Runtime xksm is 100% zero-SQLite (Artichoke engine). SQLite headers are optional and only
+# enable building the standalone `artichoke` SQL-to-Artichoke migration CLI.
 sqlite_ok=0
-sqlite_too_old=0
-sv=""
+sv="absent (optional, migration CLI skipped)"
+probe=$(mktemp -d "${TMPDIR:-/tmp}/xksm-probe.XXXXXX")
 if [ -n "$cc" ]; then
-    # the store needs SQLite >= 3.42 with FTS5 (secure-delete): compile and run a probe
-    probe=$(mktemp -d "${TMPDIR:-/tmp}/xksm-probe.XXXXXX")
     cat > "$probe/p.c" << 'EOF'
 #include <sqlite3.h>
 #include <stdio.h>
-int main(void)
-{
-    sqlite3 *db;
-    if (sqlite3_open(":memory:", &db) != SQLITE_OK)
-        return 1;
-    int ok = sqlite3_libversion_number() >= 3042000 &&
-             sqlite3_exec(db, "CREATE VIRTUAL TABLE t USING fts5(x);"
-                              "INSERT INTO t(t, rank) VALUES('secure-delete', 1);", 0, 0, 0) == SQLITE_OK;
-    printf("%s\n", sqlite3_libversion());
-    sqlite3_close(db);
-    return ok ? 0 : 2;
-}
+int main(void) { printf("%s\n", sqlite3_libversion()); return 0; }
 EOF
     pkg_cflags=""
     pkg_libs="-lsqlite3"
@@ -156,13 +145,9 @@ EOF
     if "$cc" ${CFLAGS-} $pkg_cflags -o "$probe/p" "$probe/p.c" ${LDFLAGS-} $pkg_libs > /dev/null 2>&1; then
         if sv=$("$probe/p"); then
             sqlite_ok=1
-        else
-            sqlite_too_old=1
-            echo "SQLite ${sv:-unknown} lacks what the store needs (3.42 or newer, with FTS5 secure-delete)" >&2
         fi
     fi
 fi
-[ "$sqlite_ok" = 1 ] || missing="$missing sqlite3-dev(>=3.42,FTS5)"
 
 # Cargo MSRV >= 1.75 check: gracefully disable xksm-tui if missing or too old
 build_tui=0
@@ -184,30 +169,18 @@ else
 fi
 
 have ninja || echo "note: ninja not found: using the default CMake generator"
-if [ "$run_tests" = 1 ] && ! have sqlite3; then
-    echo "note: the sqlite3 command is not installed: the tests that inspect stores need it (or use --no-test)"
-    missing="$missing sqlite3-cli"
-fi
 if [ -n "$missing" ]; then
     echo "missing:$missing" >&2
-    if [ "$sqlite_too_old" = 1 ]; then
-        echo "note: Debian 12 (bookworm) ships SQLite 3.40 and Ubuntu 22.04 (jammy) ships SQLite 3.37." >&2
-        echo "      To build on those distros, compile SQLite >= 3.42 from the amalgamation into a local prefix" >&2
-        echo "      (e.g. ~/.local/opt/sqlite) and re-run with:" >&2
-        echo "        CFLAGS=\"-I\$HOME/.local/opt/sqlite/include\" LDFLAGS=\"-L\$HOME/.local/opt/sqlite/lib -Wl,-rpath,\$HOME/.local/opt/sqlite/lib\" \\" >&2
-        echo "        CMAKE_PREFIX_PATH=\"\$HOME/.local/opt/sqlite\" tools/install.sh" >&2
-        echo "      Ubuntu 24.04+, Debian 13+, Arch, and Fedora ship SQLite >= 3.42 natively." >&2
-    fi
     id=$( (. /etc/os-release 2> /dev/null && echo "${ID:-} ${ID_LIKE:-}") || true)
     case " $id " in
-    *" arch "* | *" cachyos "* | *" manjaro "*) echo "install with: sudo pacman -S --needed base-devel cmake ninja sqlite rust" >&2 ;;
-    *" debian "* | *" ubuntu "*) echo "install with: sudo apt install build-essential cmake ninja-build libsqlite3-dev sqlite3 cargo" >&2 ;;
-    *" fedora "* | *" rhel "*) echo "install with: sudo dnf install gcc cmake ninja-build sqlite-devel sqlite cargo" >&2 ;;
-    *) echo "install a C compiler, CMake >= 3.20, SQLite >= 3.42 headers (with FTS5), the sqlite3 command, and optionally ninja and cargo (>= 1.75)" >&2 ;;
+    *" arch "* | *" cachyos "* | *" manjaro "*) echo "install with: sudo pacman -S --needed base-devel cmake ninja rust" >&2 ;;
+    *" debian "* | *" ubuntu "*) echo "install with: sudo apt install build-essential cmake ninja-build cargo" >&2 ;;
+    *" fedora "* | *" rhel "*) echo "install with: sudo dnf install gcc cmake ninja-build cargo" >&2 ;;
+    *) echo "install a C compiler, CMake >= 3.20, and optionally ninja, sqlite3-dev (for migration CLI), and cargo (>= 1.75)" >&2 ;;
     esac
     exit 1
 fi
-echo "== requirements: $cc, $(cmake --version | head -n 1), SQLite $sv$cargo_desc"
+echo "== requirements: $cc, $(cmake --version | head -n 1), Artichoke zero-SQLite (optional SQLite port: $sv)$cargo_desc"
 [ "$check_only" = 1 ] && exit 0
 
 # ---- build, test, install -------------------------------------------------------------------
@@ -255,7 +228,50 @@ echo "== install to $prefix"
 cmake --install "$build" --prefix "$prefix" > /dev/null
 bin="$prefix/bin/xksm"
 "$bin" version
+[ -x "$prefix/bin/artichoke" ] && echo "artichoke migration CLI installed: $prefix/bin/artichoke"
 [ -x "$prefix/bin/xksm-tui" ] && echo "xksm-tui installed: $prefix/bin/xksm-tui"
+
+# ---- Auto-core scaling configuration (scales up to 64 cores / 128 threads) ----------------
+ncpu=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
+[ "$ncpu" -lt 1 ] 2>/dev/null && ncpu=4
+[ "$ncpu" -gt 128 ] 2>/dev/null && ncpu=128
+embed_th="$ncpu"
+if [ "$ncpu" -ge 4 ]; then
+    recall_th=$((ncpu / 2))
+else
+    recall_th="$ncpu"
+fi
+[ "$recall_th" -lt 1 ] && recall_th=1
+[ "$recall_th" -gt 64 ] && recall_th=64
+cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/xks-memory"
+cfg_file="$cfg_dir/config.ini"
+mkdir -p "$cfg_dir" && chmod 700 "$cfg_dir"
+if [ ! -f "$cfg_file" ]; then
+    cat > "$cfg_file" << CFGEOF
+# XKS-Memory configuration (auto-scaled by install.sh for $ncpu logical CPUs)
+turn_recall_min = 1
+turn_recall_max = 8
+turn_recall_k = 0
+turn_recall_budget = 4800
+turn_recall_floor = 0.0080
+turn_recall_cooldown = 0
+max_per_session = 2
+mmr_max_cos = 0.90
+recency_days = 30.0
+cross_harness = off
+recall_code = 1
+threads = $recall_th
+embed_threads = $embed_th
+cache_percent = 25
+auto_rebuild_threshold = 500
+github_repo =
+backup_schedule = off
+CFGEOF
+    chmod 600 "$cfg_file"
+    echo "== auto-core scaling configured: $cfg_file ($ncpu CPUs -> threads=$recall_th, embed_threads=$embed_th, recall_code=1)"
+else
+    echo "== existing config preserved: $cfg_file (edit anytime via xksm-tui Tab 8)"
+fi
 
 # ensure Cursor integration files are installed in $prefix/share/xks-memory/cursor/
 if [ "$cursor_reg" = 1 ] && [ -d "$src/integrations/cursor" ]; then
@@ -307,9 +323,15 @@ if [ -f "$old/agents.xksm" ] && [ ! -e "$root/.index/agents.xksm" ]; then
     chmod 600 "$root/.index"/agents.xksm* 2>/dev/null || true
     "$bin" mirror
 fi
+if [ -f "$root/.index/agents.xksm" ] && [ ! -d "$root/.index/agents.art" ] && [ -x "$prefix/bin/artichoke" ]; then
+    echo "note: legacy SQLite store detected at $root/.index/agents.xksm"
+    echo "      port it losslessly to Artichoke with:"
+    echo "        artichoke port $root/.index/agents.xksm $root/.index/agents.art"
+    echo "        artichoke verify-parity $root/.index/agents.xksm $root/.index/agents.art"
+fi
 if [ -n "$port" ]; then
     echo "== record port $port"
-    store="$root/.index/agents.xksm"
+    store="$root/.index/agents.art"
     "$bin" init "$store" > /dev/null
     "$bin" port "$store" "$port"
 fi

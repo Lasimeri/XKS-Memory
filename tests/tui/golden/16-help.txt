@@ -1,37 +1,38 @@
 ┌ XKS-Memory  [all harnesses]  12 memories  live, last change ##:##:## +1  fixture.xksm ───────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ 1 Sessions | 2 Search | 3 Memories | 4 Embedding | 5 Store | 6 Backup                                                                                                                                │
+│ 1 Sessions | 2 Recall | 3 Memories | 4 Engine | 5 Store | 6 Backup | 7 Harnesses | 8 Config                                                                                                          │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
-┌ Store ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│store fixture.xksm   session files root                                                                                                                                                               │
-│library 0.5.0, schema 5, SIMD avx2+fma, file 0.1 MB                                                                                                                                                   │
-│12 memories now, 4 sessions in view                                                                                                                                                                   │
-│RAM cache of this process: 25 % of records, capacity 3, resident 3, 0.0 MB, hits 18, misses 52                                                                                                        │
-│everything stays on this machine; store file mode 600: private to this user                                                                                                                           │
-│integrity ##:##:##: 12 memories, 12 sources, 12 session files: every SHA-256 matches in # s                                                                                                           │
-└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
-┌ Harnesses ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│> claude-code                 6 di┌ XKS-Memory: keys (any key closes) ─────────────────────────────────────────────────────────────────────────────────────────────┐                                  │
-│  omp                         3 di│Views      Tab / Shift-Tab or 1-6: Sessions, Search, Memories, Embedding, Store, Backup                                         │                                  │
+┌ Store Health & Integrity ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│store fixture.xksm   session mirrors root                                                                                                                                                             │
+│engine artichoke-v1, library 0.6.0, schema 5, SIMD avx2+fma, total disk 0.04 MiB                                                                                                                      │
+│12 active memories, 4 sessions, generation 42, threads 8/16                                                                                                                                           │
+│RAM cache: 25 % of records, capacity 3, resident 3, 0.00 MiB, hits 18, misses 52                                                                                                                      │
+│everything stays local; store permissions mode 700: private to this user                                                                                                                              │
+│integrity ##:##:##: 12 memories, 12 sources, 12 session files: every SHA-256 + SHA3-512 matches in # s                                                                                                │
+│                                                                                                                                                                                                      │
+└──────────────────────────────────┌ XKS-Memory: keys (any key closes) ─────────────────────────────────────────────────────────────────────────────────────────────┐──────────────────────────────────┘
+┌ Maintenance & SQLite -> Artichoke│Views       Tab / Shift-Tab or 1-8: Sessions, Recall, Memories, Engine, Store, Backup, Harnesses, Config                        │──────────────────────────────────┐
+│Legacy SQLite store: none detected│                                                                                                                                │                                  │
+│                                  │Move        Up/Down or j/k, PgUp/PgDn, Home/End; Enter opens; Left or Esc goes back                                             │                                  │
+│  V   Verify Integrity        Reco│                                                                                                                                │                                  │
+│  W   Mirror Rebuild          Rewr│Global      n add note   R reload   A live updates (200 ms poll)   h harness filter   q quit   ? help                           │                                  │
+│  D   Run xksm doctor         Full│                                                                                                                                │                                  │
+│  M   Migration Wizard        Inte│1 Sessions  Enter turns/open   Left back   x forget session   e export markdown   h harness                                     │                                  │
+│  7   Harnesses Tab           Mana│                                                                                                                                │                                  │
+│                                  │2 Recall    / query   E explain gates   m recall|words   s scope   t time   c cross-harness   o order                           │                                  │
 │                                  │                                                                                                                                │                                  │
-│                                  │Move       Up Down or j k, PgUp PgDn, Home End; Enter opens; Left or Esc goes back                                              │                                  │
+│                                  │3 Memories  Enter open namespace/memory (SHA-256 + SHA3-512)   y copy in detail   i import   d delete                           │                                  │
 │                                  │                                                                                                                                │                                  │
-│                                  │Everywhere n add a note   a live updates (200 ms poll, new rows +)   r reload   h cycle harness   q quit   ? this help          │                                  │
+│                                  │4 Engine    B build model   U update fold-in   L rebuild lex.inv   P set port   T artichoke bench                               │                                  │
 │                                  │                                                                                                                                │                                  │
-│                                  │Sessions   Enter: turns of the session, newest first (new ones arrive on top), Enter again: full text   x forget   e export     │                                  │
+│                                  │5 Store     V verify SHA-256+SHA3-512   W mirror rebuild   D xksm doctor   M SQLite->Artichoke wizard                           │                                  │
 │                                  │                                                                                                                                │                                  │
-│                                  │Search     / query   m recall (words + meaning) or words (BM25)   s scope: dialogue, + trace, every harness   o newest / best fi│                                  │
+│                                  │6 Backup    b enc backup   B snapshot   g GitHub   s sync   e export   k PQ keygen   c sched   r restore   m merge              │                                  │
 │                                  │                                                                                                                                │                                  │
-│                                  │Memories   Enter: memories of the namespace, newest first (more load at the end)   i import a file (selected namespace, or docum│                                  │
+│                                  │7 Harnesses Enter/w wire selected harness   a wire all   p toggle pause   d xksm doctor                                         │                                  │
 │                                  │                                                                                                                                │                                  │
-│                                  │Detail     SHA-256 of the text, its source and session file, each recomputed and checked   j k PgUp PgDn scroll   d delete      │                                  │
+│                                  │8 Config    Left/Right or -/+ adjust   Enter edit   a auto-threads   r reset defaults   s save+apply                            │                                  │
 │                                  │                                                                                                                                │                                  │
-│                                  │Embedding  b rebuild the word-vector table (background)   u embed memories without a vector   p record a port file              │                                  │
-│                                  │                                                                                                                                │                                  │
-│                                  │Store      P pause or resume logging for the selected harness   V verify: recompute every SHA-256 (background)                  │                                  │
-│                                  │                                                                                                                                │                                  │
-│                                  │Backup     B local backup (VACUUM INTO, 600)   V verify backup   M merge from backup   X export session   CLI: xksm backup --git│                                  │
-│                                  │                                                                                                                                │                                  │
-│                                  │Data       everything stays on this machine; deletes are secure deletes; exports and backups are created mode 600               │                                  │
+│                                  │Security    100% local Artichoke store; ML-KEM-1024 + AES-256-GCM + SHA3-512; mode 0600/0700 private                            │                                  │
 │                                  │                                                                                                                                │                                  │
 │                                  │                                                                                                                                │                                  │
 │                                  └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘                                  │
@@ -44,49 +45,48 @@
 │                                                                                                                                                                                                      │
 │                                                                                                                                                                                                      │
 │                                                                                                                                                                                                      │
-│                                                                                                                                                                                                      │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 claude-code: 6 memories shown, newest first
-Up Down harness  P pause or resume logging  V verify every hash  ? help
+V verify SHA-256+SHA3-512  W mirror rebuild  D xksm doctor  M SQLite->Artichoke migrate  ? help
 --- styles
 0: 0+1=9,0 1+87=9,0,b 88+112=9,0
-1: 0+1=9,0 12+3=9,0 23+3=9,0 36+3=9,0 50+3=9,0 53+7=7,0,b 60+3=9,0 199+1=9,0
+1: 0+1=9,0 12+3=9,0 23+3=9,0 36+3=9,0 47+3=9,0 50+7=7,0,b 57+3=9,0 68+3=9,0 82+3=9,0 199+1=9,0
 2: 0+200=9,0
-3: 0+1=9,0 1+7=9,0,b 8+192=9,0
+3: 0+1=9,0 1+26=9,0,b 27+173=9,0
 4: 0+1=9,0 199+1=9,0
 5: 0+1=9,0 199+1=9,0
 6: 0+1=9,0 199+1=9,0
 7: 0+1=9,0 199+1=9,0
-8: 0+1=9,0 1+75=3,0 199+1=9,0
-9: 0+1=9,0 1+91=3,0 199+1=9,0
-10: 0+200=9,0
-11: 0+1=9,0 1+11=9,0,b 12+188=9,0
-12: 0+1=9,0 1+2=0,9 3+20=7,9,b 23+12=8,9,b 35+1=7,0 36+35=7,0,b 71+94=7,0 165+34=0,9 199+1=9,0
-13: 0+1=9,0 3+20=7,0 23+12=8,0 35+1=7,0 36+11=7,0,b 164+1=7,0 199+1=9,0
-14: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
-15: 0+1=9,0 35+1=7,0 36+11=7,0,b 164+1=7,0 199+1=9,0
-16: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
-17: 0+1=9,0 35+1=7,0 36+11=7,0,b 164+1=7,0 199+1=9,0
-18: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
-19: 0+1=9,0 35+1=7,0 36+11=7,0,b 164+1=7,0 199+1=9,0
-20: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
-21: 0+1=9,0 35+1=7,0 36+11=7,0,b 164+1=7,0 199+1=9,0
-22: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
-23: 0+1=9,0 35+1=7,0 36+11=7,0,b 164+1=7,0 199+1=9,0
-24: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
-25: 0+1=9,0 35+1=7,0 36+11=7,0,b 164+1=7,0 199+1=9,0
-26: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
-27: 0+1=9,0 35+1=7,0 36+11=7,0,b 164+1=7,0 199+1=9,0
-28: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
-29: 0+1=9,0 35+1=7,0 36+11=7,0,b 164+1=7,0 199+1=9,0
-30: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
-31: 0+1=9,0 35+1=7,0 36+11=7,0,b 164+1=7,0 199+1=9,0
-32: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
-33: 0+1=9,0 35+1=7,0 36+11=7,0,b 164+1=7,0 199+1=9,0
-34: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
+8: 0+1=9,0 1+72=3,0 199+1=9,0
+9: 0+1=9,0 1+102=3,0 199+1=9,0
+10: 0+1=9,0 199+1=9,0
+11: 0+35=9,0 35+1=7,0 36+35=7,0,b 71+94=7,0 165+35=9,0
+12: 0+1=9,0 1+34=9,0,b 35+1=7,0 36+12=7,0,b 164+1=7,0 165+35=9,0
+13: 0+1=9,0 1+34=3,0 35+1=7,0 164+1=7,0 199+1=9,0
+14: 0+1=9,0 35+1=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
+15: 0+1=9,0 1+35=7,0 164+1=7,0 199+1=9,0
+16: 0+1=9,0 1+35=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
+17: 0+1=9,0 1+35=7,0 164+1=7,0 199+1=9,0
+18: 0+1=9,0 1+35=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
+19: 0+1=9,0 1+34=8,0 35+1=7,0 164+1=7,0 199+1=9,0
+20: 0+1=9,0 35+1=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
+21: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
+22: 0+1=9,0 35+1=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
+23: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
+24: 0+1=9,0 35+1=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
+25: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
+26: 0+1=9,0 35+1=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
+27: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
+28: 0+1=9,0 35+1=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
+29: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
+30: 0+1=9,0 35+1=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
+31: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
+32: 0+1=9,0 35+1=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
+33: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
+34: 0+1=9,0 35+1=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
 35: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
-36: 0+1=9,0 35+130=7,0 199+1=9,0
-37: 0+1=9,0 199+1=9,0
+36: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
+37: 0+1=9,0 35+130=7,0 199+1=9,0
 38: 0+1=9,0 199+1=9,0
 39: 0+1=9,0 199+1=9,0
 40: 0+1=9,0 199+1=9,0
@@ -98,4 +98,4 @@ Up Down harness  P pause or resume logging  V verify every hash  ? help
 46: 0+1=9,0 199+1=9,0
 47: 0+200=9,0
 48: 0+43=4,0
-49: 0+71=9,0
+49: 0+95=9,0

@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 #define XKSM_VERSION_MAJOR 0
-#define XKSM_VERSION_MINOR 5
+#define XKSM_VERSION_MINOR 6
 #define XKSM_VERSION_PATCH 0
 
 /* Schema version written to PRAGMA user_version by the newest migration. */
@@ -51,7 +51,7 @@ typedef enum xksm_state {
     /* Deleted memories are removed, not stored with a state. */
 } xksm_state;
 
-/* Library version string, e.g. "0.5.0". */
+/* Library version string, e.g. "0.6.0". */
 const char *xksm_version(void);
 
 /* Active host-CPU SIMD kernel tier selected at runtime via CPUID:
@@ -555,6 +555,60 @@ xksm_status xksm_decrypt_file(const char *src_path, const char *dst_path, const 
 int xksm_file_is_encrypted(const char *path);
 /* -1 = not encrypted, 0 = ML-KEM-1024+AES-256-GCM, 1 = PBKDF2-SHA3-512+AES-256-GCM, 2 = raw key */
 int xksm_file_enc_mode(const char *path);
+
+/* ---- Persistent Configuration (~/.config/xks-memory/config.ini) -------------------------- */
+typedef struct xksm_config {
+    int turn_recall_min;         /* 1..20, default 2 */
+    int turn_recall_max;         /* 1..32, default 8 */
+    int turn_recall_k;           /* 0 = dynamic, >0 = fixed K */
+    int turn_recall_budget;      /* 400..32000, default 2400 */
+    double turn_recall_floor;    /* default 0.008 */
+    int turn_recall_cooldown;    /* 0..50, default 4 */
+    int max_per_session;         /* 0..16, default 2 */
+    double mmr_max_cos;          /* 0.0..1.0, default 0.90 */
+    double recency_days;         /* 0.0..3650.0, default 30.0 */
+    char cross_harness[16];      /* "off", "project", "all" */
+    int recall_code;             /* 1 = recall relevant code + verbal turns (default), 0 = verbal only */
+    int threads;                 /* 0 = auto-scale (up to 64 cores), 1..128 explicit */
+    int embed_threads;           /* 0 = auto-scale (up to 128 threads), 1..128 explicit */
+    int cache_percent;           /* 5..50, default 25 */
+    int auto_rebuild_threshold;  /* 50..50000, default 500 */
+    char github_repo[256];       /* optional OWNER/REPO */
+    char backup_schedule[32];    /* "off", "hourly", "daily", "weekly" */
+} xksm_config;
+
+/* Auto-detect host CPU core/thread topology (scales cleanly up to 64 cores / 128 threads). */
+void xksm_auto_threads(int *recall_out, int *embed_out);
+void xksm_config_defaults(xksm_config *cfg);
+xksm_status xksm_config_path(char *buf, size_t cap);
+xksm_status xksm_config_load(xksm_config *cfg);
+xksm_status xksm_config_load_file(xksm_config *cfg);
+xksm_status xksm_config_save(const xksm_config *cfg);
+
+/* ---- Artichoke Engine Telemetry & Index Control ------------------------------------------ */
+typedef struct xksm_engine_info {
+    uint64_t generation;
+    uint64_t memories_active;
+    uint64_t memories_slots;
+    uint64_t sources_count;
+    uint64_t vec_count;
+    uint32_t vec_dim;
+    uint32_t vec_stride_u16;
+    uint64_t vec_slab_bytes;
+    uint64_t meta_hot_bytes;
+    uint64_t text_slab_bytes;
+    uint64_t vocab_words;
+    uint64_t vocab_bytes;
+    uint64_t lex_bytes;
+    uint64_t lex_indexed_slots;
+    uint64_t lex_tail_slots;
+    uint64_t total_disk_bytes;
+    char engine[32];
+    char simd[32];
+} xksm_engine_info;
+
+xksm_status xksm_engine_stats(xksm *db, xksm_engine_info *out);
+xksm_status xksm_lex_rebuild(xksm *db);
 
 #ifdef __cplusplus
 }

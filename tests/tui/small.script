@@ -1,2 +1,2 @@
-# small.script: run at 79x19 (below the minimum) by tests/tui_golden.sh
+# small.script: run at 79x19 (below the minimum) by tests/xksm-tui.sh
 Snap:small

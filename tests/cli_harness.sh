@@ -1,14 +1,15 @@
 #!/bin/sh
 # cli_harness.sh: end to end test of the agent-harness commands of the xksm CLI on a scratch
-# store: Claude Code hook events (UserPromptSubmit, Stop) with a transcript, every turn kind
-# stored once in the right namespace with exact times, recall skipping the current session,
-# harness segregation, the generic turn/context commands, pause, forget, and the MCP server.
+# Artichoke store (zero SQLite): Claude Code hook events (UserPromptSubmit, Stop, PostToolUse,
+# PreCompact), AGY PreInvocation/Stop, Cursor hooks, code-aware hook recall (recall_code=1),
+# harness segregation, generic turn/context/explain, pause, forget, MCP server, CNSA 2.0
+# encrypted backup/restore/merge/sync/export, and doctor.
 # usage: cli_harness.sh XKSM_BINARY SCRATCH_DIR
 set -u
 X=$1
 D=$2
 mkdir -p "$D"
-XKSM_STORE=$D/cli_harness.xksm
+XKSM_STORE=$D/cli_harness.art
 XKSM_HOME=$D/cli_home
 export XKSM_HOME
 export XKSM_STORE
@@ -16,8 +17,7 @@ export XKSM_STORE
 # expected names do not depend on the machine running the test
 TZ=UTC0
 export TZ
-find "$D" -maxdepth 1 -name "cli_harness.xksm*" -type f -delete
-[ -d "$D/cli_home" ] && find "$D/cli_home" -depth -delete
+rm -rf "$D/cli_harness.art" "$D/cli_harness.art."* "$D/cli_home" "$D/restored_jsonl.art" "$D/does_not_exist.art"
 fails=0
 checks=0
 check() { # check NAME EXPECTED ACTUAL
@@ -27,7 +27,23 @@ check() { # check NAME EXPECTED ACTUAL
         echo "FAIL: $1: expected [$2], got [$3]"
     fi
 }
-q() { sqlite3 "$XKSM_STORE" "$1"; }
+
+# Zero-SQLite store inspection helpers via xksm export --format jsonl
+dump_store() {
+    "$X" export --format jsonl 2>/dev/null
+}
+count_ns() {
+    dump_store | grep -c "\"namespace\":\"$1\"" || true
+}
+count_text() {
+    dump_store | grep -c "$1" || true
+}
+count_ns_text() {
+    dump_store | grep "\"namespace\":\"$1\"" | grep -c "$2" || true
+}
+event_us_of() {
+    dump_store | grep "$1" | head -n 1 | sed -n 's/.*"event_us":\([0-9-]*\).*/\1/p'
+}
 
 T=$D/cli_s1.jsonl
 cat > "$T" <<'EOF'
@@ -42,17 +58,17 @@ EOF
 printf '{"session_id":"sess-one","transcript_path":"%s","cwd":"/tmp/p1","hook_event_name":"UserPromptSubmit","prompt":"alpha placeholder question about lattice cache eviction"}' "$T" | "$X" hook > /dev/null
 check "hook exit" 0 $?
 printf '{"session_id":"sess-one","transcript_path":"%s","cwd":"/tmp/p1","hook_event_name":"Stop","stop_hook_active":false,"last_assistant_message":"placeholder answer: the lattice cache eviction uses CLOCK"}' "$T" | "$X" hook > /dev/null
-check "dialogue memories" 2 "$(q "SELECT count(*) FROM memory WHERE namespace = 'claude-code'")"
-check "trace memories" 3 "$(q "SELECT count(*) FROM memory WHERE namespace = 'claude-code-trace'")"
-check "reply stored once" 1 "$(q "SELECT count(*) FROM memory WHERE text LIKE '%placeholder answer%'")"
-check "meta and plumbing skipped" 0 "$(q "SELECT count(*) FROM memory WHERE text LIKE '%never stored%'")"
-check "exact event time" 1793887329750000 "$(q "SELECT event_us FROM memory WHERE text LIKE '%placeholder answer%'")"
-check "tool call rendered" 1 "$(q "SELECT count(*) FROM memory WHERE text LIKE '%tool call: Read%file_path: /tmp/placeholder.c%'")"
+check "dialogue memories" 2 "$(count_ns claude-code)"
+check "trace memories" 3 "$(count_ns claude-code-trace)"
+check "reply stored once" 1 "$(count_text 'placeholder answer')"
+check "meta and plumbing skipped" 0 "$(count_text 'never stored')"
+check "exact event time" 1793887329750000 "$(event_us_of 'placeholder answer')"
+check "tool call rendered" 1 "$(count_text 'tool call: Read.*file_path: /tmp/placeholder.c')"
 
 # readable session files: one folder per session, session.md, one file per stored turn
 sd=$(find "$XKSM_HOME/claude-code" -mindepth 1 -maxdepth 1 -type d -name "*_sess-one" 2>/dev/null | head -n 1)
 check "session folder" 1 "$( [ -n "$sd" ] && [ -f "$sd/session.md" ] && echo 1 || echo 0)"
-check "one file per turn" "$(q "SELECT count(*) FROM source WHERE uri LIKE 'xksm-turn://claude-code/sess-one/%'")" "$(find "$sd" -name "*_*_*.md" ! -name session.md | wc -l | tr -d ' ')"
+check "one file per turn" 5 "$(find "$sd" -name "*_*_*.md" ! -name session.md | wc -l | tr -d ' ')"
 check "reply file holds the text" 1 "$(grep -l 'placeholder answer: the lattice cache eviction uses CLOCK' "$sd"/*_assistant_*.md | wc -l | tr -d ' ')"
 check "turn file time and role in its name" 1 "$(ls "$sd" | grep -c -E '^2026-11-05_14-02-09\.750_assistant_[0-9a-f]{8}\.md$')"
 check "file mode 600" 600 "$(stat -c %a "$(ls "$sd"/*_user_*.md | head -n 1)")"
@@ -67,12 +83,24 @@ out=$(printf '{"session_id":"sess-two","transcript_path":"%s/none.jsonl","cwd":"
 check "context injected" 1 "$(printf '%s' "$out" | grep -c 'additionalContext.*session sess-one')"
 out=$(printf '{"session_id":"sess-two","transcript_path":"%s/none.jsonl","cwd":"/tmp/p2","hook_event_name":"UserPromptSubmit","prompt":"how does cache eviction work in the lattice"}' "$D" | "$X" hook)
 check "own session not recalled" 0 "$(printf '%s' "$out" | grep -c 'session sess-two')"
-check "repeated prompt stored twice" 2 "$(q "SELECT count(*) FROM memory WHERE text LIKE '%session sess-two%cache eviction work%'")"
+check "repeated prompt stored twice" 2 "$(count_text 'session sess-two.*cache eviction work')"
+
+# code-aware hook recall (recall_code=1 default): recalls code blocks with preserved newlines/indentation
+# AND recalls matching <harness>-trace code while XKSM_RECALL_CODE=0 excludes trace code
+printf 'Here is the xenon_avx2_kernel implementation:\n```c\nstatic inline float xenon_avx2_kernel(const float *a) {\n    return a[0] * 2.0f;\n}\n```\n' | "$X" turn --harness codeh --session cs-prev --role assistant --cwd /tmp/codeproj > /dev/null
+printf 'static uint32_t trace_ring_hash_991(uint32_t x) {\n    return (x ^ (x >> 16)) * 0x45d9f3bu;\n}\n' | "$X" turn --harness codeh --session cs-prev --role tool_result --cwd /tmp/codeproj > /dev/null
+code_ctx=$(printf 'xenon_avx2_kernel implementation' | "$X" context --harness codeh --session cs-cur)
+check "code recall finds fenced C function" 1 "$(printf '%s\n' "$code_ctx" | grep -c 'static inline float xenon_avx2_kernel')"
+check "code recall preserves indented multi-line body" 1 "$(printf '%s\n' "$code_ctx" | grep -c '    return a\[0\] \* 2\.0f;')"
+trace_on=$(printf 'trace_ring_hash_991' | "$X" context --harness codeh --session cs-cur)
+trace_off=$(printf 'trace_ring_hash_991' | XKSM_RECALL_CODE=0 "$X" context --harness codeh --session cs-cur)
+check "recall_code=1 recalls matching harness-trace code" 1 "$(printf '%s' "$trace_on" | grep -c 'trace_ring_hash_991')"
+check "recall_code=0 excludes harness-trace code" 0 "$(printf '%s' "$trace_off" | grep -c 'trace_ring_hash_991')"
 
 # generic commands, another harness: segregated
 printf 'omp placeholder turn about lattice cache eviction' | "$X" turn --harness omp --session o1 --role user --cwd /tmp/o
 check "turn exit" 0 $?
-check "omp namespace" 1 "$(q "SELECT count(*) FROM memory WHERE namespace = 'omp'")"
+check "omp namespace" 1 "$(count_ns omp)"
 check "claude-code context has no omp" 0 "$(printf 'lattice cache eviction' | "$X" context --harness claude-code | grep -c 'omp placeholder')"
 check "omp context has no claude-code" 0 "$(printf 'lattice cache eviction' | "$X" context --harness omp --session o2 | grep -c 'placeholder answer')"
 check "omp context finds omp" 1 "$(printf 'lattice cache eviction' | "$X" context --harness omp --session o2 | grep -c 'omp placeholder')"
@@ -90,11 +118,11 @@ EOT
 post_out=$(printf '{"session_id":"sess-three","transcript_path":"%s","cwd":"/tmp/p3","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"lattice cache eviction"}}' "$T3" | "$X" hook)
 check "post-tool-use exit" 0 $?
 check "post-tool-use injects prior-session context" 1 "$(printf '%s' "$post_out" | grep -c '"hookEventName":"PostToolUse".*additionalContext.*session sess-one')"
-check "tool call stored mid-turn" 1 "$(q "SELECT count(*) FROM memory WHERE namespace = 'claude-code-trace' AND text LIKE '%session sess-thr%placeholder kappa%'")"
-check "tool result stored mid-turn" 1 "$(q "SELECT count(*) FROM memory WHERE namespace = 'claude-code-trace' AND text LIKE '%session sess-thr%placeholder output lambda%'")"
+check "tool call stored mid-turn" 1 "$(count_ns_text claude-code-trace 'session sess-thr.*placeholder kappa')"
+check "tool result stored mid-turn" 1 "$(count_ns_text claude-code-trace 'session sess-thr.*placeholder output lambda')"
 # Default cooldown is disabled (0): repeated matching turns inject cleanly without suppression.
 post_out2_def=$(printf '{"session_id":"sess-three","transcript_path":"%s","cwd":"/tmp/p3","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"lattice cache eviction"}}' "$T3" | "$X" hook)
-check "a second PostToolUse stores nothing twice" 2 "$(q "SELECT count(*) FROM memory WHERE text LIKE '%session sess-thr%' AND (text LIKE '%kappa%' OR text LIKE '%lambda%')")"
+check "a second PostToolUse stores nothing twice" 2 "$(dump_store | grep 'session sess-thr' | grep -c -E 'kappa|lambda')"
 check "default disabled cooldown allows repeat matching injection" 1 "$(printf '%s' "$post_out2_def" | grep -c 'session sess-one')"
 # Opt-in cooldown (XKSM_INJECT_COOLDOWN=8) suppresses repeat and PreCompact resets it
 post_out_cd1=$(printf '{"session_id":"sess-three","transcript_path":"%s","cwd":"/tmp/p3","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"lattice cache eviction"}}' "$T3" | XKSM_TURN_RECALL_K=4 XKSM_MAX_PER_SESSION=0 XKSM_INJECT_COOLDOWN=8 "$X" hook)
@@ -117,9 +145,9 @@ cat > "$BRAIN/agy-prev/.system_generated/logs/transcript.jsonl" <<'EOA'
 EOA
 XKSM_AGY_BRAIN="$BRAIN" "$X" transcripts --harness agy > /dev/null
 check "agy backfill exit" 0 $?
-check "agy dialogue stored" 2 "$(q "SELECT count(*) FROM memory WHERE namespace = 'agy'")"
-check "agy trace stored" 1 "$(q "SELECT count(*) FROM memory WHERE namespace = 'agy-trace'")"
-check "agy system message skipped" 0 "$(q "SELECT count(*) FROM memory WHERE text LIKE '%never store this%'")"
+check "agy dialogue stored" 2 "$(count_ns agy)"
+check "agy trace stored" 1 "$(count_ns agy-trace)"
+check "agy system message skipped" 0 "$(count_text 'never store this')"
 check "agy isolated from claude-code" 0 "$(printf 'cobalt-7120 MVEX' | "$X" context --harness claude-code | grep -c 'cobalt-7120')"
 
 AT=$D/agy_cur.jsonl
@@ -136,7 +164,7 @@ check "agy PreInvocation turn 2 opt-in cooldown suppresses repeat" 1 "$(printf '
 printf '{"step_index":1,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","created_at":"2026-11-05T17:01:00Z","content":"# Resuming from a compaction"}\n' >> "$AT"
 agy3=$(printf '{"conversationId":"agy-cur","transcriptPath":"%s","cwd":"/tmp/agy","hookEventName":"PreInvocation","invocationNum":3,"lastUserInput":"Inspect KNC MVEX tile tuning"}' "$AT" | XKSM_INJECT_COOLDOWN=8 "$X" hook --harness agy)
 check "agy CHECKPOINT compaction resets cooldown and re-injects" 1 "$(printf '%s' "$agy3" | grep -c 'cobalt-7120')"
-check "agy repeated lastUserInput stored once" 1 "$(q "SELECT count(*) FROM memory WHERE namespace = 'agy' AND text LIKE '%Inspect KNC MVEX tile tuning%'")"
+check "agy repeated lastUserInput stored once" 1 "$(count_ns_text agy 'Inspect KNC MVEX tile tuning')"
 agy_stop=$(printf '{"conversationId":"agy-cur","transcriptPath":"%s","cwd":"/tmp/agy","hookEventName":"Stop","terminationReason":"NO_TOOL_CALL"}' "$AT" | "$X" hook --harness agy)
 check "agy Stop emits allow decision" 1 "$(printf '%s' "$agy_stop" | grep -c '"decision":"allow"')"
 # Generic --turn context mode with opt-in session cooldown
@@ -185,34 +213,33 @@ check "mcp parse error" 1 "$(printf '%s\n' "$mcp" | grep -c '"id":null,"error":{
 # pause and forget
 "$X" pause claude-code on > /dev/null
 printf '{"session_id":"sess-two","hook_event_name":"UserPromptSubmit","prompt":"stored while paused"}' | "$X" hook > /dev/null
-check "paused stores nothing" 0 "$(q "SELECT count(*) FROM memory WHERE text LIKE '%stored while paused%'")"
+check "paused stores nothing" 0 "$(count_text 'stored while paused')"
 "$X" pause claude-code off > /dev/null
 "$X" forget claude-code sess-one > /dev/null
-check "forget memories" 0 "$(q "SELECT count(*) FROM memory WHERE text LIKE '%session sess-one%'")"
-check "forget sources" 0 "$(q "SELECT count(*) FROM source WHERE uri LIKE 'xksm-turn://claude-code/sess-one/%'")"
-check "forget fts" 0 "$(q "SELECT count(*) FROM memory_fts WHERE memory_fts MATCH 'CLOCK'")"
-check "other harness kept" 1 "$(q "SELECT count(*) FROM memory WHERE namespace = 'omp'")"
+check "forget memories" 0 "$(count_text 'session sess-one')"
+check "forget lexical" 0 "$("$X" search --mode lexical --ns claude-code CLOCK 2>/dev/null | grep -c 'CLOCK' || true)"
+check "other harness kept" 1 "$(count_ns omp)"
 check "forget removed the session folder" 0 "$(find "$XKSM_HOME/claude-code" -mindepth 1 -maxdepth 1 -name "*_sess-one" | wc -l | tr -d ' ')"
 check "other harness files kept" 1 "$(find "$XKSM_HOME/omp" -name "*_user_*.md" | wc -l | tr -d ' ')"
 
 # unreadable hook input never fails the session
 check "garbage hook input exit 0" 0 "$(printf 'garbage' | "$X" hook 2>/dev/null; echo $?)"
 
-# v0.4.0 checks: --version, --help, xksm info /nonexistent must not create a file
+# version, help, xksm info /nonexistent must not create a file or directory
 ver_out=$("$X" --version)
 check "--version exit 0" 0 $?
-check "--version format" 1 "$(printf '%s' "$ver_out" | grep -cE '^xksm [0-9]+\.[0-9]+\.[0-9]+, schema [0-9]+, simd (avx2\+fma|ssse3\+sse3|scalar)$')"
+check "--version format" 1 "$(printf '%s' "$ver_out" | grep -cE '^xksm [0-9]+\.[0-9]+\.[0-9]+ \(artichoke-v1, zero-sqlite\), schema [0-9]+, simd (avx2\+fma|sse3\+f16c|sse3|scalar), auto-threads [0-9]+/[0-9]+ \(max 128\)$')"
 check "--help exit 0" 0 "$("$X" --help > /dev/null; echo $?)"
-NONEX="$D/does_not_exist.xksm"
-rm -f "$NONEX"
+NONEX="$D/does_not_exist.art"
+rm -rf "$NONEX"
 "$X" info "$NONEX" > /dev/null 2>&1
 check "info nonexistent exits nonzero" 1 "$( [ $? -ne 0 ] && echo 1 || echo 0 )"
-check "info nonexistent creates no file" 0 "$( [ -e "$NONEX" ] && echo 1 || echo 0 )"
+check "info nonexistent creates no store" 0 "$( [ -e "$NONEX" ] && echo 1 || echo 0 )"
 
 # Cursor hooks: beforeSubmitPrompt emits no stdout, stores in cursor namespace isolated from claude-code
 cur_out=$(printf '{"cursor_version":"3.30.0","hook_event_name":"beforeSubmitPrompt","session_id":"cur-s1","cwd":"/tmp/c","prompt":"cursor isolated quantum flux question"}' | "$X" hook)
 check "cursor beforeSubmitPrompt empty stdout" "" "$cur_out"
-check "cursor memory stored in cursor ns" 1 "$(q "SELECT count(*) FROM memory WHERE namespace = 'cursor' AND text LIKE '%quantum flux%'")"
+check "cursor memory stored in cursor ns" 1 "$(count_ns_text cursor 'quantum flux')"
 check "claude-code context isolated from cursor" 0 "$(printf 'quantum flux' | "$X" context --harness claude-code | grep -c 'quantum flux')"
 
 # MCP edge cases: empty-string id "" and stats tool
@@ -229,15 +256,17 @@ cat > "$EXPLICIT_AGY/transcript.jsonl" <<'EOE'
 {"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-05T08:02:09.750-06:00","content":"<USER_REQUEST>\nExplicit AGY offset test token zircon-99\n</USER_REQUEST>"}
 EOE
 "$X" transcripts --harness agy "$EXPLICIT_AGY/transcript.jsonl" > /dev/null
-check "agy explicit file fallback session id" 1 "$(q "SELECT count(*) FROM session WHERE harness = 'agy' AND id = 'explicit-conv-42'")"
-check "non-Z ISO offset UTC conversion" 1793887329750000 "$(q "SELECT event_us FROM memory WHERE text LIKE '%zircon-99%'")"
+check "agy explicit file fallback session id" 1 "$("$X" sessions | grep -c 'agy.*explicit-conv-42')"
+check "non-Z ISO offset UTC conversion" 1793887329750000 "$(event_us_of 'zircon-99')"
 
 # xksm backup (local + --verify + --split-mb), xksm export + restore --from-jsonl, xksm doctor
 BK1="$D/bk_local"
+rm -rf "$BK1"
 "$X" backup --to "$BK1" > /dev/null
 check "local backup exit" 0 $?
 check "local backup verify passes" 0 "$("$X" backup --verify "$BK1" > /dev/null; echo $?)"
 BK2="$D/bk_split"
+rm -rf "$BK2"
 "$X" backup --to "$BK2" --split-mb 1 > /dev/null
 check "split backup exit" 0 $?
 check "split backup verify passes" 0 "$("$X" backup --verify "$BK2" > /dev/null; echo $?)"
@@ -251,9 +280,10 @@ EXP="$D/export.jsonl"
 check "export jsonl exit" 0 $?
 check "export jsonl non-empty" 1 "$( [ -s "$EXP" ] && echo 1 || echo 0 )"
 OLD_STORE="$XKSM_STORE"
-XKSM_STORE="$D/restored_jsonl.xksm" "$X" restore --from-jsonl "$EXP" --merge > /dev/null
+XKSM_STORE="$D/restored_jsonl.art" "$X" restore --from-jsonl "$EXP" --merge > /dev/null
 check "restore from jsonl exit" 0 $?
-check "restore from jsonl populated" 1 "$( [ "$(sqlite3 "$D/restored_jsonl.xksm" "SELECT count(*) FROM memory")" -gt 0 ] && echo 1 || echo 0 )"
+RESTORED_CNT=$(XKSM_STORE="$D/restored_jsonl.art" "$X" export --format jsonl 2>/dev/null | wc -l | tr -d ' ')
+check "restore from jsonl populated" 1 "$( [ "$RESTORED_CNT" -gt 0 ] && echo 1 || echo 0 )"
 XKSM_STORE="$OLD_STORE"
 
 # Mock-gh test: xksm backup --github MUST REFUSE public repo (isPrivate: false) and seamlessly
@@ -327,7 +357,8 @@ rm -rf "$LOSS_HOME"
 mkdir -p "$LOSS_HOME"
 env -u XKSM_STORE XKSM_HOME="$LOSS_HOME" PATH="$MOCKBIN:$PATH" "$X" restore --github owner/private-repo > /dev/null
 check "total local data loss restore via GitHub key escrow succeeds (zero password)" 0 $?
-check "recovered store has >5 decrypted memories with SHA3-512" 1 "$( [ "$(sqlite3 "$LOSS_HOME/.index/agents.xksm" "SELECT count(*) FROM memory WHERE length(sha3_512) = 64")" -gt 5 ] && echo 1 || echo 0 )"
+REC_SHA3=$(env -u XKSM_STORE XKSM_HOME="$LOSS_HOME" "$X" export --format jsonl 2>/dev/null | grep -c '"sha3_512":"[0-9a-f]\{128\}"' || true)
+check "recovered store has >5 decrypted memories with SHA3-512" 1 "$( [ "$REC_SHA3" -gt 5 ] && echo 1 || echo 0 )"
 env -u XKSM_STORE XKSM_HOME="$LOSS_HOME" "$X" verify > /dev/null
 check "recovered store passes full SHA-256 + SHA3-512 verify" 0 $?
 
@@ -385,12 +416,13 @@ mkdir -p "$MERGE_HOME"
 env -u XKSM_STORE XKSM_HOME="$MERGE_HOME" "$X" init > /dev/null
 env -u XKSM_STORE XKSM_HOME="$MERGE_HOME" "$X" merge "$ENC_BAK" --pq-key "${PQ_PRE}.key" > /dev/null
 check "top-level xksm merge encrypted backup exit 0" 0 $?
-check "merged store has SHA3-512 memories" 1 "$( [ "$(sqlite3 "$MERGE_HOME/.index/agents.xksm" "SELECT count(*) FROM memory WHERE length(sha3_512) = 64")" -gt 0 ] && echo 1 || echo 0 )"
+MERGED_SHA3=$(env -u XKSM_STORE XKSM_HOME="$MERGE_HOME" "$X" export --format jsonl 2>/dev/null | grep -c '"sha3_512":"[0-9a-f]\{128\}"' || true)
+check "merged store has SHA3-512 memories" 1 "$( [ "$MERGED_SHA3" -gt 0 ] && echo 1 || echo 0 )"
 
 # Seamless zero-password encrypted disk export (auto-reuses cached GitHub ML-KEM-1024 key!) + decrypt round-trip
 EXP_ENC_JSONL="$D/export_cnsa2.jsonl.enc"
 EXP_DEC_JSONL="$D/export_cnsa2.jsonl.dec"
-EXP_ENC_DB="$D/export_cnsa2.xksm.enc"
+EXP_ENC_DB="$D/export_cnsa2.art.enc"
 rm -f "$EXP_ENC_JSONL" "$EXP_DEC_JSONL" "$EXP_ENC_DB" "${EXP_ENC_JSONL}.sha3-512" "${EXP_ENC_DB}.sha3-512"
 "$X" export --format jsonl --to "$EXP_ENC_JSONL" --encrypt > /dev/null
 check "seamless encrypted jsonl disk export exit 0" 0 $?
