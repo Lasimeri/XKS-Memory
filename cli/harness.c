@@ -1352,6 +1352,9 @@ typedef struct ranked_cand {
     double eff_cos;
     double bm25;
     int same_proj;
+    int is_code;
+    int used;
+    const char *drop_reason;
     char sid[128];
     char ns[64];
 } ranked_cand;
@@ -1403,6 +1406,249 @@ static double vec_cos_dot(const float *a, const float *b, size_t dim)
 static int fetch_mem_vec(xksm *x, xksm_id id, float *out, size_t dim)
 {
     return x && x->art && art_vec_get_f32(x->art, id, out, dim) == XKSM_OK;
+}
+
+typedef struct pool_filter_ctx {
+    const hctx *h;
+    const char *session;
+    const char *cwd;
+    const char *trace_ns;
+    const inj_entry *inj;
+    size_t ninj;
+    uint64_t turn;
+    uint64_t cooldown;
+    int track_session;
+    int have_vec;
+    int is_mid_turn;
+    int use_proj;
+    int cross_mode;
+    int is_code_pool;
+    size_t k_max;
+    double min_cos;
+    double hi_cos;
+    double min_bm25;
+    const xksm_session_info *slist;
+    size_t nslist;
+    FILE *explain_out;
+} pool_filter_ctx;
+
+static size_t filter_rrf_pool(const pool_filter_ctx *f, const xksm_hybrid_result *r,
+                              ranked_cand *out_rc)
+{
+    const char *plab = f->is_code_pool ? "code" : "verbal";
+    size_t ncand = 0;
+    for (size_t i = 0; i < r->count; ++i) {
+        const xksm_hybrid_hit *hh = &r->hits[i];
+        if (f->track_session && f->cooldown > 0 &&
+            inj_suppressed(f->inj, f->ninj, hh->id, f->turn, f->cooldown)) {
+            if (f->explain_out)
+                fprintf(f->explain_out,
+                        "%-6s %-4zu %-8lld %-12s %-14s %7.4f %7.4f %7.2f %7.4f %-4d %s\n", plab,
+                        i + 1, (long long)hh->id, "-", "-", hh->vector_score, hh->vector_score,
+                        hh->lexical_score, hh->score, 0, "DROP:cooldown");
+            continue;
+        }
+        if (f->have_vec) {
+            double max_cos = hh->vector_score + (f->use_proj ? 0.06 : 0.0);
+            int can_dual = hh->vector_rank > 0 && max_cos >= f->min_cos && hh->lexical_rank > 0 &&
+                           hh->lexical_score >= f->min_bm25;
+            int can_vec = hh->vector_rank > 0 && max_cos >= f->hi_cos;
+            if (!can_dual && !can_vec) {
+                if (f->explain_out)
+                    fprintf(f->explain_out,
+                            "%-6s %-4zu %-8lld %-12s %-14s %7.4f %7.4f %7.2f %7.4f %-4d %s\n",
+                            plab, i + 1, (long long)hh->id, "-", "-", hh->vector_score,
+                            hh->vector_score, hh->lexical_score, hh->score, 0, "DROP:low_gate");
+                continue;
+            }
+        } else if (f->is_mid_turn &&
+                   !(hh->lexical_rank > 0 &&
+                     hh->lexical_rank <= (f->k_max * 2 > 8 ? f->k_max * 2 : 8))) {
+            if (f->explain_out)
+                fprintf(f->explain_out,
+                        "%-6s %-4zu %-8lld %-12s %-14s %7.4f %7.4f %7.2f %7.4f %-4d %s\n", plab,
+                        i + 1, (long long)hh->id, "-", "-", 0.0, 0.0, hh->lexical_score, hh->score,
+                        0, "DROP:lex_rank");
+            continue;
+        }
+
+        int same_proj = 0;
+        char msid[128] = {0}, mns[64] = {0};
+        {
+            xksm_memory m;
+            if (xksm_memory_get(f->h->x, hh->id, &m) == XKSM_OK) {
+                if (m.ns)
+                    snprintf(mns, sizeof mns, "%s", m.ns);
+                char uri[700] = {0}, har[64], role[32];
+                if (m.source_id)
+                    xksm_source_info(f->h->x, m.source_id, uri, sizeof uri, NULL);
+                uri_parts(uri, har, sizeof har, msid, sizeof msid, role, sizeof role);
+                int has_code_text = body_has_code_content(m.text, m.text_len);
+                xksm_memory_free(&m);
+                int is_own_verbal = !strcmp(mns, f->h->ns);
+                int is_own_trace = !strcmp(mns, f->trace_ns);
+                if (f->is_code_pool) {
+                    if (!is_own_trace) {
+                        if (f->explain_out)
+                            fprintf(f->explain_out,
+                                    "%-6s %-4zu %-8lld %-12.12s %-14.14s %7.4f %7.4f %7.2f %7.4f "
+                                    "%-4d %s\n",
+                                    plab, i + 1, (long long)hh->id, mns, msid[0] ? msid : "-",
+                                    hh->vector_score, hh->vector_score, hh->lexical_score,
+                                    hh->score, 0, "DROP:trace_ns");
+                        continue;
+                    }
+                    if (!has_code_text) {
+                        if (f->explain_out)
+                            fprintf(f->explain_out,
+                                    "%-6s %-4zu %-8lld %-12.12s %-14.14s %7.4f %7.4f %7.2f %7.4f "
+                                    "%-4d %s\n",
+                                    plab, i + 1, (long long)hh->id, mns, msid[0] ? msid : "-",
+                                    hh->vector_score, hh->vector_score, hh->lexical_score,
+                                    hh->score, 0, "DROP:trace_noncode");
+                        continue;
+                    }
+                } else {
+                    if (ns_is_trace(mns)) {
+                        if (f->explain_out)
+                            fprintf(f->explain_out,
+                                    "%-6s %-4zu %-8lld %-12.12s %-14.14s %7.4f %7.4f %7.2f %7.4f "
+                                    "%-4d %s\n",
+                                    plab, i + 1, (long long)hh->id, mns, msid[0] ? msid : "-",
+                                    hh->vector_score, hh->vector_score, hh->lexical_score,
+                                    hh->score, 0, "DROP:trace_ns");
+                        continue;
+                    }
+                    if (f->cross_mode == 0 && !is_own_verbal) {
+                        if (f->explain_out)
+                            fprintf(f->explain_out,
+                                    "%-6s %-4zu %-8lld %-12.12s %-14.14s %7.4f %7.4f %7.2f %7.4f "
+                                    "%-4d %s\n",
+                                    plab, i + 1, (long long)hh->id, mns, msid[0] ? msid : "-",
+                                    hh->vector_score, hh->vector_score, hh->lexical_score,
+                                    hh->score, 0, "DROP:other_harness");
+                        continue;
+                    }
+                }
+                if (f->session && *f->session && msid[0] && !strcmp(msid, f->session)) {
+                    if (f->explain_out)
+                        fprintf(f->explain_out,
+                                "%-6s %-4zu %-8lld %-12.12s %-14.14s %7.4f %7.4f %7.2f %7.4f %-4d "
+                                "%s\n",
+                                plab, i + 1, (long long)hh->id, mns, msid, hh->vector_score,
+                                hh->vector_score, hh->lexical_score, hh->score, 0,
+                                "DROP:active_session");
+                    continue;
+                }
+                if (f->use_proj && f->slist && msid[0])
+                    same_proj =
+                        cwd_matches_project(session_cwd_of(f->slist, f->nslist, msid), f->cwd);
+                if (!f->is_code_pool && f->cross_mode == 1 && !is_own_verbal && !same_proj) {
+                    if (f->explain_out)
+                        fprintf(f->explain_out,
+                                "%-6s %-4zu %-8lld %-12.12s %-14.14s %7.4f %7.4f %7.2f %7.4f %-4d "
+                                "%s\n",
+                                plab, i + 1, (long long)hh->id, mns, msid[0] ? msid : "-",
+                                hh->vector_score, hh->vector_score, hh->lexical_score, hh->score,
+                                same_proj, "DROP:cross_cwd");
+                    continue;
+                }
+            }
+        }
+
+        double eff_cos = hh->vector_score + (same_proj ? 0.06 : 0.0);
+        if (eff_cos > 1.0)
+            eff_cos = 1.0;
+        if (f->have_vec) {
+            int dual_ok = hh->vector_rank > 0 && eff_cos >= f->min_cos && hh->lexical_rank > 0 &&
+                          hh->lexical_score >= f->min_bm25;
+            int pure_vec_ok = hh->vector_rank > 0 && eff_cos >= f->hi_cos;
+            if (!dual_ok && !pure_vec_ok) {
+                if (f->explain_out)
+                    fprintf(f->explain_out,
+                            "%-6s %-4zu %-8lld %-12.12s %-14.14s %7.4f %7.4f %7.2f %7.4f %-4d %s\n",
+                            plab, i + 1, (long long)hh->id,
+                            mns[0] ? mns : (f->is_code_pool ? f->trace_ns : f->h->ns),
+                            msid[0] ? msid : "-", hh->vector_score, eff_cos, hh->lexical_score,
+                            hh->score, same_proj, "DROP:low_gate");
+                continue;
+            }
+        }
+        ranked_cand *dst = &out_rc[ncand++];
+        memset(dst, 0, sizeof *dst);
+        dst->id = hh->id;
+        dst->score = hh->score + (same_proj ? 0.005 : 0.0);
+        dst->vcos = hh->vector_score;
+        dst->eff_cos = eff_cos;
+        dst->bm25 = hh->lexical_score;
+        dst->same_proj = same_proj;
+        dst->is_code = f->is_code_pool;
+        snprintf(dst->sid, sizeof dst->sid, "%s", msid);
+        snprintf(dst->ns, sizeof dst->ns, "%s",
+                 mns[0] ? mns : (f->is_code_pool ? f->trace_ns : f->h->ns));
+    }
+    if (ncand > 1)
+        qsort(out_rc, ncand, sizeof *out_rc, cmp_ranked_cand);
+    return ncand;
+}
+
+typedef struct sel_state {
+    xksm *x;
+    size_t max_per_sess;
+    int use_mmr;
+    double mmr_max_cos;
+    size_t dim;
+    float *sel_vecs;
+    uint8_t *sel_has_vec;
+    float *cur_vec;
+    char (*sel_sids)[128];
+    size_t total_sel;
+} sel_state;
+
+static void select_from_pool(sel_state *st, ranked_cand *rc, size_t ncand, size_t quota,
+                             xksm_id *pool_out, size_t *pool_sel)
+{
+    for (size_t i = 0; i < ncand && *pool_sel < quota; ++i) {
+        if (rc[i].used || rc[i].drop_reason)
+            continue;
+        const char *reason = NULL;
+        if (st->max_per_sess > 0 && rc[i].sid[0] && st->sel_sids) {
+            size_t scnt = 0;
+            for (size_t j = 0; j < st->total_sel; ++j)
+                if (!strcmp(st->sel_sids[j], rc[i].sid))
+                    ++scnt;
+            if (scnt >= st->max_per_sess)
+                reason = "DROP:session_cap";
+        }
+        int got_v = 0;
+        if (!reason && st->use_mmr && st->sel_vecs && st->sel_has_vec && st->cur_vec) {
+            if (fetch_mem_vec(st->x, rc[i].id, st->cur_vec, st->dim)) {
+                got_v = 1;
+                for (size_t j = 0; j < st->total_sel; ++j) {
+                    if (st->sel_has_vec[j] &&
+                        vec_cos_dot(st->cur_vec, st->sel_vecs + j * st->dim, st->dim) >
+                            st->mmr_max_cos) {
+                        reason = "DROP:mmr_dup";
+                        break;
+                    }
+                }
+            }
+        }
+        if (reason) {
+            rc[i].drop_reason = reason;
+            continue;
+        }
+        rc[i].used = 1;
+        pool_out[(*pool_sel)++] = rc[i].id;
+        if (st->sel_sids)
+            snprintf(st->sel_sids[st->total_sel], sizeof st->sel_sids[st->total_sel], "%s",
+                     rc[i].sid);
+        if (got_v && st->sel_vecs && st->sel_has_vec) {
+            memcpy(st->sel_vecs + st->total_sel * st->dim, st->cur_vec, st->dim * sizeof(float));
+            st->sel_has_vec[st->total_sel] = 1;
+        }
+        st->total_sel++;
+    }
 }
 
 static size_t turn_context_eval(const hctx *h, const char *query, const char *session,
@@ -1475,174 +1721,89 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
     inj_entry inj[INJ_MAX];
     size_t ninj = (track_session && cooldown > 0 && session && *session) ? inj_load(h, session, inj) : 0;
 
-    xksm_hybrid_opts ho = {0};
-    /* When recall_code is enabled, search across both verbal (<harness>) and code/tool
-     * (<harness>-trace) namespaces while enforcing strict harness isolation below. */
-    ho.ns = (cross_mode > 0 || recall_code) ? NULL : h->ns;
-    ho.limit = k_max * 6 + 32;
-    ho.depth = ho.limit > 96 ? ho.limit : 96;
-    ho.after_us = after_us;
-    ho.before_us = before_us;
-    ho.recency_half_life_days = recency_days;
-    xksm_hybrid_result r;
-    if (xksm__semantic_recall_nosnip(h->x, query, NULL, &ho, &r) != XKSM_OK)
+    /* Delineated dual-pool RRF retrieval:
+     *   Pool A (verbal): <harness> (or cross-harness dialogue when cross_mode > 0)
+     *   Pool B (code):   <harness>-trace gated to code-bearing memories (when recall_code != 0)
+     * Separate namespace-scoped RRF runs eliminate cross-harness waste and prevent verbal and
+     * code hits from starving one another out of the candidate pool. */
+    xksm_hybrid_opts ho_v = {0};
+    ho_v.ns = (cross_mode > 0) ? NULL : h->ns;
+    ho_v.limit = k_max * 4 + 24;
+    ho_v.depth = ho_v.limit > 64 ? ho_v.limit : 64;
+    ho_v.after_us = after_us;
+    ho_v.before_us = before_us;
+    ho_v.recency_half_life_days = recency_days;
+
+    xksm_hybrid_result r_v = {0}, r_c = {0};
+    if (xksm__semantic_recall_nosnip(h->x, query, NULL, &ho_v, &r_v) != XKSM_OK)
         return 0;
+
+    if (recall_code) {
+        xksm_hybrid_opts ho_c = ho_v;
+        ho_c.ns = trace_ns;
+        (void)xksm__semantic_recall_nosnip(h->x, query, NULL, &ho_c, &r_c);
+    }
+
     size_t dim = xksm_semantic_dim(h->x);
     int have_vec = dim > 0;
-    int use_proj = is_project_cwd(cwd) && r.count > 0;
+    int use_proj = is_project_cwd(cwd) && (r_v.count > 0 || r_c.count > 0);
     xksm_session_info *slist = NULL;
     size_t nslist = 0;
     if (use_proj)
         (void)xksm_session_list(h->x, cross_mode > 0 ? NULL : h->harness, 512, &slist, &nslist);
 
-    ranked_cand *rc = calloc(r.count ? r.count : 1, sizeof *rc);
-    xksm_id *cand = malloc(sizeof *cand * (r.count ? r.count : 1));
+    ranked_cand *rc_v = calloc(r_v.count ? r_v.count : 1, sizeof *rc_v);
+    ranked_cand *rc_c = calloc(r_c.count ? r_c.count : 1, sizeof *rc_c);
+    xksm_id *cand_v = malloc(sizeof *cand_v * k_max);
+    xksm_id *cand_c = malloc(sizeof *cand_c * k_max);
     xksm_id *emitted = malloc(sizeof *emitted * k_max);
-    size_t ncand = 0, nsel = 0, shown = 0;
+    size_t ncand_v = 0, ncand_c = 0, nsel_v = 0, nsel_c = 0, shown = 0;
 
     if (explain_out) {
         fprintf(explain_out,
                 "xksm explain: harness=%s mode=%s cross=%s recall_code=%d built=%zu dim=%zu "
                 "min_cos=%.2f hi_cos=%.2f min_bm25=%.1f recency_days=%.1f "
-                "max_per_session=%zu mmr_max_cos=%.2f pool=%zu\n",
+                "max_per_session=%zu mmr_max_cos=%.2f pool_verbal=%zu pool_code=%zu\n",
                 h->harness, is_mid_turn ? "turn" : "prompt", cross_mode_name(cross_mode),
                 recall_code, built, dim, min_cos, hi_cos, min_bm25, recency_days, max_per_sess,
-                mmr_max_cos, r.count);
-        fprintf(explain_out, "%-4s %-8s %-12s %-14s %7s %7s %7s %7s %-4s %s\n", "RAW", "MEM_ID",
-                "NS", "SESSION", "VCOS", "EFFCOS", "BM25", "RRF", "PROJ", "DECISION");
+                mmr_max_cos, r_v.count, r_c.count);
+        fprintf(explain_out, "%-6s %-4s %-8s %-12s %-14s %7s %7s %7s %7s %-4s %s\n", "POOL", "RAW",
+                "MEM_ID", "NS", "SESSION", "VCOS", "EFFCOS", "BM25", "RRF", "PROJ", "DECISION");
     }
 
-    if (rc && cand && emitted) {
-        for (size_t i = 0; i < r.count; ++i) {
-            const xksm_hybrid_hit *hh = &r.hits[i];
-            if (track_session && cooldown > 0 && inj_suppressed(inj, ninj, hh->id, turn, cooldown)) {
-                if (explain_out)
-                    fprintf(explain_out, "%-4zu %-8lld %-12s %-14s %7.4f %7.4f %7.2f %7.4f %-4d %s\n",
-                            i + 1, (long long)hh->id, "-", "-", hh->vector_score, hh->vector_score,
-                            hh->lexical_score, hh->score, 0, "DROP:cooldown");
-                continue;
-            }
-            if (have_vec) {
-                double max_cos = hh->vector_score + (use_proj ? 0.06 : 0.0);
-                int can_dual = hh->vector_rank > 0 && max_cos >= min_cos &&
-                               hh->lexical_rank > 0 && hh->lexical_score >= min_bm25;
-                int can_vec = hh->vector_rank > 0 && max_cos >= hi_cos;
-                if (!can_dual && !can_vec) {
-                    if (explain_out)
-                        fprintf(explain_out,
-                                "%-4zu %-8lld %-12s %-14s %7.4f %7.4f %7.2f %7.4f %-4d %s\n",
-                                i + 1, (long long)hh->id, "-", "-", hh->vector_score,
-                                hh->vector_score, hh->lexical_score, hh->score, 0, "DROP:low_gate");
-                    continue;
-                }
-            } else if (is_mid_turn &&
-                       !(hh->lexical_rank > 0 &&
-                         hh->lexical_rank <= (k_max * 2 > 8 ? k_max * 2 : 8))) {
-                if (explain_out)
-                    fprintf(explain_out, "%-4zu %-8lld %-12s %-14s %7.4f %7.4f %7.2f %7.4f %-4d %s\n",
-                            i + 1, (long long)hh->id, "-", "-", 0.0, 0.0, hh->lexical_score,
-                            hh->score, 0, "DROP:lex_rank");
-                continue;
-            }
+    if (rc_v && rc_c && cand_v && cand_c && emitted) {
+        pool_filter_ctx fc = {0};
+        fc.h = h;
+        fc.session = session;
+        fc.cwd = cwd;
+        fc.trace_ns = trace_ns;
+        fc.inj = inj;
+        fc.ninj = ninj;
+        fc.turn = turn;
+        fc.cooldown = cooldown;
+        fc.track_session = track_session;
+        fc.have_vec = have_vec;
+        fc.is_mid_turn = is_mid_turn;
+        fc.use_proj = use_proj;
+        fc.cross_mode = cross_mode;
+        fc.k_max = k_max;
+        fc.min_cos = min_cos;
+        fc.hi_cos = hi_cos;
+        fc.min_bm25 = min_bm25;
+        fc.slist = slist;
+        fc.nslist = nslist;
+        fc.explain_out = explain_out;
 
-            int same_proj = 0;
-            char msid[128] = {0}, mns[64] = {0};
-            {
-                xksm_memory m;
-                if (xksm_memory_get(h->x, hh->id, &m) == XKSM_OK) {
-                    if (m.ns)
-                        snprintf(mns, sizeof mns, "%s", m.ns);
-                    char uri[700] = {0}, har[64], role[32];
-                    if (m.source_id)
-                        xksm_source_info(h->x, m.source_id, uri, sizeof uri, NULL);
-                    uri_parts(uri, har, sizeof har, msid, sizeof msid, role, sizeof role);
-                    int has_code_text = body_has_code_content(m.text, m.text_len);
-                    xksm_memory_free(&m);
-                    int is_own_verbal = !strcmp(mns, h->ns);
-                    int is_own_trace = !strcmp(mns, trace_ns);
-                    if (cross_mode == 0 && !is_own_verbal && !(recall_code && is_own_trace)) {
-                        if (explain_out)
-                            fprintf(explain_out,
-                                    "%-4zu %-8lld %-12.12s %-14.14s %7.4f %7.4f %7.2f %7.4f %-4d %s\n",
-                                    i + 1, (long long)hh->id, mns, msid[0] ? msid : "-",
-                                    hh->vector_score, hh->vector_score, hh->lexical_score,
-                                    hh->score, 0, "DROP:other_harness");
-                        continue;
-                    }
-                    if (ns_is_trace(mns) && (!recall_code || !is_own_trace)) {
-                        if (explain_out)
-                            fprintf(explain_out,
-                                    "%-4zu %-8lld %-12.12s %-14.14s %7.4f %7.4f %7.2f %7.4f %-4d %s\n",
-                                    i + 1, (long long)hh->id, mns, msid[0] ? msid : "-",
-                                    hh->vector_score, hh->vector_score, hh->lexical_score,
-                                    hh->score, 0, "DROP:trace_ns");
-                        continue;
-                    }
-                    if (is_own_trace && !has_code_text) {
-                        if (explain_out)
-                            fprintf(explain_out,
-                                    "%-4zu %-8lld %-12.12s %-14.14s %7.4f %7.4f %7.2f %7.4f %-4d %s\n",
-                                    i + 1, (long long)hh->id, mns, msid[0] ? msid : "-",
-                                    hh->vector_score, hh->vector_score, hh->lexical_score,
-                                    hh->score, 0, "DROP:trace_noncode");
-                        continue;
-                    }
-                    if (session && *session && msid[0] && !strcmp(msid, session)) {
-                        if (explain_out)
-                            fprintf(explain_out,
-                                    "%-4zu %-8lld %-12.12s %-14.14s %7.4f %7.4f %7.2f %7.4f %-4d %s\n",
-                                    i + 1, (long long)hh->id, mns, msid, hh->vector_score,
-                                    hh->vector_score, hh->lexical_score, hh->score, 0,
-                                    "DROP:active_session");
-                        continue;
-                    }
-                    if (use_proj && slist && msid[0])
-                        same_proj = cwd_matches_project(session_cwd_of(slist, nslist, msid), cwd);
-                    if (cross_mode == 1 && !is_own_verbal && !is_own_trace && !same_proj) {
-                        if (explain_out)
-                            fprintf(explain_out,
-                                    "%-4zu %-8lld %-12.12s %-14.14s %7.4f %7.4f %7.2f %7.4f %-4d %s\n",
-                                    i + 1, (long long)hh->id, mns, msid[0] ? msid : "-",
-                                    hh->vector_score, hh->vector_score, hh->lexical_score,
-                                    hh->score, same_proj, "DROP:cross_cwd");
-                        continue;
-                    }
-                }
-            }
-
-            double eff_cos = hh->vector_score + (same_proj ? 0.06 : 0.0);
-            if (eff_cos > 1.0)
-                eff_cos = 1.0;
-            if (have_vec) {
-                int dual_ok = hh->vector_rank > 0 && eff_cos >= min_cos &&
-                              hh->lexical_rank > 0 && hh->lexical_score >= min_bm25;
-                int pure_vec_ok = hh->vector_rank > 0 && eff_cos >= hi_cos;
-                if (!dual_ok && !pure_vec_ok) {
-                    if (explain_out)
-                        fprintf(explain_out,
-                                "%-4zu %-8lld %-12.12s %-14.14s %7.4f %7.4f %7.2f %7.4f %-4d %s\n",
-                                i + 1, (long long)hh->id, mns[0] ? mns : h->ns,
-                                msid[0] ? msid : "-", hh->vector_score, eff_cos, hh->lexical_score,
-                                hh->score, same_proj, "DROP:low_gate");
-                    continue;
-                }
-            }
-            ranked_cand *dst = &rc[ncand++];
-            dst->id = hh->id;
-            dst->score = hh->score + (same_proj ? 0.005 : 0.0);
-            dst->vcos = hh->vector_score;
-            dst->eff_cos = eff_cos;
-            dst->bm25 = hh->lexical_score;
-            dst->same_proj = same_proj;
-            snprintf(dst->sid, sizeof dst->sid, "%s", msid);
-            snprintf(dst->ns, sizeof dst->ns, "%s", mns[0] ? mns : h->ns);
+        fc.is_code_pool = 0;
+        ncand_v = filter_rrf_pool(&fc, &r_v, rc_v);
+        if (recall_code && r_c.count > 0) {
+            fc.is_code_pool = 1;
+            ncand_c = filter_rrf_pool(&fc, &r_c, rc_c);
         }
 
+        size_t ncand = ncand_v + ncand_c;
         if (ncand) {
-            if (use_proj && ncand > 1)
-                qsort(rc, ncand, sizeof *rc, cmp_ranked_cand);
-
-            /* Dynamic recall range scaling relative to eligible gate-passing count ncand */
+            /* Dynamic recall range scaling relative to total eligible gate-passing count ncand */
             size_t k_dyn = k_min;
             if (k_max > k_min) {
                 size_t span = k_max - k_min;
@@ -1662,80 +1823,135 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
                 cap_dyn = cap_min + ((cap_max - cap_min) * step + span / 2) / span;
             }
 
-            /* Per-session cap + MMR cosine vector diversity selection */
-            int use_mmr = have_vec && mmr_max_cos > 0.0 && mmr_max_cos < 1.0 && dim > 0;
-            float *sel_vecs = use_mmr ? calloc(k_dyn * dim, sizeof(float)) : NULL;
-            uint8_t *sel_has_vec = use_mmr ? calloc(k_dyn, 1) : NULL;
-            float *cur_vec = use_mmr ? malloc(dim * sizeof(float)) : NULL;
-            char (*sel_sids)[128] = calloc(k_dyn, sizeof *sel_sids);
-
-            for (size_t i = 0; i < ncand; ++i) {
-                const char *reason = NULL;
-                if (nsel >= k_dyn) {
-                    reason = "DROP:rank_cut";
-                } else {
-                    if (max_per_sess > 0 && rc[i].sid[0] && sel_sids) {
-                        size_t scnt = 0;
-                        for (size_t j = 0; j < nsel; ++j)
-                            if (!strcmp(sel_sids[j], rc[i].sid))
-                                ++scnt;
-                        if (scnt >= max_per_sess)
-                            reason = "DROP:session_cap";
-                    }
-                    int got_v = 0;
-                    if (!reason && use_mmr && sel_vecs && sel_has_vec && cur_vec) {
-                        if (fetch_mem_vec(h->x, rc[i].id, cur_vec, dim)) {
-                            got_v = 1;
-                            for (size_t j = 0; j < nsel; ++j) {
-                                if (sel_has_vec[j] &&
-                                    vec_cos_dot(cur_vec, sel_vecs + j * dim, dim) > mmr_max_cos) {
-                                    reason = "DROP:mmr_dup";
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if (!reason) {
-                        cand[nsel] = rc[i].id;
-                        if (sel_sids)
-                            snprintf(sel_sids[nsel], sizeof sel_sids[nsel], "%s", rc[i].sid);
-                        if (got_v && sel_vecs && sel_has_vec) {
-                            memcpy(sel_vecs + nsel * dim, cur_vec, dim * sizeof(float));
-                            sel_has_vec[nsel] = 1;
-                        }
-                        ++nsel;
-                        reason = "EMIT";
-                    }
-                }
-                if (explain_out)
-                    fprintf(explain_out,
-                            "%-4zu %-8lld %-12.12s %-14.14s %7.4f %7.4f %7.2f %7.4f %-4d %s\n",
-                            i + 1, (long long)rc[i].id, rc[i].ns,
-                            rc[i].sid[0] ? rc[i].sid : "-", rc[i].vcos, rc[i].eff_cos, rc[i].bm25,
-                            rc[i].score, rc[i].same_proj, reason);
+            /* Delineated verbal/code slot quota with work-conserving spillover */
+            size_t q_v = 0, q_c = 0;
+            if (ncand_v == 0) {
+                q_c = k_dyn;
+            } else if (ncand_c == 0) {
+                q_v = k_dyn;
+            } else if (k_dyn == 1) {
+                if (rc_v[0].score >= rc_c[0].score)
+                    q_v = 1;
+                else
+                    q_c = 1;
+            } else {
+                q_c = is_mid_turn ? (k_dyn / 2) : ((k_dyn * 2) / 5);
+                if (q_c < 1)
+                    q_c = 1;
+                if (q_c >= k_dyn)
+                    q_c = k_dyn - 1;
+                q_v = k_dyn - q_c;
             }
-            if (explain_out)
+
+            sel_state ss = {0};
+            ss.x = h->x;
+            ss.max_per_sess = max_per_sess;
+            ss.use_mmr = have_vec && mmr_max_cos > 0.0 && mmr_max_cos < 1.0 && dim > 0;
+            ss.mmr_max_cos = mmr_max_cos;
+            ss.dim = dim;
+            ss.sel_vecs = ss.use_mmr ? calloc(k_dyn * dim, sizeof(float)) : NULL;
+            ss.sel_has_vec = ss.use_mmr ? calloc(k_dyn, 1) : NULL;
+            ss.cur_vec = ss.use_mmr ? malloc(dim * sizeof(float)) : NULL;
+            ss.sel_sids = calloc(k_dyn, sizeof *ss.sel_sids);
+
+            /* Pass 1: guaranteed delineated quotas */
+            if (is_mid_turn) {
+                if (q_c)
+                    select_from_pool(&ss, rc_c, ncand_c, q_c, cand_c, &nsel_c);
+                if (q_v)
+                    select_from_pool(&ss, rc_v, ncand_v, q_v, cand_v, &nsel_v);
+            } else {
+                if (q_v)
+                    select_from_pool(&ss, rc_v, ncand_v, q_v, cand_v, &nsel_v);
+                if (q_c)
+                    select_from_pool(&ss, rc_c, ncand_c, q_c, cand_c, &nsel_c);
+            }
+
+            /* Pass 2: work-conserving spillover of unused quota to the other pool */
+            if (nsel_v + nsel_c < k_dyn) {
+                size_t rem = k_dyn - (nsel_v + nsel_c);
+                if (is_mid_turn) {
+                    if (nsel_c < ncand_c)
+                        select_from_pool(&ss, rc_c, ncand_c, nsel_c + rem, cand_c, &nsel_c);
+                    rem = k_dyn > (nsel_v + nsel_c) ? k_dyn - (nsel_v + nsel_c) : 0;
+                    if (rem && nsel_v < ncand_v)
+                        select_from_pool(&ss, rc_v, ncand_v, nsel_v + rem, cand_v, &nsel_v);
+                } else {
+                    if (nsel_v < ncand_v)
+                        select_from_pool(&ss, rc_v, ncand_v, nsel_v + rem, cand_v, &nsel_v);
+                    rem = k_dyn > (nsel_v + nsel_c) ? k_dyn - (nsel_v + nsel_c) : 0;
+                    if (rem && nsel_c < ncand_c)
+                        select_from_pool(&ss, rc_c, ncand_c, nsel_c + rem, cand_c, &nsel_c);
+                }
+            }
+
+            if (explain_out) {
+                for (size_t i = 0; i < ncand_v; ++i) {
+                    const char *r_str = rc_v[i].used
+                                            ? "EMIT:verbal"
+                                            : (rc_v[i].drop_reason ? rc_v[i].drop_reason
+                                                                   : "DROP:rank_cut");
+                    fprintf(explain_out,
+                            "%-6s %-4zu %-8lld %-12.12s %-14.14s %7.4f %7.4f %7.2f %7.4f %-4d %s\n",
+                            "verbal", i + 1, (long long)rc_v[i].id, rc_v[i].ns,
+                            rc_v[i].sid[0] ? rc_v[i].sid : "-", rc_v[i].vcos, rc_v[i].eff_cos,
+                            rc_v[i].bm25, rc_v[i].score, rc_v[i].same_proj, r_str);
+                }
+                for (size_t i = 0; i < ncand_c; ++i) {
+                    const char *r_str = rc_c[i].used
+                                            ? "EMIT:code"
+                                            : (rc_c[i].drop_reason ? rc_c[i].drop_reason
+                                                                   : "DROP:rank_cut");
+                    fprintf(explain_out,
+                            "%-6s %-4zu %-8lld %-12.12s %-14.14s %7.4f %7.4f %7.2f %7.4f %-4d %s\n",
+                            "code", i + 1, (long long)rc_c[i].id, rc_c[i].ns,
+                            rc_c[i].sid[0] ? rc_c[i].sid : "-", rc_c[i].vcos, rc_c[i].eff_cos,
+                            rc_c[i].bm25, rc_c[i].score, rc_c[i].same_proj, r_str);
+                }
                 fprintf(explain_out,
-                        "summary: ncand=%zu k_range=[%zu..%zu] k_dyn=%zu selected=%zu cap_dyn=%zu\n",
-                        ncand, k_min, k_max, k_dyn, nsel, cap_dyn);
+                        "summary: ncand=%zu (verbal=%zu code=%zu) k_range=[%zu..%zu] k_dyn=%zu "
+                        "selected=%zu (verbal=%zu code=%zu) cap_dyn=%zu\n",
+                        ncand, ncand_v, ncand_c, k_min, k_max, k_dyn, nsel_v + nsel_c, nsel_v,
+                        nsel_c, cap_dyn);
+            }
 
-            free(sel_vecs);
-            free(sel_has_vec);
-            free(cur_vec);
-            free(sel_sids);
+            free(ss.sel_vecs);
+            free(ss.sel_has_vec);
+            free(ss.cur_vec);
+            free(ss.sel_sids);
 
+            size_t nsel = nsel_v + nsel_c;
             if (out && nsel) {
                 if (is_mid_turn) {
-                    bputs(out, "XKS-Memory (local store, vocab-vector turn recall) surfaced these "
+                    bputs(out, "XKS-Memory (local store, dual-pool recall) surfaced these "
                                "additional earlier-session turns of this harness relevant to the "
                                "current step:\n");
                 } else {
-                    bputs(out, "XKS-Memory (local store) recalled these earlier turns of this harness "
-                               "related to the prompt; each shows when it happened:\n");
+                    bputs(out, "XKS-Memory (local store, dual-pool recall) recalled these earlier "
+                               "turns of this harness related to the prompt; each shows when it "
+                               "happened:\n");
                 }
                 size_t base = out->n;
-                shown = format_hits_ids(h->x, cand, nsel, session, nsel, 600, base + cap_dyn,
-                                        cross_mode > 0, emitted, out);
+                if (nsel_v > 0 && nsel_c > 0) {
+                    size_t cap_v = (cap_dyn * nsel_v) / nsel;
+                    if (cap_v < 450 && cap_dyn > 900)
+                        cap_v = 450;
+                    if (cap_v + 450 > cap_dyn && cap_dyn > 900)
+                        cap_v = cap_dyn - 450;
+                    bputs(out, "-- Context (verbal) --\n");
+                    size_t sv = format_hits_ids(h->x, cand_v, nsel_v, session, nsel_v, 600,
+                                                base + cap_v, cross_mode > 0, emitted, out);
+                    bputs(out, "-- Code --\n");
+                    size_t sc = format_hits_ids(h->x, cand_c, nsel_c, session, nsel_c, 600,
+                                                base + cap_dyn, cross_mode > 0, emitted + sv, out);
+                    shown = sv + sc;
+                } else if (nsel_v > 0) {
+                    shown = format_hits_ids(h->x, cand_v, nsel_v, session, nsel_v, 600,
+                                            base + cap_dyn, cross_mode > 0, emitted, out);
+                } else {
+                    shown = format_hits_ids(h->x, cand_c, nsel_c, session, nsel_c, 600,
+                                            base + cap_dyn, cross_mode > 0, emitted, out);
+                }
                 if (!shown)
                     out->n = 0;
                 else if (track_session && cooldown > 0)
@@ -1745,15 +1961,19 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
             }
         } else if (explain_out) {
             fprintf(explain_out,
-                    "summary: ncand=0 k_range=[%zu..%zu] k_dyn=0 selected=0 cap_dyn=0\n",
+                    "summary: ncand=0 (verbal=0 code=0) k_range=[%zu..%zu] k_dyn=0 "
+                    "selected=0 (verbal=0 code=0) cap_dyn=0\n",
                     k_min, k_max);
         }
     }
     xksm_session_list_free(slist, nslist);
-    free(rc);
-    free(cand);
+    free(rc_v);
+    free(rc_c);
+    free(cand_v);
+    free(cand_c);
     free(emitted);
-    xksm_hybrid_free(&r);
+    xksm_hybrid_free(&r_v);
+    xksm_hybrid_free(&r_c);
     return shown;
 }
 
@@ -6164,7 +6384,7 @@ static int run_hook_smoke_one(const char *home, const char *share, const char *s
     else
         snprintf(xbin, sizeof xbin, "%s/.local/bin/xksm", home);
 
-    char cmd[8192];
+    char cmd[12288];
     double t0 = xksm__now_s();
     if (!strcmp(harness, "omp")) {
         if (!have_bin("node")) {

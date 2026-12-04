@@ -97,6 +97,19 @@ trace_off=$(printf 'trace_ring_hash_991' | XKSM_RECALL_CODE=0 "$X" context --har
 check "recall_code=1 recalls matching harness-trace code" 1 "$(printf '%s' "$trace_on" | grep -c 'trace_ring_hash_991')"
 check "recall_code=0 excludes harness-trace code" 0 "$(printf '%s' "$trace_off" | grep -c 'trace_ring_hash_991')"
 
+# Delineated dual-pool RRF: 6 verbal hits + 6 code hits on the same token -> BOTH pools guaranteed emitted
+for dpi in 1 2 3 4 5 6; do
+    printf 'dualpool_omega77 architectural decision number %d' "$dpi" | "$X" turn --harness dualh --session "dv-$dpi" --role assistant --cwd /tmp/dualproj > /dev/null
+    printf '/* dualpool_omega77 */\nstatic inline int dualpool_fn_%d(int x) {\n    return x + %d;\n}\n' "$dpi" "$dpi" | "$X" turn --harness dualh --session "dc-$dpi" --role tool_result --cwd /tmp/dualproj > /dev/null
+done
+dual_ctx=$(printf 'dualpool_omega77' | "$X" context --harness dualh --session dcur --turn --k 4)
+check "dual-pool emits Context (verbal) header" 1 "$(printf '%s\n' "$dual_ctx" | grep -c '^-- Context (verbal) --$')"
+check "dual-pool emits Code header" 1 "$(printf '%s\n' "$dual_ctx" | grep -c '^-- Code --$')"
+dual_exp=$("$X" explain --harness dualh --session dcur --turn --k 4 dualpool_omega77)
+check "dual-pool explain emits verbal hits" 1 "$(printf '%s\n' "$dual_exp" | grep -c 'EMIT:verbal' | awk '{print ($1>=2)?1:0}')"
+check "dual-pool explain emits code hits" 1 "$(printf '%s\n' "$dual_exp" | grep -c 'EMIT:code' | awk '{print ($1>=2)?1:0}')"
+check "dual-pool explain summary shows verbal+code split" 1 "$(printf '%s\n' "$dual_exp" | grep -c 'selected=4 (verbal=2 code=2)')"
+
 # generic commands, another harness: segregated
 printf 'omp placeholder turn about lattice cache eviction' | "$X" turn --harness omp --session o1 --role user --cwd /tmp/o
 check "turn exit" 0 $?
