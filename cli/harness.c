@@ -1933,17 +1933,35 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
                 }
                 size_t base = out->n;
                 if (nsel_v > 0 && nsel_c > 0) {
+                    size_t min_c = cap_dyn / 2;
+                    if (min_c > 1100)
+                        min_c = 1100;
+                    size_t min_v = cap_dyn / 3;
+                    if (min_v > 750)
+                        min_v = 750;
                     size_t cap_v = (cap_dyn * nsel_v) / nsel;
-                    if (cap_v < 450 && cap_dyn > 900)
-                        cap_v = 450;
-                    if (cap_v + 450 > cap_dyn && cap_dyn > 900)
-                        cap_v = cap_dyn - 450;
+                    if (cap_v < min_v)
+                        cap_v = min_v;
+                    if (cap_v + min_c > cap_dyn)
+                        cap_v = cap_dyn - min_c;
+                    size_t pre_v = out->n;
                     bputs(out, "-- Context (verbal) --\n");
                     size_t sv = format_hits_ids(h->x, cand_v, nsel_v, session, nsel_v, 600,
                                                 base + cap_v, cross_mode > 0, emitted, out);
+                    if (!sv) {
+                        out->n = pre_v;
+                        if (out->p)
+                            out->p[out->n] = 0;
+                    }
+                    size_t pre_c = out->n;
                     bputs(out, "-- Code --\n");
                     size_t sc = format_hits_ids(h->x, cand_c, nsel_c, session, nsel_c, 600,
                                                 base + cap_dyn, cross_mode > 0, emitted + sv, out);
+                    if (!sc) {
+                        out->n = pre_c;
+                        if (out->p)
+                            out->p[out->n] = 0;
+                    }
                     shown = sv + sc;
                 } else if (nsel_v > 0) {
                     shown = format_hits_ids(h->x, cand_v, nsel_v, session, nsel_v, 600,
@@ -1952,9 +1970,11 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
                     shown = format_hits_ids(h->x, cand_c, nsel_c, session, nsel_c, 600,
                                             base + cap_dyn, cross_mode > 0, emitted, out);
                 }
-                if (!shown)
+                if (!shown) {
                     out->n = 0;
-                else if (track_session && cooldown > 0)
+                    if (out->p)
+                        out->p[0] = 0;
+                } else if (track_session && cooldown > 0)
                     inj_record(h, session, inj, &ninj, emitted, shown, turn);
             } else {
                 shown = nsel;
