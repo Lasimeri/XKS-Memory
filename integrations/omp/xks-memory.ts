@@ -42,8 +42,19 @@ import { basename } from "node:path";
 
 const HARNESS = "omp";
 const HOOK_TIMEOUT_MS = 20000;
-const TOOL_SIGNAL_LIMIT = 1500;
+const TOOL_SIGNAL_LIMIT = 500;
+const TOOL_INPUT_LIMIT = 400;
 const STAMPED_XKSM_BIN = "";
+const SKIP_TOOL_RECALL = new Set([
+  "todo",
+  "ask",
+  "yield",
+  "context_notes",
+  "new_context",
+  "wait",
+  "checkpoint",
+  "rewind",
+]);
 
 function xksmBinary(): string | null {
   const candidates = [process.env.XKSM_BIN, STAMPED_XKSM_BIN, `${homedir()}/.local/bin/xksm`];
@@ -143,12 +154,15 @@ export default function xksMemory(pi: any) {
 
   /** one-shot post-compaction restore summaries keyed by session id */
   const compactRestore = new Map<string, string>();
+  /** at most one tool_result recall injection per assistant step per session */
+  const turnInjected = new Set<string>();
 
   pi.on("before_agent_start", (event: any, ctx: any) => {
     const prompt: string = typeof event?.prompt === "string" ? event.prompt : "";
     const cwd: string = typeof ctx?.cwd === "string" ? ctx.cwd : "";
     const session = sessionId(ctx);
     compactRestore.delete(session);
+    turnInjected.delete(session);
     let context = "";
     let kind = "prompt";
     if (prompt.trim()) {
@@ -184,11 +198,16 @@ export default function xksMemory(pi: any) {
   pi.on("tool_result", (event: any, ctx: any) => {
     const session = sessionId(ctx);
     compactRestore.delete(session);
+    if (event?.isError) return;
+    if (turnInjected.has(session)) return;
     const toolName = typeof event?.toolName === "string" ? event.toolName : "";
-    const toolInput = boundText(renderArgs(event?.input, "", TOOL_SIGNAL_LIMIT), TOOL_SIGNAL_LIMIT);
+    if (!toolName || SKIP_TOOL_RECALL.has(toolName)) return;
+    const inpPath = typeof event?.input?.path === "string" ? event.input.path : "";
+    if (inpPath.startsWith("xd://mcp__")) return;
+    const toolInput = boundText(renderArgs(event?.input, "", TOOL_INPUT_LIMIT), TOOL_INPUT_LIMIT);
     const rawResp = textOf(event?.content);
-    const toolResp = boundText((event?.isError ? "[error] " : "") + rawResp, TOOL_SIGNAL_LIMIT);
-    if (!toolName && !toolInput && !toolResp) return;
+    const toolResp = boundText(rawResp, TOOL_SIGNAL_LIMIT);
+    if (!toolInput && !toolResp) return;
     const context = callHookSync({
       hook_event_name: "PostToolUse",
       session_id: session,
@@ -198,6 +217,7 @@ export default function xksMemory(pi: any) {
       tool_response: toolResp,
     });
     if (!context) return;
+    turnInjected.add(session);
     return { additionalContext: context };
   });
 
@@ -251,9 +271,9 @@ export default function xksMemory(pi: any) {
     const session = sessionId(ctx);
     const ms = typeof m.timestamp === "number" ? m.timestamp : Date.now();
     if (m.role === "assistant" && Array.isArray(m.content)) {
+      turnInjected.delete(session);
       for (const b of m.content) {
         if (b?.type === "text" && b.text) store("assistant", session, ctx?.cwd, b.text, ms);
-        else if (b?.type === "thinking" && b.thinking) store("thinking", session, ctx?.cwd, b.thinking, ms);
         else if (b?.type === "toolCall" && b.name)
           store("tool_use", session, ctx?.cwd, `tool call: ${b.name}\n${renderArgs(b.arguments)}`, ms);
       }

@@ -11,13 +11,15 @@ D=$2
 mkdir -p "$D"
 XKSM_STORE=$D/cli_harness.art
 XKSM_HOME=$D/cli_home
+XKSM_CONFIG=$D/cli_config.ini
 export XKSM_HOME
 export XKSM_STORE
+export XKSM_CONFIG
 # file names carry local time: pin the zone (a POSIX string: no tz database needed), so the
 # expected names do not depend on the machine running the test
 TZ=UTC0
 export TZ
-rm -rf "$D/cli_harness.art" "$D/cli_harness.art."* "$D/cli_home" "$D/restored_jsonl.art" "$D/does_not_exist.art"
+rm -rf "$D/cli_harness.art" "$D/cli_harness.art."* "$D/cli_home" "$D/cli_config.ini" "$D/restored_jsonl.art" "$D/does_not_exist.art"
 fails=0
 checks=0
 check() { # check NAME EXPECTED ACTUAL
