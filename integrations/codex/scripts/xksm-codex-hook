@@ -1,0 +1,15 @@
+#!/bin/sh
+# xksm-codex-hook: Codex CLI lifecycle hook entry for XKS-Memory
+# (UserPromptSubmit, PostToolUse, PreCompact, Stop, SessionEnd).
+# Search order: $XKSM_BIN, stamped install prefix, ~/.local/bin/xksm, PATH.
+# Never blocks a Codex session: missing binary or non-zero exit drains stdin and returns 0.
+STAMPED_XKSM_BIN=""
+for c in "${XKSM_BIN-}" "${STAMPED_XKSM_BIN-}" "$HOME/.local/bin/xksm" "$(command -v xksm 2>/dev/null)"; do
+    if [ -n "$c" ] && [ -x "$c" ]; then
+        "$c" hook --harness codex
+        exit 0
+    fi
+done
+cat > /dev/null
+echo "XKS-Memory: xksm binary not found (set XKSM_BIN or install to ~/.local/bin)" >&2
+exit 0

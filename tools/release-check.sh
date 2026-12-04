@@ -82,7 +82,7 @@ echo "== install.sh --check"
 sh "$tree/tools/install.sh" --check
 
 t0=$(date +%s)
-sh "$tree/tools/install.sh" --prefix "$work/prefix" --no-claude --no-agy --no-omp --no-cursor
+sh "$tree/tools/install.sh" --prefix "$work/prefix" --no-claude --no-agy --no-omp --no-codex --no-cursor
 echo "== install from source: $(($(date +%s) - t0)) s"
 bin=$work/prefix/bin
 
@@ -116,11 +116,11 @@ if [ -x "$bin/xksm-tui" ]; then
 fi
 
 echo "== upgrade-in-place (2nd install.sh)"
-sh "$tree/tools/install.sh" --prefix "$work/prefix" --no-claude --no-agy --no-omp --no-cursor --no-test
+sh "$tree/tools/install.sh" --prefix "$work/prefix" --no-claude --no-agy --no-omp --no-codex --no-cursor --no-test
 "$bin/xksm" verify
 
 echo "== uninstall preserves memories"
-sh "$tree/tools/install.sh" --prefix "$work/prefix" --no-claude --no-agy --no-omp --no-cursor --uninstall
+sh "$tree/tools/install.sh" --prefix "$work/prefix" --no-claude --no-agy --no-omp --no-codex --no-cursor --uninstall
 if [ -e "$bin/xksm" ] || [ -e "$work/prefix/share/xks-memory" ]; then
     echo "FAIL: uninstall left installed files behind" >&2
     exit 1

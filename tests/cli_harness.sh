@@ -242,6 +242,16 @@ check "cursor beforeSubmitPrompt empty stdout" "" "$cur_out"
 check "cursor memory stored in cursor ns" 1 "$(count_ns_text cursor 'quantum flux')"
 check "claude-code context isolated from cursor" 0 "$(printf 'quantum flux' | "$X" context --harness claude-code | grep -c 'quantum flux')"
 
+# Codex hooks: UserPromptSubmit, PostToolUse (captures code into codex-trace), Stop, cross-session recall & isolation
+printf '{"hook_event_name":"UserPromptSubmit","session_id":"cdx-s1","cwd":"/tmp/cdx","prompt":"codex hyperion_f16_tile question"}' | "$X" hook --harness codex > /dev/null
+printf '{"hook_event_name":"PostToolUse","session_id":"cdx-s1","cwd":"/tmp/cdx","tool_name":"shell","tool_input":{"command":"cat tile.c"},"tool_response":"static inline float hyperion_f16_tile(int n) {\\n    return (float)n * 0.5f;\\n}\\n"}' | "$X" hook --harness codex > /dev/null
+printf '{"hook_event_name":"Stop","session_id":"cdx-s1","cwd":"/tmp/cdx","last_assistant_message":"Use hyperion_f16_tile with 64-byte alignment."}' | "$X" hook --harness codex > /dev/null
+check "codex dialogue stored" 2 "$(count_ns codex)"
+check "codex trace stored from PostToolUse" 1 "$(count_ns codex-trace)"
+cdx_rec=$(printf '{"hook_event_name":"UserPromptSubmit","session_id":"cdx-s2","cwd":"/tmp/cdx","prompt":"how does hyperion_f16_tile work"}' | "$X" hook --harness codex)
+check "codex UserPromptSubmit recalls prior session" 1 "$(printf '%s' "$cdx_rec" | grep -c '"hookEventName":"UserPromptSubmit".*hyperion_f16_tile')"
+check "claude-code context isolated from codex" 0 "$(printf 'hyperion_f16_tile' | "$X" context --harness claude-code | grep -c 'hyperion_f16_tile')"
+
 # MCP edge cases: empty-string id "" and stats tool
 mcp2=$(printf '%s\n' \
     '{"jsonrpc":"2.0","id":"","method":"ping"}' \

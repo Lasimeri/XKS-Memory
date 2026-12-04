@@ -1,0 +1,11 @@
+#!/bin/sh
+# xksm-codex-mcp: Codex CLI stdio MCP server launcher for XKS-Memory.
+# Search order: $XKSM_BIN, stamped install prefix, ~/.local/bin/xksm, PATH.
+STAMPED_XKSM_BIN=""
+for c in "${XKSM_BIN-}" "${STAMPED_XKSM_BIN-}" "$HOME/.local/bin/xksm" "$(command -v xksm 2>/dev/null)"; do
+    if [ -n "$c" ] && [ -x "$c" ]; then
+        exec "$c" mcp --harness codex "$@"
+    fi
+done
+echo "XKS-Memory: xksm binary not found (set XKSM_BIN or install to ~/.local/bin)" >&2
+exit 1

@@ -1753,6 +1753,8 @@ static int hook_cb(void *ctx, const char *path, size_t pl, int kind, const char 
     return 1;
 }
 
+static int trace_role(const char *role);
+
 static void live(const hctx *h, const char *session, const char *cwd, const char *role,
                  const buf *t, const ingest_stats *st)
 {
@@ -1768,7 +1770,7 @@ static void live(const hctx *h, const char *session, const char *cwd, const char
                   !memcmp(last, hx, 32));
     if (stored)
         return;
-    if (store_turn(h, 0, role, session, cwd, t->p, t->n, now_us()) == XKSM_OK) {
+    if (store_turn(h, trace_role(role), role, session, cwd, t->p, t->n, now_us()) == XKSM_OK) {
         char key[320];
         live_key(h, session, role, t->p, t->n, key, sizeof key);
         xksm_kv_add(h->x, key, 1, NULL);
@@ -1912,6 +1914,8 @@ static void hook_claude_or_cursor(const hctx *h, const hook_in *hi, const char *
             ingest_transcript(h, tr, sid, cwd, env_size("XKSM_INGEST_BUDGET", 8u << 20), &st);
         if (st.compacted)
             inj_clear(h, sid);
+        if (st.trace == 0 && hi->tool_ctx.n && !strcmp(h->harness, "codex"))
+            live(h, sid, cwd, "tool_result", &hi->tool_ctx, &st);
         uint64_t turn = next_turn_seq(h, sid);
         char ap[801] = {0};
         size_t apn = 0;
@@ -5721,6 +5725,12 @@ int xksm_cli_doctor(void)
         else
             printf("[INFO] harness omp: not installed (optional: run `xksm setup omp`)\n");
 
+        snprintf(p, sizeof p, "%s/.codex/hooks.json", home);
+        if (stat(p, &sb) == 0)
+            printf("[PASS] harness codex: hooks config present (%s)\n", p);
+        else
+            printf("[INFO] harness codex: not installed (optional: run `xksm setup codex`)\n");
+
         snprintf(p, sizeof p, "%s/.cursor/hooks.json", home);
         if (stat(p, &sb) == 0)
             printf("[PASS] harness cursor: hooks config present (%s)\n", p);
@@ -5849,9 +5859,10 @@ int xksm_cli_setup(int argc, char **argv)
                     !strcmp(target, "claude-code");
     int do_agy = !strcmp(target, "all") || !strcmp(target, "agy");
     int do_omp = !strcmp(target, "all") || !strcmp(target, "omp");
+    int do_codex = !strcmp(target, "all") || !strcmp(target, "codex");
     int do_cursor = !strcmp(target, "all") || !strcmp(target, "cursor");
-    if (!do_claude && !do_agy && !do_omp && !do_cursor) {
-        fprintf(stderr, "usage: xksm setup [claude|agy|omp|cursor|all]\n");
+    if (!do_claude && !do_agy && !do_omp && !do_codex && !do_cursor) {
+        fprintf(stderr, "usage: xksm setup [claude|agy|omp|codex|cursor|all]\n");
         return 2;
     }
 
@@ -5876,11 +5887,11 @@ int xksm_cli_setup(int argc, char **argv)
             char *const a2[] = {"claude", "plugin", "marketplace", "update", "xks-memory", NULL};
             char *const a3[] = {"claude", "plugin", "install", "xks-memory@xks-memory", NULL};
             char *const a4[] = {"claude", "plugin", "update", "xks-memory@xks-memory", NULL};
-            if (run_cmd_status(a1, NULL, 1) != 0)
-                (void)run_cmd_status(a2, NULL, 1);
-            if (run_cmd_status(a3, NULL, 1) != 0)
-                (void)run_cmd_status(a4, NULL, 1);
-            printf("setup claude: registered from %s\n", src);
+            (void)run_cmd_status(a1, NULL, 1);
+            (void)run_cmd_status(a2, NULL, 1);
+            (void)run_cmd_status(a3, NULL, 1);
+            (void)run_cmd_status(a4, NULL, 1);
+            printf("setup claude: registered and updated from %s\n", src);
         } else {
             printf("setup claude: skipped (claude CLI or %s not present)\n", src);
         }
@@ -5897,6 +5908,8 @@ int xksm_cli_setup(int argc, char **argv)
             } else {
                 snprintf(hook, sizeof hook, "%s/scripts/xksm-agy-hook", dst);
                 (void)chmod(hook, 0700);
+                snprintf(hook, sizeof hook, "%s/scripts/xksm-agy-mcp", dst);
+                (void)chmod(hook, 0700);
                 printf("setup agy: installed to %s\n", dst);
             }
         } else {
@@ -5906,19 +5919,45 @@ int xksm_cli_setup(int argc, char **argv)
     if (do_omp) {
         char src_ext[4200], dst_dir[4200], dst_ext[4300], dst_mcp[4300];
         snprintf(src_ext, sizeof src_ext, "%s/omp/xks-memory.ts", share);
-        snprintf(dst_dir, sizeof dst_dir, "%s/.omp/agent/extensions", home);
+        snprintf(dst_dir, sizeof dst_dir, "%s/.omp/agent/hooks/pre", home);
         snprintf(dst_ext, sizeof dst_ext, "%s/xks-memory.ts", dst_dir);
         snprintf(dst_mcp, sizeof dst_mcp, "%s/.omp/agent/mcp.json", home);
         if (stat(src_ext, &sb) == 0) {
             if (!xksm__mkdir_p(dst_dir) || !copy_file_mode(src_ext, dst_ext, 0600) ||
                 !merge_omp_mcp_json(dst_mcp)) {
-                fprintf(stderr, "setup omp: failed to install extension or merge mcp.json\n");
+                fprintf(stderr, "setup omp: failed to install hook or merge mcp.json\n");
                 rc = 1;
             } else {
                 printf("setup omp: installed %s and merged %s\n", dst_ext, dst_mcp);
             }
         } else {
             printf("setup omp: skipped (%s not found)\n", src_ext);
+        }
+    }
+    if (do_codex) {
+        char src_hooks[4300], dst_dir[4200], dst_hooks[4300];
+        snprintf(src_hooks, sizeof src_hooks, "%s/codex/hooks.json", share);
+        snprintf(dst_dir, sizeof dst_dir, "%s/.codex", home);
+        snprintf(dst_hooks, sizeof dst_hooks, "%s/hooks.json", dst_dir);
+        if (stat(src_hooks, &sb) == 0) {
+            if (!xksm__mkdir_p(dst_dir) || !copy_file_mode(src_hooks, dst_hooks, 0600)) {
+                fprintf(stderr, "setup codex: failed to install %s\n", dst_hooks);
+                rc = 1;
+            } else {
+                if (have_bin("codex")) {
+                    char bin_p[4096];
+                    snprintf(bin_p, sizeof bin_p, "%s/.local/bin/xksm", home);
+                    const char *xbin = stat(bin_p, &sb) == 0 ? bin_p : "xksm";
+                    char *const rm_a[] = {"codex", "mcp", "remove", "xks-memory", NULL};
+                    char *const add_a[] = {"codex", "mcp", "add", "xks-memory", "--",
+                                           (char *)xbin, "mcp", "--harness", "codex", NULL};
+                    (void)run_cmd_status(rm_a, NULL, 1);
+                    (void)run_cmd_status(add_a, NULL, 1);
+                }
+                printf("setup codex: installed %s and registered MCP\n", dst_hooks);
+            }
+        } else {
+            printf("setup codex: skipped (%s not found)\n", src_hooks);
         }
     }
     if (do_cursor) {

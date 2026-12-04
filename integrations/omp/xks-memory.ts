@@ -1,9 +1,10 @@
 /**
  * XKS-Memory for omp (including omp-gpu): every turn of every omp session is stored in the local
- * XKS-Memory store (harness "omp", separate from Claude Code, AGY, Cursor, and every other harness)
- * with its exact time, and pre-calculated vocab-vector recall injects context-relevant earlier omp
- * turns on every agentic turn (prompt start, every tool completion, and post-compaction recovery)
- * with session cooldown deduplication and automatic compaction reset. Nothing leaves the machine.
+ * Artichoke store (harness "omp", separate from Claude Code, AGY, Codex, Cursor, and every other
+ * harness) with its exact time, and pre-calculated F16 vocab-vector + Okapi BM25 recall injects
+ * context-relevant earlier omp verbal and code turns (`recall_code=1`) on every agentic turn
+ * (prompt start, every tool completion, and post-compaction recovery) with optional session
+ * cooldown deduplication and automatic compaction reset. Nothing leaves the machine.
  *
  * Install: copy (or link) this file to ~/.omp/agent/hooks/pre/xks-memory.ts (default profile)
  * or ~/.omp/profiles/<name>/agent/hooks/pre/ (named profile, e.g. gpu for omp-gpu).
@@ -11,7 +12,7 @@
  *
  * Events (omp extension API):
  *   before_agent_start  runs `xksm hook --harness omp` (UserPromptSubmit): anchors the prompt,
- *                       recalls prior omp turns via pre-calculated semantic_vocab + port, records
+ *                       recalls prior omp turns via pre-calculated vocab.f16 + port, records
  *                       injected IDs into session kv cooldown, stores the prompt, and returns a
  *                       persisted non-displayed message.
  *   tool_result         runs `xksm hook --harness omp` (PostToolUse) on every tool completion:

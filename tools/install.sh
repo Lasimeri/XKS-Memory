@@ -8,6 +8,7 @@
 #     --no-claude    do not register the Claude Code plugin
 #     --no-agy       do not install the AGY plugin (~/.gemini/config/plugins/xks-memory)
 #     --no-omp       do not wire the omp extension and MCP server (~/.omp/)
+#     --no-codex     do not install Codex hooks (~/.codex/hooks.json) and MCP server
 #     --no-cursor    do not install the Cursor integration files
 #     --no-test      skip the test suite and build only xksm (and xksm-tui if enabled)
 #     --port FILE    record a semantic port (tools/port_build output) in the store
@@ -19,6 +20,7 @@ prefix="$HOME/.local"
 claude_reg=1
 agy_reg=1
 omp_reg=1
+codex_reg=1
 cursor_reg=1
 run_tests=1
 port=""
@@ -39,6 +41,7 @@ while [ $# -gt 0 ]; do
     --no-claude) claude_reg=0; shift ;;
     --no-agy) agy_reg=0; shift ;;
     --no-omp) omp_reg=0; shift ;;
+    --no-codex) codex_reg=0; shift ;;
     --no-cursor) cursor_reg=0; shift ;;
     --no-test) run_tests=0; shift ;;
     --port) need_val $# "${2-}" "$1"; port=$2; shift 2 ;;
@@ -91,6 +94,9 @@ if [ "$uninstall" = 1 ]; then
                 fi
             fi
         done
+    fi
+    if [ "$codex_reg" = 1 ] && have codex; then
+        codex mcp remove xks-memory > /dev/null 2>&1 || true
     fi
     if [ "$claude_reg" = 1 ] && have claude; then
         claude plugin uninstall xks-memory@xks-memory 2>&1 || true
@@ -273,6 +279,16 @@ else
     echo "== existing config preserved: $cfg_file (edit anytime via xksm-tui Tab 8)"
 fi
 
+# ensure Codex integration files are installed in $prefix/share/xks-memory/codex/
+if [ "$codex_reg" = 1 ] && [ -d "$src/integrations/codex" ]; then
+    mkdir -p "$prefix/share/xks-memory/codex/scripts"
+    cp -f "$src/integrations/codex/hooks.json" "$prefix/share/xks-memory/codex/hooks.json"
+    cp -f "$src/integrations/codex/README.md" "$prefix/share/xks-memory/codex/README.md"
+    cp -f "$src/integrations/codex/scripts/xksm-codex-hook" "$prefix/share/xks-memory/codex/scripts/xksm-codex-hook"
+    cp -f "$src/integrations/codex/scripts/xksm-codex-mcp" "$prefix/share/xks-memory/codex/scripts/xksm-codex-mcp"
+    chmod +x "$prefix/share/xks-memory/codex/scripts/xksm-codex-hook" "$prefix/share/xks-memory/codex/scripts/xksm-codex-mcp"
+fi
+
 # ensure Cursor integration files are installed in $prefix/share/xks-memory/cursor/
 if [ "$cursor_reg" = 1 ] && [ -d "$src/integrations/cursor" ]; then
     mkdir -p "$prefix/share/xks-memory/cursor/scripts"
@@ -300,8 +316,17 @@ stamp_script "$prefix/share/xks-memory/claude-code/plugin/scripts/xksm-hook"
 stamp_script "$prefix/share/xks-memory/claude-code/plugin/scripts/xksm-run"
 stamp_script "$prefix/share/xks-memory/agy/scripts/xksm-agy-hook"
 stamp_script "$prefix/share/xks-memory/agy/scripts/xksm-agy-mcp"
+stamp_script "$prefix/share/xks-memory/codex/scripts/xksm-codex-hook"
+stamp_script "$prefix/share/xks-memory/codex/scripts/xksm-codex-mcp"
 stamp_script "$prefix/share/xks-memory/cursor/scripts/xksm-cursor-hook"
 stamp_script "$prefix/share/xks-memory/omp/xks-memory.ts"
+if [ -f "$prefix/share/xks-memory/codex/hooks.json" ]; then
+    cdx_hook_esc=$(esc_sed "$prefix/share/xks-memory/codex/scripts/xksm-codex-hook")
+    tmp_cdx="$prefix/share/xks-memory/codex/hooks.json.stamp.$$"
+    sed "s|~/.local/share/xks-memory/codex/scripts/xksm-codex-hook|$cdx_hook_esc|g" \
+        "$prefix/share/xks-memory/codex/hooks.json" > "$tmp_cdx"
+    mv "$tmp_cdx" "$prefix/share/xks-memory/codex/hooks.json"
+fi
 if [ -f "$prefix/share/xks-memory/cursor/hooks.json" ]; then
     cur_hook_esc=$(esc_sed "$prefix/share/xks-memory/cursor/scripts/xksm-cursor-hook")
     tmp_ch="$prefix/share/xks-memory/cursor/hooks.json.stamp.$$"
@@ -338,14 +363,12 @@ fi
 
 # ---- Claude Code plugin -------------------------------------------------------------------
 if [ "$claude_reg" = 1 ] && have claude; then
-    echo "== register the Claude Code plugin"
+    echo "== register and refresh the Claude Code plugin"
     out_file="$probe/claude.out"
-    if ! claude plugin marketplace add "$prefix/share/xks-memory/claude-code" > "$out_file" 2>&1; then
-        if ! claude plugin marketplace update xks-memory > "$out_file" 2>&1; then
-            echo "warning: Claude Code marketplace registration reported an error:" >&2
-            cat "$out_file" >&2
-        fi
-    fi
+    claude plugin marketplace add "$prefix/share/xks-memory/claude-code" > "$out_file" 2>&1 || true
+    claude plugin marketplace update xks-memory > "$out_file" 2>&1 || true
+    # Always refresh installed cache so plugin.json/hooks/scripts match the newly installed version
+    claude plugin uninstall xks-memory@xks-memory > "$out_file" 2>&1 || true
     if ! claude plugin install xks-memory@xks-memory > "$out_file" 2>&1; then
         if ! claude plugin update xks-memory@xks-memory > "$out_file" 2>&1; then
             echo "warning: Claude Code plugin install/update reported an error:" >&2
@@ -542,6 +565,42 @@ $pd"
         merge_omp_mcp "$ad/mcp.json" "$bin"
         echo "  wired omp dir: $ad"
     done
+fi
+
+# ---- Codex CLI hooks (~/.codex/hooks.json) and MCP server ---------------------------------
+if [ "$codex_reg" = 1 ] && { have codex || [ -d "$HOME/.codex" ]; }; then
+    echo "== wire Codex hooks (~/.codex/hooks.json) and MCP server"
+    mkdir -p "$HOME/.codex" && chmod 700 "$HOME/.codex"
+    cdx_src="$prefix/share/xks-memory/codex/hooks.json"
+    cdx_dst="$HOME/.codex/hooks.json"
+    if [ -f "$cdx_dst" ] && have jq; then
+        tmp_cdx="$cdx_dst.xksm.$$"
+        # Non-clobbering merge: remove any prior xksm-codex-hook entries, then append fresh v0.6.0 hooks
+        if jq --slurpfile fresh "$cdx_src" '
+            .hooks = (.hooks // {}) |
+            reduce ($fresh[0].hooks | keys[]) as $ev (.;
+                .hooks[$ev] = (
+                    ((.hooks[$ev] // []) | map(select((.hooks // []) | all((.command // "") | contains("xksm-codex-hook") | not))))
+                    + $fresh[0].hooks[$ev]
+                )
+            )
+        ' "$cdx_dst" > "$tmp_cdx"; then
+            mv "$tmp_cdx" "$cdx_dst"
+            chmod 600 "$cdx_dst"
+        else
+            rm -f "$tmp_cdx"
+            cp -f "$cdx_src" "$cdx_dst" && chmod 600 "$cdx_dst"
+        fi
+    else
+        cp -f "$cdx_src" "$cdx_dst" && chmod 600 "$cdx_dst"
+    fi
+    if have codex; then
+        codex mcp remove xks-memory > /dev/null 2>&1 || true
+        if ! codex mcp add xks-memory -- "$bin" mcp --harness codex > /dev/null 2>&1; then
+            echo "warning: codex mcp add xks-memory failed; add manually with: codex mcp add xks-memory -- $bin mcp --harness codex" >&2
+        fi
+    fi
+    echo "  wired codex hooks: $cdx_dst"
 fi
 
 if [ "$backfill" = 1 ]; then
