@@ -99,10 +99,10 @@ printf 'placeholder release-check turn' | "$bin/xksm" turn --harness release-che
 "$bin/xksm" verify
 
 echo "== backup -> verify -> restore"
-"$bin/xksm" backup "$work/bak.xksm"
-"$bin/xksm" backup --verify "$work/bak.xksm"
-"$bin/xksm" restore "$work/bak.xksm" "$work/restored.xksm"
-XKSM_STORE="$work/restored.xksm" "$bin/xksm" verify
+"$bin/xksm" backup --to "$work/bak"
+"$bin/xksm" backup --verify "$work/bak"
+XKSM_HOME="$work/restored-home" "$bin/xksm" restore "$work/bak" --replace
+XKSM_HOME="$work/restored-home" "$bin/xksm" verify
 
 if [ -x "$bin/xksm-tui" ]; then
     "$bin/xksm-tui" --version
