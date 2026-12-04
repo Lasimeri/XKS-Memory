@@ -92,12 +92,17 @@ check "post-tool-use exit" 0 $?
 check "post-tool-use injects prior-session context" 1 "$(printf '%s' "$post_out" | grep -c '"hookEventName":"PostToolUse".*additionalContext.*session sess-one')"
 check "tool call stored mid-turn" 1 "$(q "SELECT count(*) FROM memory WHERE namespace = 'claude-code-trace' AND text LIKE '%session sess-thr%placeholder kappa%'")"
 check "tool result stored mid-turn" 1 "$(q "SELECT count(*) FROM memory WHERE namespace = 'claude-code-trace' AND text LIKE '%session sess-thr%placeholder output lambda%'")"
-post_out2=$(printf '{"session_id":"sess-three","transcript_path":"%s","cwd":"/tmp/p3","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"lattice cache eviction"}}' "$T3" | "$X" hook)
+# Default cooldown is disabled (0): repeated matching turns inject cleanly without suppression.
+post_out2_def=$(printf '{"session_id":"sess-three","transcript_path":"%s","cwd":"/tmp/p3","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"lattice cache eviction"}}' "$T3" | "$X" hook)
 check "a second PostToolUse stores nothing twice" 2 "$(q "SELECT count(*) FROM memory WHERE text LIKE '%session sess-thr%' AND (text LIKE '%kappa%' OR text LIKE '%lambda%')")"
-check "cooldown suppresses duplicate mid-turn injection" 0 "$(printf '%s' "$post_out2" | grep -c 'session sess-one')"
+check "default disabled cooldown allows repeat matching injection" 1 "$(printf '%s' "$post_out2_def" | grep -c 'session sess-one')"
+# Opt-in cooldown (XKSM_INJECT_COOLDOWN=8) suppresses repeat and PreCompact resets it
+post_out_cd1=$(printf '{"session_id":"sess-three","transcript_path":"%s","cwd":"/tmp/p3","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"lattice cache eviction"}}' "$T3" | XKSM_INJECT_COOLDOWN=8 "$X" hook)
+post_out2=$(printf '{"session_id":"sess-three","transcript_path":"%s","cwd":"/tmp/p3","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"lattice cache eviction"}}' "$T3" | XKSM_INJECT_COOLDOWN=8 "$X" hook)
+check "opt-in cooldown suppresses duplicate mid-turn injection" 0 "$(printf '%s' "$post_out2" | grep -c 'session sess-one')"
 # PreCompact resets cooldown so the next turn restores prior-session context
-printf '{"session_id":"sess-three","transcript_path":"%s","cwd":"/tmp/p3","hook_event_name":"PreCompact"}' "$T3" | "$X" hook > /dev/null
-post_out3=$(printf '{"session_id":"sess-three","transcript_path":"%s","cwd":"/tmp/p3","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"lattice cache eviction"}}' "$T3" | "$X" hook)
+printf '{"session_id":"sess-three","transcript_path":"%s","cwd":"/tmp/p3","hook_event_name":"PreCompact"}' "$T3" | XKSM_INJECT_COOLDOWN=8 "$X" hook > /dev/null
+post_out3=$(printf '{"session_id":"sess-three","transcript_path":"%s","cwd":"/tmp/p3","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"lattice cache eviction"}}' "$T3" | XKSM_INJECT_COOLDOWN=8 "$X" hook)
 check "PreCompact resets cooldown for re-injection" 1 "$(printf '%s' "$post_out3" | grep -c 'session sess-one')"
 check "mid-turn session file" 1 "$(find "$XKSM_HOME/claude-code" -path '*_sess-three/*_tool_result_*.md' | wc -l | tr -d ' ')"
 
@@ -121,24 +126,24 @@ AT=$D/agy_cur.jsonl
 cat > "$AT" <<'EOA'
 {"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-05T17:00:00Z","content":"<USER_REQUEST>\nStart a new AGY session about unrelated build flags\n</USER_REQUEST>"}
 EOA
-agy1=$(printf '{"conversationId":"agy-cur","transcriptPath":"%s","cwd":"/tmp/agy","hookEventName":"PreInvocation","invocationNum":1,"lastUserInput":"Inspect KNC MVEX tile tuning"}' "$AT" | "$X" hook --harness agy)
+agy1=$(printf '{"conversationId":"agy-cur","transcriptPath":"%s","cwd":"/tmp/agy","hookEventName":"PreInvocation","invocationNum":1,"lastUserInput":"Inspect KNC MVEX tile tuning"}' "$AT" | XKSM_INJECT_COOLDOWN=8 "$X" hook --harness agy)
 check "agy PreInvocation turn 1 injects injectSteps" 1 "$(printf '%s' "$agy1" | grep -c '"injectSteps":\[{"systemMessage":{"systemMessage":".*cobalt-7120')"
 check "agy PreInvocation never recalls own session" 0 "$(printf '%s' "$agy1" | grep -c 'session agy-cur')"
-# Turn 2 with same topic: cooldown suppresses duplicate injection and emits valid empty JSON {}
-agy2=$(printf '{"conversationId":"agy-cur","transcriptPath":"%s","cwd":"/tmp/agy","hookEventName":"PreInvocation","invocationNum":2,"lastUserInput":"Inspect KNC MVEX tile tuning"}' "$AT" | "$X" hook --harness agy)
-check "agy PreInvocation turn 2 cooldown suppresses repeat" 1 "$(printf '%s' "$agy2" | grep -c '^{}$')"
-# Compaction CHECKPOINT in AGY transcript clears cooldown; next PreInvocation re-injects!
+# Turn 2 with opt-in cooldown suppresses duplicate injection and emits valid empty JSON {}
+agy2=$(printf '{"conversationId":"agy-cur","transcriptPath":"%s","cwd":"/tmp/agy","hookEventName":"PreInvocation","invocationNum":2,"lastUserInput":"Inspect KNC MVEX tile tuning"}' "$AT" | XKSM_INJECT_COOLDOWN=8 "$X" hook --harness agy)
+check "agy PreInvocation turn 2 opt-in cooldown suppresses repeat" 1 "$(printf '%s' "$agy2" | grep -c '^{}$')"
+# Compaction CHECKPOINT in AGY transcript clears opt-in cooldown; next PreInvocation re-injects!
 printf '{"step_index":1,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","created_at":"2026-11-05T17:01:00Z","content":"# Resuming from a compaction"}\n' >> "$AT"
-agy3=$(printf '{"conversationId":"agy-cur","transcriptPath":"%s","cwd":"/tmp/agy","hookEventName":"PreInvocation","invocationNum":3,"lastUserInput":"Inspect KNC MVEX tile tuning"}' "$AT" | "$X" hook --harness agy)
+agy3=$(printf '{"conversationId":"agy-cur","transcriptPath":"%s","cwd":"/tmp/agy","hookEventName":"PreInvocation","invocationNum":3,"lastUserInput":"Inspect KNC MVEX tile tuning"}' "$AT" | XKSM_INJECT_COOLDOWN=8 "$X" hook --harness agy)
 check "agy CHECKPOINT compaction resets cooldown and re-injects" 1 "$(printf '%s' "$agy3" | grep -c 'cobalt-7120')"
 check "agy repeated lastUserInput stored once" 1 "$(q "SELECT count(*) FROM memory WHERE namespace = 'agy' AND text LIKE '%Inspect KNC MVEX tile tuning%'")"
 agy_stop=$(printf '{"conversationId":"agy-cur","transcriptPath":"%s","cwd":"/tmp/agy","hookEventName":"Stop","terminationReason":"NO_TOOL_CALL"}' "$AT" | "$X" hook --harness agy)
 check "agy Stop emits allow decision" 1 "$(printf '%s' "$agy_stop" | grep -c '"decision":"allow"')"
-# Generic --turn context mode with session cooldown
-ctx_t1=$(printf 'cobalt-7120 MVEX tiles' | "$X" context --harness agy --session agy-cli-s --turn --k 2)
-ctx_t2=$(printf 'cobalt-7120 MVEX tiles' | "$X" context --harness agy --session agy-cli-s --turn --k 2)
+# Generic --turn context mode with opt-in session cooldown
+ctx_t1=$(printf 'cobalt-7120 MVEX tiles' | XKSM_INJECT_COOLDOWN=8 "$X" context --harness agy --session agy-cli-s --turn --k 2)
+ctx_t2=$(printf 'cobalt-7120 MVEX tiles' | XKSM_INJECT_COOLDOWN=8 "$X" context --harness agy --session agy-cli-s --turn --k 2)
 check "context --turn injects on first step" 1 "$(printf '%s' "$ctx_t1" | grep -c 'cobalt-7120')"
-check "context --turn suppresses repeat within cooldown" 0 "$(printf '%s' "$ctx_t2" | grep -c 'cobalt-7120')"
+check "context --turn suppresses repeat within opt-in cooldown" 0 "$(printf '%s' "$ctx_t2" | grep -c 'cobalt-7120')"
 
 # MCP over stdio
 mcp=$(printf '%s\n' \

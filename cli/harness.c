@@ -995,7 +995,43 @@ static size_t recall_text(xksm *x, const char *query, const char *ns, const char
     return shown;
 }
 
-/* Strip noisy timestamp/delimiter lines (<...>, Created At:, Completed At:) from recall queries. */
+/* Return 1 if tool_name is generic harness scaffolding (adds noise to semantic queries). */
+static int generic_tool_name(const char *t)
+{
+    static const char *const skip[] = {
+        "read_file", "run_command", "edit_file", "write_file", "manage_task",
+        "update_steps", "list_resources", "read_resource", "grep_search", "find_by_name",
+        "invoke_subagent", "manage_subagents", "send_message", "ask_question",
+        "Bash", "bash", "Read", "read", "Edit", "edit", "Write", "write",
+        "Grep", "grep", "Glob", "glob", "Agent", "Task"
+    };
+    if (!t || !*t)
+        return 1;
+    for (size_t i = 0; i < sizeof skip / sizeof *skip; ++i)
+        if (!strcmp(t, skip[i]))
+            return 1;
+    return 0;
+}
+
+/* Skip generic tool-wrapper boilerplate line prefixes. */
+static size_t skip_boilerplate_line(const char *s, size_t i, size_t n)
+{
+    static const char *const pfx[] = {
+        "Created At:", "Completed At:", "Showing lines ", "Partial read (",
+        "Command exited with code ", "Command output:", "Log: file://", "Task id "
+    };
+    for (size_t k = 0; k < sizeof pfx / sizeof *pfx; ++k) {
+        size_t pl = strlen(pfx[k]);
+        if (i + pl <= n && !memcmp(s + i, pfx[k], pl)) {
+            while (i < n && s[i] != '\n')
+                ++i;
+            return i;
+        }
+    }
+    return SIZE_MAX;
+}
+
+/* Strip noisy timestamp/delimiter/tool-scaffolding lines and line-number prefixes from queries. */
 static void append_query_clean(buf *q, const char *s, size_t n, size_t cap)
 {
     static const char delim_open[] = "\x3c\xe2\x80\xa2\xe2\x80\xa2\xe2\x80\xa2\x3e";
@@ -1007,7 +1043,7 @@ static void append_query_clean(buf *q, const char *s, size_t n, size_t cap)
     if (q->n && q->p[q->n - 1] != ' ')
         bput(q, " ", 1);
     size_t i = 0;
-    int prev_sp = 1;
+    int prev_sp = 1, line_start = 1;
     while (i < n && q->n < cap) {
         if (i + open_len <= n && !memcmp(s + i, delim_open, open_len)) {
             i += open_len;
@@ -1017,18 +1053,31 @@ static void append_query_clean(buf *q, const char *s, size_t n, size_t cap)
             i += close_len;
             continue;
         }
-        if (i + 11 <= n && !memcmp(s + i, "Created At:", 11)) {
-            while (i < n && s[i] != '\n')
-                ++i;
-            continue;
+        if (line_start) {
+            size_t skipped = skip_boilerplate_line(s, i, n);
+            if (skipped != SIZE_MAX) {
+                i = skipped;
+                continue;
+            }
+            /* Strip leading numbered output prefixes such as "1050: " */
+            size_t d = i;
+            while (d < n && s[d] >= '0' && s[d] <= '9' && d - i < 7)
+                ++d;
+            if (d > i && d + 1 < n && s[d] == ':' && (s[d + 1] == ' ' || s[d + 1] == '\t')) {
+                i = d + 2;
+                line_start = 0;
+                continue;
+            }
         }
-        if (i + 13 <= n && !memcmp(s + i, "Completed At:", 13)) {
-            while (i < n && s[i] != '\n')
-                ++i;
+        /* Strip inline "file://" URI scheme prefix */
+        if (i + 7 <= n && !memcmp(s + i, "file://", 7)) {
+            i += 7;
             continue;
         }
         unsigned char c = (unsigned char)s[i];
         if (c == '\n' || c == '\r' || c == '\t' || c == ' ') {
+            if (c == '\n' || c == '\r')
+                line_start = 1;
             if (!prev_sp) {
                 bput(q, " ", 1);
                 prev_sp = 1;
@@ -1036,6 +1085,7 @@ static void append_query_clean(buf *q, const char *s, size_t n, size_t cap)
             ++i;
             continue;
         }
+        line_start = 0;
         size_t cl = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : 4;
         if (i + cl > n)
             cl = n - i;
@@ -1059,7 +1109,7 @@ static void build_turn_query(const char *prompt, size_t prompt_n, const char *to
         append_query_clean(q, pp, pn, 2048);
         return;
     }
-    if (tool_name && *tool_name)
+    if (!generic_tool_name(tool_name))
         append_query_clean(q, tool_name, strlen(tool_name), 1200);
     if (tool_ctx && tool_ctx_n)
         append_query_clean(q, tool_ctx, tool_ctx_n, 1200);
@@ -1067,13 +1117,72 @@ static void build_turn_query(const char *prompt, size_t prompt_n, const char *to
         append_query_clean(q, st->last_tool, st->last_tool_n, 1400);
     if (st && st->last_step_n)
         append_query_clean(q, st->last_step, st->last_step_n, 1600);
-    if (pp && pn)
+    /* Only append the user prompt on mid-turns when tool/step context is sparse, so
+     * conversational user prompts do not pollute concrete mid-loop tool queries. */
+    if (q->n < 48 && pp && pn)
         append_query_clean(q, pp, pn, 2048);
 }
 
+/* Return 1 when cwd identifies a specific project directory (not /, /tmp, or plain $HOME). */
+static int is_project_cwd(const char *cwd)
+{
+    if (!cwd || cwd[0] != '/' || !cwd[1])
+        return 0;
+    if (!strcmp(cwd, "/tmp") || !strcmp(cwd, "/var/tmp"))
+        return 0;
+    const char *home = getenv("HOME");
+    if (home && !strcmp(cwd, home))
+        return 0;
+    return 1;
+}
+
+static int cwd_matches_project(const char *cand_cwd, const char *cur_cwd)
+{
+    if (!cand_cwd || !*cand_cwd || !cur_cwd || !*cur_cwd)
+        return 0;
+    size_t cl = strlen(cur_cwd), dl = strlen(cand_cwd);
+    if (cl == dl && !strcmp(cand_cwd, cur_cwd))
+        return 1;
+    if (dl > cl && !memcmp(cand_cwd, cur_cwd, cl) && cand_cwd[cl] == '/')
+        return 1;
+    if (cl > dl && is_project_cwd(cand_cwd) && !memcmp(cur_cwd, cand_cwd, dl) &&
+        cur_cwd[dl] == '/')
+        return 1;
+    return 0;
+}
+
+static const char *session_cwd_of(const xksm_session_info *sl, size_t nsl, const char *sid)
+{
+    if (!sl || !sid || !*sid)
+        return NULL;
+    for (size_t i = 0; i < nsl; ++i)
+        if (sl[i].id && !strcmp(sl[i].id, sid))
+            return sl[i].cwd;
+    return NULL;
+}
+
+typedef struct ranked_cand {
+    xksm_id id;
+    double score;
+    int same_proj;
+} ranked_cand;
+
+static int cmp_ranked_cand(const void *a, const void *b)
+{
+    const ranked_cand *x = (const ranked_cand *)a, *y = (const ranked_cand *)b;
+    if (x->same_proj != y->same_proj)
+        return y->same_proj - x->same_proj;
+    if (y->score > x->score)
+        return 1;
+    if (y->score < x->score)
+        return -1;
+    return (x->id > y->id) - (x->id < y->id);
+}
+
 static size_t turn_context_block(const hctx *h, const char *query, const char *session,
-                                 uint64_t turn, int is_mid_turn, size_t k_override,
-                                 size_t cap_override, int track_session, buf *out)
+                                 const char *cwd, uint64_t turn, int is_mid_turn,
+                                 size_t k_override, size_t cap_override, int track_session,
+                                 buf *out)
 {
     size_t k = k_override ? k_override
                           : (is_mid_turn ? env_size("XKSM_TURN_RECALL_K", 3)
@@ -1085,10 +1194,18 @@ static size_t turn_context_block(const hctx *h, const char *query, const char *s
         cap = 9500;
     if (!k || !query || !*query)
         return 0;
-    uint64_t cooldown = (uint64_t)env_size("XKSM_INJECT_COOLDOWN", 8);
-    double min_cos = env_double("XKSM_TURN_MIN_COS", 0.20);
+    /* Cooldown is disabled by default (0); set XKSM_INJECT_COOLDOWN=N (>0) to opt in. */
+    uint64_t cooldown = (uint64_t)env_size("XKSM_INJECT_COOLDOWN", 0);
+    double min_cos = is_mid_turn ? env_double("XKSM_TURN_MIN_COS", 0.55)
+                                 : env_double("XKSM_PROMPT_MIN_COS", 0.50);
+    double hi_cos = env_double("XKSM_TURN_HI_COS", 0.78);
+    double min_bm25 = env_double("XKSM_TURN_MIN_BM25", -1.0);
+    if (min_bm25 < 0.0) {
+        size_t built = xksm_semantic_built_memories(h->x);
+        min_bm25 = built >= 500 ? 15.0 : (built >= 50 ? 6.0 : 0.0);
+    }
     inj_entry inj[INJ_MAX];
-    size_t ninj = (track_session && session && *session) ? inj_load(h, session, inj) : 0;
+    size_t ninj = (track_session && cooldown > 0 && session && *session) ? inj_load(h, session, inj) : 0;
 
     xksm_hybrid_opts ho = {0};
     ho.ns = h->ns;
@@ -1098,25 +1215,58 @@ static size_t turn_context_block(const hctx *h, const char *query, const char *s
     if (xksm__semantic_recall_nosnip(h->x, query, NULL, &ho, &r) != XKSM_OK)
         return 0;
     int have_vec = xksm_semantic_dim(h->x) > 0;
+    int use_proj = is_project_cwd(cwd) && r.count > 0;
+    xksm_session_info *slist = NULL;
+    size_t nslist = 0;
+    if (use_proj)
+        (void)xksm_session_list(h->x, h->harness, 256, &slist, &nslist);
+
+    ranked_cand *rc = malloc(sizeof *rc * (r.count ? r.count : 1));
     xksm_id *cand = malloc(sizeof *cand * (r.count ? r.count : 1));
     xksm_id *emitted = malloc(sizeof *emitted * k);
     size_t ncand = 0, shown = 0;
-    if (cand && emitted) {
+    if (rc && cand && emitted) {
         for (size_t i = 0; i < r.count; ++i) {
             const xksm_hybrid_hit *hh = &r.hits[i];
-            if (track_session && inj_suppressed(inj, ninj, hh->id, turn, cooldown))
+            if (track_session && cooldown > 0 && inj_suppressed(inj, ninj, hh->id, turn, cooldown))
                 continue;
-            if (is_mid_turn) {
-                int vec_ok = hh->vector_rank > 0 && hh->vector_score >= min_cos;
-                int dual_ok = hh->vector_rank > 0 && hh->lexical_rank > 0;
-                int lex_ok = hh->lexical_rank > 0 &&
-                             (have_vec ? hh->lexical_rank <= 5 : hh->lexical_rank <= 8);
-                if (!vec_ok && !dual_ok && !lex_ok)
-                    continue;
+            int same_proj = 0;
+            if (use_proj && slist) {
+                xksm_memory m;
+                if (xksm_memory_get(h->x, hh->id, &m) == XKSM_OK) {
+                    char uri[700] = {0}, har[64], msid[128], role[32];
+                    if (m.source_id)
+                        xksm_source_info(h->x, m.source_id, uri, sizeof uri, NULL);
+                    uri_parts(uri, har, sizeof har, msid, sizeof msid, role, sizeof role);
+                    if (session && *session && !strcmp(msid, session)) {
+                        xksm_memory_free(&m);
+                        continue;
+                    }
+                    same_proj = cwd_matches_project(session_cwd_of(slist, nslist, msid), cwd);
+                    xksm_memory_free(&m);
+                }
             }
-            cand[ncand++] = hh->id;
+            if (have_vec) {
+                double eff_cos = hh->vector_score + (same_proj ? 0.06 : 0.0);
+                if (eff_cos > 1.0)
+                    eff_cos = 1.0;
+                int dual_ok = hh->vector_rank > 0 && eff_cos >= min_cos &&
+                              hh->lexical_rank > 0 && hh->lexical_score >= min_bm25;
+                int pure_vec_ok = hh->vector_rank > 0 && eff_cos >= hi_cos;
+                if (!dual_ok && !pure_vec_ok)
+                    continue;
+                rc[ncand++] = (ranked_cand){hh->id, hh->score + (same_proj ? 0.005 : 0.0), same_proj};
+            } else {
+                if (is_mid_turn && !(hh->lexical_rank > 0 && hh->lexical_rank <= 8))
+                    continue;
+                rc[ncand++] = (ranked_cand){hh->id, hh->score + (same_proj ? 0.005 : 0.0), same_proj};
+            }
         }
         if (ncand) {
+            if (use_proj && ncand > 1)
+                qsort(rc, ncand, sizeof *rc, cmp_ranked_cand);
+            for (size_t i = 0; i < ncand; ++i)
+                cand[i] = rc[i].id;
             if (is_mid_turn) {
                 bputs(out, "XKS-Memory (local store, vocab-vector turn recall) surfaced these "
                            "additional earlier-session turns of this harness relevant to the "
@@ -1129,10 +1279,12 @@ static size_t turn_context_block(const hctx *h, const char *query, const char *s
             shown = format_hits_ids(h->x, cand, ncand, session, k, 600, base + cap, 0, emitted, out);
             if (!shown)
                 out->n = 0;
-            else if (track_session)
+            else if (track_session && cooldown > 0)
                 inj_record(h, session, inj, &ninj, emitted, shown, turn);
         }
     }
+    xksm_session_list_free(slist, nslist);
+    free(rc);
     free(cand);
     free(emitted);
     xksm_hybrid_free(&r);
@@ -1141,7 +1293,7 @@ static size_t turn_context_block(const hctx *h, const char *query, const char *s
 
 static size_t context_block(const hctx *h, const char *prompt, const char *session, buf *out)
 {
-    return turn_context_block(h, prompt, session, 1, 0, 0, 0, 0, out);
+    return turn_context_block(h, prompt, session, NULL, 1, 0, 0, 0, 0, out);
 }
 
 /* ---- Claude Code, AGY and Cursor hook --------------------------------------------------- */
@@ -1305,7 +1457,7 @@ static void hook_agy(const hctx *h, const hook_in *hi, const char *ev, const cha
         buf q = {0}, ctx = {0};
         build_turn_query(up, un, bs(&hi->tool_name), bs(&hi->tool_ctx), hi->tool_ctx.n, &st,
                          is_mid_turn, &q);
-        size_t shown = turn_context_block(h, bs(&q), sid, turn, is_mid_turn, 0, 0, 1, &ctx);
+        size_t shown = turn_context_block(h, bs(&q), sid, cwd, turn, is_mid_turn, 0, 0, 1, &ctx);
         prof("recall", pt);
         maintain(h->x, 0);
         prof("embed", pt);
@@ -1357,7 +1509,7 @@ static void hook_claude_or_cursor(const hctx *h, const hook_in *hi, const char *
             xksm_kv_put(h->x, pk, hi->prompt.p, keep);
         }
         buf ctx = {0};
-        size_t shown = turn_context_block(h, bs(&hi->prompt), sid, turn, 0, 0, 0, 1, &ctx);
+        size_t shown = turn_context_block(h, bs(&hi->prompt), sid, cwd, turn, 0, 0, 0, 1, &ctx);
         prof("recall", pt);
         live(h, sid, cwd, "user", &hi->prompt, &st);
         prof("store", pt);
@@ -1390,7 +1542,7 @@ static void hook_claude_or_cursor(const hctx *h, const hook_in *hi, const char *
         buf q = {0}, ctx = {0};
         build_turn_query(qp, qpn, bs(&hi->tool_name), bs(&hi->tool_ctx), hi->tool_ctx.n, &st, 1,
                          &q);
-        size_t shown = turn_context_block(h, bs(&q), sid, turn, 1, 0, 0, 1, &ctx);
+        size_t shown = turn_context_block(h, bs(&q), sid, cwd, turn, 1, 0, 0, 1, &ctx);
         maintain(h->x, 0);
         if (shown && !is_cursor)
             emit_claude_context("PostToolUse", &ctx);
@@ -1549,9 +1701,9 @@ int xksm_cli_context(int argc, char **argv)
         size_t shown = 0;
         if (mid) {
             uint64_t turn = next_turn_seq(&h, sid);
-            shown = turn_context_block(&h, bs(&in), sid, turn, 1, ko, co, 1, &out);
+            shown = turn_context_block(&h, bs(&in), sid, NULL, turn, 1, ko, co, 1, &out);
         } else if (ko || co) {
-            shown = turn_context_block(&h, bs(&in), sid, 1, 0, ko, co, 0, &out);
+            shown = turn_context_block(&h, bs(&in), sid, NULL, 1, 0, ko, co, 0, &out);
         } else {
             shown = context_block(&h, bs(&in), sid, &out);
         }
