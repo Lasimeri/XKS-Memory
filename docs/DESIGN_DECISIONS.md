@@ -31,7 +31,7 @@ choice.
   cosine and inner product with a CPU kernel; ANN (IVF) after exact search is measured.
 - Limitations: exact search is O(N d) per query.
 - Alternatives: vectors as SQLite BLOBs (slower scans), FAISS (S6, evaluated in phase 5).
-- Reason: contiguous memory for SIMD, CUDA and KNC kernels; rebuildable from SQLite-held
+- Reason: contiguous memory for host-CPU SIMD kernels; rebuildable from SQLite-held
   embeddings.
 
 ## D4. Working memory in front of persistent memory (historical)
@@ -63,8 +63,8 @@ choice.
 
 ## D8. Language split
 
-- Core, CLI, API: C17. CUDA backend: CUDA C++. KNC backend: C for native KNC.
-  Interface: Rust TUI linking `libxksm` through `include/xksm.h`, std only (D29).
+- Core, CLI, optional OpenCL bridge, TUI POSIX terminal shim: C17.
+  Interface: Rust TUI linking `libxksm` through `include/xksm.h`, std only, MSRV 1.75 (D29, D33).
 - Reason: project direction; a C ABI is the narrowest stable boundary for every consumer.
 
 ## D9. Deletion
@@ -95,9 +95,8 @@ choice.
   batched CUDA kernel 10.77 GB/s end to end, bound by the host-to-device copy) and then
   replaced: the 5800X has no SHA-512 instructions, SHA-256 is 4.1x faster on its CPU, and
   32-byte digests are smaller (measured store sizes in the SHA-512 report).
-- Future accelerator: the Knights Corner card (`docs/KNC_SHA256_PLAN.md`; its main role is
-  vector work, D18); it is used
-  only where a measurement shows it beating the host for the data at hand.
+- Every host CPU runs natively: SHA-NI when present, portable scalar C otherwise. No
+  specialized co-processor is required.
 - The file-level source hash is a plain serial SHA-256 so it matches `sha256sum`.
 
 ## D13. Tier-1 RAM record cache: 5 % to 50 % of the records, default 25 %
@@ -174,18 +173,17 @@ choice.
   `kernels.c` and `sha256.c` was a data race when first used inside a parallel scan; both
   are C11 atomics now (relaxed, a plain load on x86).
 
-## D18. Vector acceleration on the Knights Corner card; GPU later
+## D18. Pure host-CPU SIMD dispatch (supersedes earlier specialized-card plans)
 
-- Project direction (2026-11-06): the Xeon Phi 7120A MVEX vector units perform the vector
-  work once the CPU system is complete; the CUDA GPU backend is future work. This replaces
-  the original split (GPU for vectors, card for bitmap and integer filtering).
-- Basis: the host lattice scan is memory-bandwidth bound (measured 57.7 to 58.0 GB/s at 4
-  threads); the card streams 165 to 180 GB/s (measured STREAM on this card family), loads
-  int8 codes with up-convert to 16 x int32, and holds a resident index in 16 GB GDDR5, so a
-  search moves only the query and the candidates over PCIe. Estimates and steps:
-  `docs/KNC_VECTOR_PLAN.md`.
-- The CPU path stays complete; the card is selected by the cost model only where a
-  measurement beats the host.
+- Decision updated in `v0.4.0` (2026-12-04): XKS-Memory targets pure host-CPU execution with
+  zero specialized accelerator hardware required. Runtime CPUID dispatch selects across three
+  tiers: `avx2+fma` -> `ssse3+sse3` -> `scalar` (reported by `xksm_simd_name()`), covering
+  square-lattice int8 scans, exact f32 rerank, and rSVD linear algebra, alongside SHA-NI /
+  scalar SHA-256.
+- An earlier 2026-11-06 draft explored offloading vector scans to specialized co-processor
+  cards; those plans were retired in `v0.4.0` so any standard desktop, laptop, or server runs
+  the full engine out of the box with zero proprietary drivers or cross-toolchains.
+- Optional OpenCL GPU rSVD (`backends/opencl/`) stays opt-in and is never required.
 
 ## D19. Hybrid retrieval by reciprocal rank fusion (implements D6)
 
@@ -219,9 +217,9 @@ choice.
 ## D21. Semantic port: word relations computed once by a model, used without it
 
 - Project direction: multilingual and code support, maximum retrieval precision, size no
-  concern; the model only builds data offline, everything at query time runs on the CPU
-  behind a vector-backend interface (`src/vector/backend.h`) so Knights Corner or GPU
-  implementations can be added and verified against the CPU reference.
+  concern; the model only builds data offline, everything at query time runs on the host CPU
+  behind a vector-backend interface (`src/vector/backend.h`) with runtime CPUID SIMD dispatch
+  (`avx2+fma` -> `ssse3+sse3` -> `scalar`), verified against the scalar reference.
 - Port file (`tools/port_build`): whole-word vectors from the FP32 embedding model with a
   bucket per word (Unicode script; code identifiers from the store and named repositories);
   relations are only formed inside one bucket, so a multilingual model cannot return
@@ -239,8 +237,9 @@ choice.
 
 ## D22. Semantic build on the CPU by default (AVX2/FMA)
 
-- Project direction: the memory embedding runs on the CPU for now; accelerators (Knights
-  Corner MVEX, GPU) come later behind the same interfaces, verified against the CPU.
+- Project direction: memory embedding runs on the host CPU by default with runtime CPUID
+  dispatch (`avx2+fma` -> `ssse3+sse3` -> `scalar`); optional OpenCL GPU rSVD stays opt-in
+  behind the same verified interface.
 - CholQR2 (80 % of the SVD) is reformulated as on the GPU: Gram Y^T Y over the worker pool,
   f32 FMA partials per 256-row chunk summed in double in a fixed order (deterministic), then
   R^-1 and Y R^-1 as a parallel GEMM instead of a row-serial triangular solve. The final
@@ -417,3 +416,26 @@ choice.
   Golden test: three screens before any key (start, a turn written into the newest session
   arrives on top marked `+`, a new session is followed). Real store copy, tmux, untouched: a
   turn written by another process is the top row 206 ms after the write.
+
+## D33. v0.4.0 release hardening: host-CPU SIMD, live-safe backup & merge, portable TUI shim
+
+- **Pure host-CPU SIMD (`xksm_simd_name()`):** runtime CPUID selects `avx2+fma` ->
+  `ssse3+sse3` -> `scalar`, guaranteeing fast local execution on both modern AVX2 hosts and
+  older SSSE3/non-x86 hosts without specialized hardware.
+- **Live-safe backup & idempotent merge (`xksm_backup`, `xksm_merge_from`):** copying a live
+  WAL database with plain `cp` risks torn snapshots. `xksm_backup` uses atomic `VACUUM INTO`
+  (with `sqlite3_backup` fallback), enforces mode `0600`, and computes a SHA-256 digest.
+  `xksm_merge_from` merges active memories, sources, sessions, and compatible vectors
+  idempotently by `(namespace, sha256)`. `xksm backup --github` enforces a private GitHub
+  repository before pushing.
+- **Portable TUI (`tui/src/termshim.c`, MSRV 1.75, `Cargo.lock` v3):** moved OS-specific
+  `termios`, `TIOCGWINSZ`, `poll`/`read`, `wcwidth`, `localtime_r`, `chmod`, and
+  `SIGTERM`/`SIGHUP` signal-safe terminal restore into a small C17 static archive compiled by
+  `tui/build.rs` with `-Werror`. Kept zero third-party Rust crates while eliminating hardcoded
+  Linux x86_64 struct layouts and supporting Ubuntu 24.04 LTS (`cargo 1.75`) out of the box.
+- **Cross-distro installer & harness polish:** `tools/install.sh` validates SQLite >= 3.42
+  and Cargo >= 1.75 (falling back to `-DXKSM_TUI=OFF`), stamps `$PREFIX/bin/xksm` into wrapper
+  scripts (`xksm-agy-mcp`, `xksm-hook`, `xksm-run`, `xksm-cursor-hook`, `xks-memory.ts`),
+  installs AGY atomically with `--strict` validation, non-clobberingly merges `omp`
+  `mcp.json`, makes Claude Code `PreCompact` synchronous, and supports `--uninstall` without
+  ever touching `~/XKS-memories`.

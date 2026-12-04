@@ -1,11 +1,13 @@
 /* import.c: explicit import of text, Markdown, JSON, JSONL and CSV: source row (original
  * bytes) plus one memory per chunk or record, in one transaction. */
+#define _POSIX_C_SOURCE 200809L
 #include "internal.h"
 #include "sha256.h"
 #include "structured.h"
 
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 typedef struct span {
     size_t off, len;
@@ -76,9 +78,13 @@ static int emit(spans *out, const char *b, size_t s, size_t e, size_t max)
 
 /* Paragraphs (runs of non-blank lines) packed up to target bytes; a Markdown heading
  * always starts a new chunk; pieces never exceed 2 x target. */
-static int chunk(const char *b, size_t n, size_t target, int markdown, spans *out)
+static int chunk(const char *b, size_t n, size_t target, size_t max_chunk, int markdown, spans *out)
 {
     size_t max = 2 * target;
+    if (max > max_chunk)
+        max = max_chunk;
+    if (target > max)
+        target = max;
     size_t cs = 0, ce = 0;      /* current chunk */
     int have = 0;
     size_t ps = 0, pe = 0;      /* current paragraph */
@@ -150,6 +156,8 @@ xksm_status xksm_import_buffer(xksm *x, const char *uri, const void *data, size_
 {
     if (!x || !uri || (!data && len) || !opts || !res)
         return XKSM_EINVAL;
+    if (!data)
+        data = "";
     memset(res, 0, sizeof *res);
     if (len > XKSM_MAX_SOURCE)
         return xksm__fail(x, XKSM_EINVAL, "%s: %zu bytes; limit %zu", uri, len, XKSM_MAX_SOURCE);
@@ -185,6 +193,7 @@ xksm_status xksm_import_buffer(xksm *x, const char *uri, const void *data, size_
     size_t *rec_of = NULL;   /* structured: record index of each span */
     char *hbuf = NULL;       /* header + chunk */
     size_t hcap = 0;
+    size_t max_chunk = XKSM_MAX_TEXT - hlen;
     if (structured) {
         int kind = fmt == XKSM_FMT_JSON ? XKSM_ST_JSON : fmt == XKSM_FMT_JSONL ? XKSM_ST_JSONL
                                                                          : XKSM_ST_CSV;
@@ -206,14 +215,22 @@ xksm_status xksm_import_buffer(xksm *x, const char *uri, const void *data, size_
         }
         int ok = pr == 1;
         size_t max = 2 * target;
+        if (max > max_chunk)
+            max = max_chunk;
+        size_t rec_cap = 0;
         for (size_t r = 0; ok && r < recs.n; ++r) {
             size_t before = sp.n;
             ok = emit(&sp, recs.arena, recs.v[r].txt_off, recs.v[r].txt_off + recs.v[r].txt_len, max);
             if (ok && sp.n > before) {
-                size_t *nr = realloc(rec_of, sizeof *nr * sp.cap);
-                ok = nr != NULL;
+                if (sp.cap > rec_cap) {
+                    size_t *nr = realloc(rec_of, sizeof *nr * sp.cap);
+                    ok = nr != NULL;
+                    if (ok) {
+                        rec_of = nr;
+                        rec_cap = sp.cap;
+                    }
+                }
                 if (ok) {
-                    rec_of = nr;
                     for (size_t k = before; k < sp.n; ++k)
                         rec_of[k] = r;
                 }
@@ -226,7 +243,7 @@ xksm_status xksm_import_buffer(xksm *x, const char *uri, const void *data, size_
             return XKSM_ENOMEM;
         }
         text = recs.arena;
-    } else if (!chunk(data, len, target, fmt == XKSM_FMT_MARKDOWN, &sp)) {
+    } else if (!chunk(data, len, target, max_chunk, fmt == XKSM_FMT_MARKDOWN, &sp)) {
         free(sp.v);
         return XKSM_ENOMEM;
     }
@@ -349,6 +366,33 @@ xksm_status xksm_import_file(xksm *x, const char *path, const xksm_import_opts *
     FILE *f = fopen(path, "rb");
     if (!f)
         return xksm__fail(x, XKSM_EIO, "open %s failed", path);
+    struct stat sb;
+    if (fstat(fileno(f), &sb) == 0) {
+        if (S_ISDIR(sb.st_mode)) {
+            fclose(f);
+            return xksm__fail(x, XKSM_EIO, "read %s failed (directory)", path);
+        }
+        if (S_ISREG(sb.st_mode)) {
+            if ((uint64_t)sb.st_size > XKSM_MAX_SOURCE) {
+                fclose(f);
+                return xksm__fail(x, XKSM_EINVAL, "%s: larger than %zu bytes", path,
+                                  XKSM_MAX_SOURCE);
+            }
+            size_t sz = (size_t)sb.st_size;
+            char *buf = malloc(sz ? sz : 1);
+            if (!buf) {
+                fclose(f);
+                return XKSM_ENOMEM;
+            }
+            size_t got = sz ? fread(buf, 1, sz, f) : 0;
+            int err = ferror(f);
+            fclose(f);
+            xksm_status rc = err ? xksm__fail(x, XKSM_EIO, "read %s failed", path)
+                                 : xksm_import_buffer(x, path, buf, got, opts, res);
+            free(buf);
+            return rc;
+        }
+    }
     size_t cap = 1 << 16, n = 0;
     char *buf = malloc(cap);
     xksm_status rc = XKSM_OK;

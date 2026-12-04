@@ -1,5 +1,5 @@
 ┌ XKS-Memory  [all harnesses]  12 memories  live, last change ##:##:## +1  fixture.xksm ───────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ 1 Sessions | 2 Search | 3 Memories | 4 Embedding | 5 Store |                                                                                                                                         │
+│ 1 Sessions | 2 Search | 3 Memories | 4 Embedding | 5 Store | 6 Backup                                                                                                                                │
 └─────────┌ memory 3  |  2026-11-05 14:02:03.000 +00:00  |  claude-code  |  tool_use  |  session sess-a ─────────────────────────────────────────────────────────────────────────────────────┐─────────┘
 ┌ Sessions│memory SHA-256  9da002616e0b91f4b2a9e1fba0bc7bc33cc5d1b192e04c0249ac8290a4a4cb95  verified: the text hashes to it                                                                 │─────────┐
 │  claude-│source SHA-256  9da002616e0b91f4b2a9e1fba0bc7bc33cc5d1b192e04c0249ac8290a4a4cb95  103 bytes                                                                                       │         │

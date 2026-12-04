@@ -1,18 +1,21 @@
 cmake_minimum_required(VERSION 3.20)
-project(xks_memory VERSION 0.3.0 LANGUAGES C)
+project(xks_memory VERSION 0.4.0 LANGUAGES C)
 
 # one version: the public header, this project, the TUI crate and the Claude Code plugin must
 # agree, or configuring fails (a release can never ship two version numbers)
-file(STRINGS include/xksm.h _xv REGEX "^#define XKSM_VERSION_(MAJOR|MINOR|PATCH) ")
-string(REGEX REPLACE ".*MAJOR ([0-9]+).*MINOR ([0-9]+).*PATCH ([0-9]+).*" "\\1.\\2.\\3" _xv "${_xv}")
-file(STRINGS tui/Cargo.toml _tv REGEX "^version = ")
-string(REGEX REPLACE "^version = \"([^\"]+)\"" "\\1" _tv "${_tv}")
-file(STRINGS integrations/claude-code/plugin/.claude-plugin/plugin.json _pv REGEX "\"version\"")
-string(REGEX REPLACE ".*\"version\": *\"([^\"]+)\".*" "\\1" _pv "${_pv}")
-file(STRINGS integrations/agy/plugin.json _av REGEX "\"version\"")
-string(REGEX REPLACE ".*\"version\": *\"([^\"]+)\".*" "\\1" _av "${_av}")
-if(NOT _xv STREQUAL PROJECT_VERSION OR NOT _tv STREQUAL PROJECT_VERSION OR NOT _pv STREQUAL PROJECT_VERSION OR NOT _av STREQUAL PROJECT_VERSION)
-  message(FATAL_ERROR "version mismatch: CMake ${PROJECT_VERSION}, xksm.h ${_xv}, tui/Cargo.toml ${_tv}, claude plugin ${_pv}, agy plugin ${_av}")
+option(XKSM_SKIP_VERSION_CHECK "Skip cross-manifest version check" OFF)
+if(NOT XKSM_SKIP_VERSION_CHECK)
+  file(STRINGS include/xksm.h _xv REGEX "^#define XKSM_VERSION_(MAJOR|MINOR|PATCH) ")
+  string(REGEX REPLACE ".*MAJOR ([0-9]+).*MINOR ([0-9]+).*PATCH ([0-9]+).*" "\\1.\\2.\\3" _xv "${_xv}")
+  file(STRINGS tui/Cargo.toml _tv REGEX "^version = ")
+  string(REGEX REPLACE "^version = \"([^\"]+)\"" "\\1" _tv "${_tv}")
+  file(STRINGS integrations/claude-code/plugin/.claude-plugin/plugin.json _pv REGEX "\"version\"")
+  string(REGEX REPLACE ".*\"version\": *\"([^\"]+)\".*" "\\1" _pv "${_pv}")
+  file(STRINGS integrations/agy/plugin.json _av REGEX "\"version\"")
+  string(REGEX REPLACE ".*\"version\": *\"([^\"]+)\".*" "\\1" _av "${_av}")
+  if(NOT _xv STREQUAL PROJECT_VERSION OR NOT _tv STREQUAL PROJECT_VERSION OR NOT _pv STREQUAL PROJECT_VERSION OR NOT _av STREQUAL PROJECT_VERSION)
+    message(FATAL_ERROR "version mismatch: CMake ${PROJECT_VERSION}, xksm.h ${_xv}, tui/Cargo.toml ${_tv}, claude plugin ${_pv}, agy plugin ${_av}")
+  endif()
 endif()
 
 include(GNUInstallDirs)
@@ -21,12 +24,15 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-option(XKSM_CUDA "Build the optional CUDA backend" OFF)
-option(XKSM_KNC "Build the optional Knights Corner backend (experimental)" OFF)
 option(XKSM_WERROR "Treat warnings as errors" ON)
 
-find_package(SQLite3 3.35 REQUIRED)
+find_package(SQLite3 3.42 REQUIRED)
 find_package(Threads REQUIRED)
+if(TARGET SQLite3::SQLite3)
+  set(XKSM_SQLITE_TARGET SQLite3::SQLite3)
+else()
+  set(XKSM_SQLITE_TARGET SQLite::SQLite3)
+endif()
 
 set(XKSM_WARN -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wstrict-prototypes)
 if(XKSM_WERROR)
@@ -39,6 +45,7 @@ add_library(xksm
   src/core/session.c
   src/core/mirror.c
   src/core/verify.c
+  src/core/backup.c
   src/core/sha256.c
   src/storage/schema.c
   src/memory/memory.c
@@ -60,11 +67,7 @@ add_library(xksm
 target_include_directories(xksm
   PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
-if(TARGET SQLite3::SQLite3)  # CMake >= 4.3 name; older CMake only defines SQLite::SQLite3
-  target_link_libraries(xksm PUBLIC SQLite3::SQLite3 Threads::Threads m)
-else()
-  target_link_libraries(xksm PUBLIC SQLite::SQLite3 Threads::Threads m)
-endif()
+target_link_libraries(xksm PUBLIC ${XKSM_SQLITE_TARGET} Threads::Threads m)
 target_compile_options(xksm PRIVATE ${XKSM_WARN})
 
 add_executable(xksm_cli cli/main.c cli/harness.c)
@@ -73,7 +76,7 @@ target_link_libraries(xksm_cli PRIVATE xksm)
 target_compile_options(xksm_cli PRIVATE ${XKSM_WARN})
 
 enable_testing()
-foreach(t schema sha256 memory cache import structured agents vector search lexical vecstore hybrid linalg semantic)
+foreach(t schema sha256 memory cache import structured agents vector search lexical vecstore hybrid linalg semantic concurrency corrupt_edges backup)
   add_executable(test_${t} tests/test_${t}.c)
   target_link_libraries(test_${t} PRIVATE xksm)
   target_include_directories(test_${t} PRIVATE src/core)
@@ -94,6 +97,9 @@ add_test(NAME vecstore COMMAND test_vecstore ${CMAKE_CURRENT_BINARY_DIR}/test_ve
 add_test(NAME hybrid COMMAND test_hybrid ${CMAKE_CURRENT_BINARY_DIR}/test_hybrid.xksm)
 add_test(NAME linalg COMMAND test_linalg)
 add_test(NAME semantic COMMAND test_semantic ${CMAKE_CURRENT_BINARY_DIR}/test_semantic.xksm)
+add_test(NAME concurrency COMMAND test_concurrency ${CMAKE_CURRENT_BINARY_DIR}/test_concurrency.xksm)
+add_test(NAME corrupt_edges COMMAND test_corrupt_edges ${CMAKE_CURRENT_BINARY_DIR}/test_corrupt_edges.xksm)
+add_test(NAME backup COMMAND test_backup ${CMAKE_CURRENT_BINARY_DIR}/test_backup.xksm)
 
 add_executable(bench_sha256 benchmarks/bench_sha256.c)
 target_include_directories(bench_sha256 PRIVATE src/core)
@@ -111,6 +117,11 @@ target_compile_options(bench_get PRIVATE ${XKSM_WARN})
 add_executable(bench_vector benchmarks/bench_vector.c)
 target_link_libraries(bench_vector PRIVATE xksm)
 target_compile_options(bench_vector PRIVATE ${XKSM_WARN})
+
+add_executable(bench_hook_recall benchmarks/bench_hook_recall.c)
+target_include_directories(bench_hook_recall PRIVATE src/core)
+target_link_libraries(bench_hook_recall PRIVATE xksm)
+target_compile_options(bench_hook_recall PRIVATE ${XKSM_WARN})
 
 add_executable(bench_threads benchmarks/bench_threads.c)
 target_link_libraries(bench_threads PRIVATE xksm)
@@ -228,13 +239,13 @@ if(XKSM_LLAMA_DIR AND XKSM_LLAMA_BUILD)
   add_executable(relate_llama benchmarks/relate_llama.c)
   target_include_directories(relate_llama SYSTEM PRIVATE ${XKSM_LLAMA_DIR}/include
                              ${XKSM_LLAMA_DIR}/ggml/include)
-  target_link_libraries(relate_llama PRIVATE m sqlite3 ${XKSM_LLAMA_BUILD}/bin/libllama.so)
+  target_link_libraries(relate_llama PRIVATE m ${XKSM_SQLITE_TARGET} ${XKSM_LLAMA_BUILD}/bin/libllama.so)
   set_target_properties(relate_llama PROPERTIES BUILD_RPATH ${XKSM_LLAMA_BUILD}/bin)
   target_compile_options(relate_llama PRIVATE ${XKSM_WARN})
   add_executable(port_build tools/port_build.c)
   target_include_directories(port_build SYSTEM PRIVATE ${XKSM_LLAMA_DIR}/include
                              ${XKSM_LLAMA_DIR}/ggml/include)
-  target_link_libraries(port_build PRIVATE m sqlite3 ${XKSM_LLAMA_BUILD}/bin/libllama.so)
+  target_link_libraries(port_build PRIVATE m ${XKSM_SQLITE_TARGET} ${XKSM_LLAMA_BUILD}/bin/libllama.so)
   set_target_properties(port_build PROPERTIES BUILD_RPATH ${XKSM_LLAMA_BUILD}/bin)
   target_compile_options(port_build PRIVATE ${XKSM_WARN})
   add_executable(static_gguf_check benchmarks/static_gguf.c)
@@ -258,5 +269,7 @@ install(DIRECTORY integrations/agy/ DESTINATION ${CMAKE_INSTALL_DATADIR}/xks-mem
         USE_SOURCE_PERMISSIONS)
 install(DIRECTORY integrations/omp/ DESTINATION ${CMAKE_INSTALL_DATADIR}/xks-memory/omp
         USE_SOURCE_PERMISSIONS OPTIONAL)
-install(FILES README.md LICENSE docs/EMBEDDING.md docs/AGENTS_INTEGRATION.md
+install(DIRECTORY integrations/cursor/ DESTINATION ${CMAKE_INSTALL_DATADIR}/xks-memory/cursor
+        USE_SOURCE_PERMISSIONS OPTIONAL)
+install(FILES README.md LICENSE CHANGELOG.md docs/INSTALL.md docs/EMBEDDING.md docs/AGENTS_INTEGRATION.md
         DESTINATION ${CMAKE_INSTALL_DOCDIR} OPTIONAL)

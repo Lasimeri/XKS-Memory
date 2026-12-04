@@ -63,7 +63,13 @@ xksm_pool *xksm__pool_create(unsigned n)
         free(p);
         return NULL;
     }
-    if (pthread_cond_init(&p->go, NULL) != 0 || pthread_cond_init(&p->done, NULL) != 0) {
+    if (pthread_cond_init(&p->go, NULL) != 0) {
+        pthread_mutex_destroy(&p->m);
+        free(p);
+        return NULL;
+    }
+    if (pthread_cond_init(&p->done, NULL) != 0) {
+        pthread_cond_destroy(&p->go);
         pthread_mutex_destroy(&p->m);
         free(p);
         return NULL;

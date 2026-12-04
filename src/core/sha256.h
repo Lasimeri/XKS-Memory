@@ -28,10 +28,6 @@ const char *xksm__sha256_kernel(void);
 void xksm__sha256_blocks_scalar(uint32_t st[8], const uint8_t *p, size_t nblocks);
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 void xksm__sha256_blocks_shani(uint32_t st[8], const uint8_t *p, size_t nblocks);
-#ifdef __cplusplus
-}
-#endif
-
 #endif
 
 #ifdef __cplusplus

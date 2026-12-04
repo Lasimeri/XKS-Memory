@@ -11,7 +11,7 @@
  * documentation and man pages), bucketed by script like model words.
  * usage: port_build MODEL.gguf STORE OUT.port [--words=FILE ...] [REPO_DIR ...] */
 #define _POSIX_C_SOURCE 200809L
-#define _DEFAULT_SOURCE /* DT_DIR, DT_REG */
+#define _DEFAULT_SOURCE /* DT_DIR, DT_REG, DT_UNKNOWN */
 #include "llama.h"
 
 #include <dirent.h>
@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 
 enum { MAXK = 48, NSEQ = 256 };
@@ -197,10 +198,21 @@ static void walk(const char *dir)
     while ((e = readdir(d))) {
         if (e->d_name[0] == '.' || !strncmp(e->d_name, "build", 5))
             continue; /* .git, hidden, build trees */
-        snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
-        if (e->d_type == DT_DIR) {
+        int n = snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
+        if (n < 0 || (size_t)n >= sizeof path)
+            continue;
+        int is_dir = (e->d_type == DT_DIR);
+        int is_reg = (e->d_type == DT_REG);
+        if (e->d_type == DT_UNKNOWN) {
+            struct stat st;
+            if (lstat(path, &st) == 0) {
+                is_dir = S_ISDIR(st.st_mode);
+                is_reg = S_ISREG(st.st_mode);
+            }
+        }
+        if (is_dir) {
             walk(path);
-        } else if (e->d_type == DT_REG && wanted_file(e->d_name)) {
+        } else if (is_reg && wanted_file(e->d_name)) {
             FILE *f = fopen(path, "rb");
             if (!f)
                 continue;
@@ -217,10 +229,18 @@ static void walk(const char *dir)
     closedir(d);
 }
 
+static int write_exact(const void *ptr, size_t sz, size_t nmemb, FILE *f)
+{
+    if (nmemb == 0 || sz == 0)
+        return 1;
+    return fwrite(ptr, sz, nmemb, f) == nmemb;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 4) {
-        fprintf(stderr, "usage: %s MODEL.gguf STORE OUT.port [REPO_DIR ...]\n", argv[0]);
+        fprintf(stderr, "usage: %s MODEL.gguf STORE OUT.port [--words=FILE ...] [REPO_DIR ...]\n",
+                argv[0]);
         return 2;
     }
     double t0 = now_s();
@@ -261,7 +281,7 @@ int main(int argc, char **argv)
     if (sqlite3_prepare_v2(db, "SELECT word FROM semantic_vocab", -1, &st, NULL) == SQLITE_OK)
         while (sqlite3_step(st) == SQLITE_ROW) {
             const char *w = (const char *)sqlite3_column_text(st, 0);
-            if (strlen(w) >= MAXK)
+            if (!w || strlen(w) >= MAXK)
                 continue;
             size_t before = K.n;
             put(&K, w, code_shaped(w) ? B_CODE : script_of(w));
@@ -269,8 +289,11 @@ int main(int argc, char **argv)
         }
     sqlite3_finalize(st);
     if (sqlite3_prepare_v2(db, "SELECT text FROM memory WHERE state = 1", -1, &st, NULL) == SQLITE_OK)
-        while (sqlite3_step(st) == SQLITE_ROW)
-            harvest((const char *)sqlite3_column_text(st, 0), (size_t)sqlite3_column_bytes(st, 0));
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const char *txt = (const char *)sqlite3_column_text(st, 0);
+            if (txt)
+                harvest(txt, (size_t)sqlite3_column_bytes(st, 0));
+        }
     sqlite3_finalize(st);
     sqlite3_close(db);
     size_t from_list = 0;
@@ -374,25 +397,32 @@ int main(int argc, char **argv)
     double t_emb = now_s() - t1;
 
     FILE *f = fopen(argv[3], "wb");
-    if (!f)
+    if (!f) {
+        perror(argv[3]);
         return 1;
+    }
     uint32_t d32 = (uint32_t)dim, n32 = K.n;
-    fwrite("XKSMPRT1", 1, 8, f);
-    fwrite(&d32, 4, 1, f);
-    fwrite(&n32, 4, 1, f);
+    int ok = write_exact("XKSMPRT1", 1, 8, f) &&
+             write_exact(&d32, 4, 1, f) &&
+             write_exact(&n32, 4, 1, f);
     size_t off = 16;
-    for (uint32_t i = 0; i < K.n; ++i) {
+    for (uint32_t i = 0; ok && i < K.n; ++i) {
         uint8_t b = K.bucket[i], l = (uint8_t)strlen(K.k[i]);
-        fwrite(&b, 1, 1, f);
-        fwrite(&l, 1, 1, f);
-        fwrite(K.k[i], 1, l, f);
+        ok = write_exact(&b, 1, 1, f) &&
+             write_exact(&l, 1, 1, f) &&
+             write_exact(K.k[i], 1, l, f);
         off += 2u + l;
     }
     static const char zero[64];
-    fwrite(zero, 1, (64 - off % 64) % 64, f);
-    fwrite(vec, sizeof(float) * (size_t)dim, K.n, f);
+    ok = ok && write_exact(zero, 1, (64 - off % 64) % 64, f);
+    ok = ok && write_exact(vec, sizeof(float) * (size_t)dim, K.n, f);
     long size = ftell(f);
-    fclose(f);
+    if (fclose(f) != 0)
+        ok = 0;
+    if (!ok || size < 0) {
+        fprintf(stderr, "port_build: write error on %s\n", argv[3]);
+        return 1;
+    }
     printf("embedded %u keys in %.3f s on the GPU; port %s: %ld bytes; total %.3f s\n", K.n,
            t_emb, argv[3], size, now_s() - t0);
     llama_batch_free(batch);

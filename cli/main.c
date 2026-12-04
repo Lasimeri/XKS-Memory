@@ -1,4 +1,5 @@
 /* xksm: command-line front end to libxksm. */
+#define _POSIX_C_SOURCE 200809L
 #include "harness.h"
 #include "xksm.h"
 
@@ -6,16 +7,22 @@
 #include <string.h>
 #include <sys/stat.h>
 
-static int usage(void)
+static int usage(FILE *out, int code)
 {
-    fputs("usage: xksm init <store>                create or migrate a store\n"
-          "       xksm info <store>                versions, record count, cache state\n"
+    fputs("usage: xksm init [store]                create or migrate a store\n"
+          "       xksm info [store]                versions, record count, cache state\n"
           "       xksm import <store> <file>...    import the named text/Markdown files\n"
-          "       xksm search <store> <words>...   best 10 active memories (any word, BM25)\n"
-          "       xksm semantic <store>             build the semantic model and memory vectors\n"
-          "       xksm port <store> <file>          record the semantic port (tools/port_build) in the store\n"
-          "       xksm recall <store> <words>...   best 10: BM25 + port-expanded vector scan (RRF)\n"
-          "agent harnesses (Claude Code, AGY, omp, ...; docs/AGENTS_INTEGRATION.md):\n"
+          "       xksm search [store] <words>...   best 10 active memories (any word, BM25)\n"
+          "       xksm semantic [store]            build the semantic model and memory vectors\n"
+          "       xksm port [store] <file>         record the semantic port in the store\n"
+          "       xksm recall [store] <words>...   best 10: BM25 + port-expanded vector scan (RRF)\n"
+          "backup, restore, export, diagnostics:\n"
+          "       xksm backup [--to DIR] [--split-mb N] [--verify DIR] [--github [OWNER/REPO]]\n"
+          "       xksm restore <DIR | --github OWNER/REPO | --from-jsonl FILE> [--replace | --merge]\n"
+          "       xksm export --format jsonl|md|tree [--to PATH]\n"
+          "       xksm doctor                      check binary, store permissions, integrity, harnesses\n"
+          "       xksm setup [claude|agy|omp|cursor|all]  wire installed agent harness configs\n"
+          "agent harnesses (Claude Code, AGY, omp, Cursor; docs/AGENTS_INTEGRATION.md):\n"
           "       xksm hook [--harness H]          Claude Code / AGY / Cursor hook (stdin: hook JSON)\n"
           "       xksm turn --harness H --session S --role R [--cwd D] [--time-us T] < text\n"
           "       xksm context --harness H [--session S] [--turn] [--k N] [--chars N] < prompt\n"
@@ -26,9 +33,31 @@ static int usage(void)
           "       xksm mcp [--harness H]           MCP server over stdio\n"
           "       xksm mirror                      rewrite the session files under ~/XKS-memories\n"
           "       xksm verify                      recompute every SHA-256 (memories, sources, session files)\n"
-          "       xksm version\n",
-          stderr);
-    return 2;
+          "       xksm version | --version | --help\n",
+          out);
+    return code;
+}
+
+static int ends_with(const char *s, const char *suf)
+{
+    size_t a = strlen(s), b = strlen(suf);
+    return a >= b && !strcmp(s + a - b, suf);
+}
+
+static int looks_like_store_arg(const char *arg)
+{
+    if (!strcmp(arg, ":memory:") || ends_with(arg, ".xksm"))
+        return 1;
+    struct stat sb;
+    return stat(arg, &sb) == 0 && S_ISREG(sb.st_mode);
+}
+
+static int file_exists_or_mem(const char *path)
+{
+    if (!strcmp(path, ":memory:"))
+        return 1;
+    struct stat sb;
+    return stat(path, &sb) == 0;
 }
 
 static int open_or_report(const char *path, xksm **x)
@@ -40,6 +69,15 @@ static int open_or_report(const char *path, xksm **x)
         return 1;
     }
     return 0;
+}
+
+static int open_existing_or_report(const char *path, xksm **x)
+{
+    if (!file_exists_or_mem(path)) {
+        fprintf(stderr, "xksm: store not found: %s\n", path);
+        return 1;
+    }
+    return open_or_report(path, x);
 }
 
 static int cmd_semantic(xksm *x)
@@ -103,8 +141,7 @@ static int cmd_search(xksm *x, int nwords, char **words, int recall)
         fprintf(stderr, "xksm: %s\n", xksm_errmsg(x));
         return 1;
     }
-    for (size_t i = 0; i < r.count; ++i)
-    {
+    for (size_t i = 0; i < r.count; ++i) {
         xksm_memory m = {0};
         const char *snip = r.hits[i].snippet;
         if (!snip && xksm_memory_get(x, r.hits[i].id, &m) == XKSM_OK)
@@ -148,72 +185,128 @@ static int cmd_import(xksm *x, int nfiles, char **files)
 int main(int argc, char **argv)
 {
     umask(077); /* stores, WAL files and index snapshots are private to the user */
-    if (argc == 2 && !strcmp(argv[1], "version")) {
-        printf("xksm %s, schema %d\n", xksm_version(), XKSM_SCHEMA_VERSION);
+    if (argc < 2)
+        return usage(stderr, 2);
+
+    const char *cmd = argv[1];
+    if (argc == 2 && (!strcmp(cmd, "version") || !strcmp(cmd, "--version") || !strcmp(cmd, "-V"))) {
+        printf("xksm %s, schema %d, simd %s\n", xksm_version(), XKSM_SCHEMA_VERSION,
+               xksm_simd_name());
         return 0;
     }
-    if (argc >= 2) { /* agent-harness commands */
-        const char *c = argv[1];
-        const char *har = argc >= 4 && !strcmp(argv[2], "--harness") ? argv[3] : NULL;
-        if (!strcmp(c, "hook"))
-            return xksm_cli_hook(har);
-        if (!strcmp(c, "mcp"))
-            return xksm_cli_mcp(har);
-        if (!strcmp(c, "turn"))
-            return xksm_cli_turn(argc - 2, argv + 2);
-        if (!strcmp(c, "context"))
-            return xksm_cli_context(argc - 2, argv + 2);
-        if (!strcmp(c, "transcripts"))
-            return xksm_cli_transcripts(argc - 2, argv + 2);
-        if (!strcmp(c, "verify") && argc == 2)
-            return xksm_cli_verify();
-        if (!strcmp(c, "mirror") && argc == 2)
-            return xksm_cli_mirror();
-        if (!strcmp(c, "sessions"))
-            return xksm_cli_sessions(argc >= 3 ? argv[2] : NULL);
-        if (!strcmp(c, "forget") && argc == 4)
-            return xksm_cli_forget(argv[2], argv[3]);
-        if (!strcmp(c, "pause") && argc == 4)
-            return xksm_cli_pause(argv[2], argv[3]);
-    }
-    if (argc < 3)
-        return usage();
+    if (argc == 2 && (!strcmp(cmd, "--help") || !strcmp(cmd, "-h") || !strcmp(cmd, "help")))
+        return usage(stdout, 0);
 
+    /* Agent-harness & store-operation commands */
+    {
+        const char *har = argc >= 4 && !strcmp(argv[2], "--harness") ? argv[3] : NULL;
+        if (!strcmp(cmd, "hook"))
+            return xksm_cli_hook(har);
+        if (!strcmp(cmd, "mcp"))
+            return xksm_cli_mcp(har);
+        if (!strcmp(cmd, "turn"))
+            return xksm_cli_turn(argc - 2, argv + 2);
+        if (!strcmp(cmd, "context"))
+            return xksm_cli_context(argc - 2, argv + 2);
+        if (!strcmp(cmd, "transcripts"))
+            return xksm_cli_transcripts(argc - 2, argv + 2);
+        if (!strcmp(cmd, "verify") && argc == 2)
+            return xksm_cli_verify();
+        if (!strcmp(cmd, "mirror") && argc == 2)
+            return xksm_cli_mirror();
+        if (!strcmp(cmd, "sessions"))
+            return xksm_cli_sessions(argc >= 3 ? argv[2] : NULL);
+        if (!strcmp(cmd, "forget") && argc == 4)
+            return xksm_cli_forget(argv[2], argv[3]);
+        if (!strcmp(cmd, "pause") && argc == 4)
+            return xksm_cli_pause(argv[2], argv[3]);
+        if (!strcmp(cmd, "backup"))
+            return xksm_cli_backup(argc - 2, argv + 2);
+        if (!strcmp(cmd, "restore"))
+            return xksm_cli_restore(argc - 2, argv + 2);
+        if (!strcmp(cmd, "export"))
+            return xksm_cli_export(argc - 2, argv + 2);
+        if (!strcmp(cmd, "doctor") && argc == 2)
+            return xksm_cli_doctor();
+        if (!strcmp(cmd, "setup"))
+            return xksm_cli_setup(argc - 2, argv + 2);
+    }
+
+    char def_store[4096];
     xksm *x = NULL;
-    const char *cmd = argv[1];
-    if ((!strcmp(cmd, "init") || !strcmp(cmd, "info")) && argc == 3) {
-        if (open_or_report(argv[2], &x))
+
+    if (!strcmp(cmd, "init") && (argc == 2 || argc == 3)) {
+        const char *sp = argc == 3 ? argv[2] : def_store;
+        if (argc == 2 && !xksm_cli_default_store(def_store, sizeof def_store, 1)) {
+            fprintf(stderr, "xksm: no store path (set XKSM_STORE or HOME)\n");
+            return 1;
+        }
+        if (open_or_report(sp, &x))
             return 1;
         xksm_cache_info ci;
         xksm_cache_stats(x, &ci);
-        printf("store %s: schema %d (library %s), %lld memories, RAM cache capacity %u\n",
-               argv[2], xksm_schema_version(x), xksm_version(), (long long)ci.records,
+        printf("store %s: schema %d (library %s, simd %s), %lld memories, RAM cache capacity %u\n",
+               sp, xksm_schema_version(x), xksm_version(), xksm_simd_name(), (long long)ci.records,
                ci.capacity);
         xksm_close(x);
         return 0;
     }
-    if (!strcmp(cmd, "semantic") && argc == 3) {
-        if (open_or_report(argv[2], &x))
+    if (!strcmp(cmd, "info") && (argc == 2 || argc == 3)) {
+        const char *sp = argc == 3 ? argv[2] : def_store;
+        if (argc == 2 && !xksm_cli_default_store(def_store, sizeof def_store, 0)) {
+            fprintf(stderr, "xksm: no store path (set XKSM_STORE or HOME)\n");
+            return 1;
+        }
+        if (open_existing_or_report(sp, &x))
+            return 1;
+        xksm_cache_info ci;
+        xksm_cache_stats(x, &ci);
+        printf("store %s: schema %d (library %s, simd %s), %lld memories, RAM cache capacity %u\n",
+               sp, xksm_schema_version(x), xksm_version(), xksm_simd_name(), (long long)ci.records,
+               ci.capacity);
+        xksm_close(x);
+        return 0;
+    }
+    if (!strcmp(cmd, "semantic") && (argc == 2 || argc == 3)) {
+        const char *sp = argc == 3 ? argv[2] : def_store;
+        if (argc == 2 && !xksm_cli_default_store(def_store, sizeof def_store, 0)) {
+            fprintf(stderr, "xksm: no store path (set XKSM_STORE or HOME)\n");
+            return 1;
+        }
+        if (open_existing_or_report(sp, &x))
             return 1;
         int rc = cmd_semantic(x);
         xksm_close(x);
         return rc;
     }
-    if (!strcmp(cmd, "port") && argc == 4) {
-        if (open_or_report(argv[2], &x))
+    if (!strcmp(cmd, "port") && (argc == 3 || argc == 4)) {
+        const char *sp = argc == 4 ? argv[2] : def_store;
+        const char *pf = argc == 4 ? argv[3] : argv[2];
+        if (argc == 3 && !xksm_cli_default_store(def_store, sizeof def_store, 1)) {
+            fprintf(stderr, "xksm: no store path (set XKSM_STORE or HOME)\n");
             return 1;
-        int rc = xksm_semantic_port_set(x, argv[3]) != XKSM_OK;
+        }
+        if (open_or_report(sp, &x))
+            return 1;
+        int rc = xksm_semantic_port_set(x, pf) != XKSM_OK;
         if (rc)
             fprintf(stderr, "xksm: %s\n", xksm_errmsg(x));
         else
-            printf("port %s recorded in %s\n", argv[3], argv[2]);
+            printf("port %s recorded in %s\n", pf, sp);
         xksm_close(x);
         return rc;
     }
-    if ((!strcmp(cmd, "search") || !strcmp(cmd, "recall")) && argc >= 4) {
-        if (open_or_report(argv[2], &x))
+    if ((!strcmp(cmd, "search") || !strcmp(cmd, "recall")) && argc >= 3) {
+        int has_store = argc >= 4 && looks_like_store_arg(argv[2]);
+        const char *sp = has_store ? argv[2] : def_store;
+        int w_start = has_store ? 3 : 2;
+        if (!has_store && !xksm_cli_default_store(def_store, sizeof def_store, 0)) {
+            fprintf(stderr, "xksm: no store path (set XKSM_STORE or HOME)\n");
             return 1;
-        int rc = cmd_search(x, argc - 3, argv + 3, !strcmp(cmd, "recall"));
+        }
+        if (open_existing_or_report(sp, &x))
+            return 1;
+        int rc = cmd_search(x, argc - w_start, argv + w_start, !strcmp(cmd, "recall"));
         xksm_close(x);
         return rc;
     }
@@ -224,5 +317,5 @@ int main(int argc, char **argv)
         xksm_close(x);
         return rc;
     }
-    return usage();
+    return usage(stderr, 2);
 }

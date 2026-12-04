@@ -1,0 +1,15 @@
+#!/bin/sh
+# xksm-cursor-hook: Cursor 3.30+ lifecycle hook entry for XKS-Memory.
+# Search order: $XKSM_BIN, stamped install prefix, ~/.local/bin/xksm, PATH.
+# Routes into `xksm hook --harness cursor` (isolated cursor / cursor-trace namespaces).
+# Never blocks a Cursor session: on missing binary or failure, exits 0 cleanly.
+STAMPED_XKSM_BIN=""
+for c in "${XKSM_BIN-}" "${STAMPED_XKSM_BIN-}" "$HOME/.local/bin/xksm" "$(command -v xksm 2>/dev/null)"; do
+    if [ -n "$c" ] && [ -x "$c" ]; then
+        "$c" hook --harness cursor
+        exit 0
+    fi
+done
+cat > /dev/null
+echo "XKS-Memory: xksm binary not found (set XKSM_BIN or install to ~/.local/bin)" >&2
+exit 0

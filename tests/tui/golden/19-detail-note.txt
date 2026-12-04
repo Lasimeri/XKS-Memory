@@ -1,5 +1,5 @@
 ┌ XKS-Memory  [all harnesses]  13 memories  live, last change ##:##:## +1  fixture.xksm ───────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ 1 Sessions | 2 Search | 3 Memories | 4 Embedding | 5 Store |                                                                                                                                         │
+│ 1 Sessions | 2 Search | 3 Memories | 4 Embedding | 5 Store | 6 Backup                                                                                                                                │
 └─────────┌ memory 13  |  2026-11-05 14:03:00.000 +00:00  |  notes  |  -  |  session - ──────────────────────────────────────────────────────────────────────────────────────────────────────┐─────────┘
 ┌ Namespac│memory SHA-256  5072cd109744970e10ef30364a36dbc810e66121fbf8bd07eeca18b12dd70725  verified: the text hashes to it                                                                 │─────────┐
 │  claude-│source          none (a note or a direct memory: the checksum above is its only hash)                                                                                             │         │

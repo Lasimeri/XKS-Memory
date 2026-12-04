@@ -136,6 +136,8 @@ void xksm__sha256_init(xksm_sha256 *c)
 
 void xksm__sha256_update(xksm_sha256 *c, const void *data, size_t n)
 {
+    if (!n)
+        return;
     const uint8_t *p = data;
     c->len += n;
     if (c->fill) {
@@ -154,7 +156,8 @@ void xksm__sha256_update(xksm_sha256 *c, const void *data, size_t n)
         p += n & ~(size_t)63;
         n &= 63;
     }
-    memcpy(c->buf, p, n);
+    if (n)
+        memcpy(c->buf, p, n);
     c->fill = n;
 }
 

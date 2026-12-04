@@ -1,52 +1,46 @@
-/* harness.c: agent-harness integration of the xksm CLI (Claude Code, omp, any other).
- * Every turn of a session is stored with its exact time, role and session, embedded with the
- * store's word-vector table, and recalled into the next prompt of the same harness.
- *
- *   xksm hook [--harness H]          hook (stdin = hook JSON).
- *                                    Claude Code: UserPromptSubmit, PostToolUse (both inject
- *                                    additionalContext), Stop, SessionEnd, PreCompact.
- *                                    AGY (camelCase hookEventName/conversationId or --harness agy):
- *                                    SessionStart, PreInvocation (per agentic turn: injects
- *                                    injectSteps.systemMessage), PostToolUse, PostInvocation, Stop.
- *                                    Cursor (non-empty cursor_version -> harness "cursor"):
- *                                    beforeSubmitPrompt (no stdout), postToolUse, stop,
- *                                    sessionEnd, preCompact. Default harness claude-code. Exit 0.
+/* harness.c: agent-harness integration and store operations of the xksm CLI.
+ *   xksm hook [--harness H]          Claude Code / AGY / Cursor hook (stdin = hook JSON)
  *   xksm turn --harness H --session S --role R [--cwd D] [--time-us T]
- *                                    store one turn read from stdin (any harness).
  *   xksm context --harness H [--session S] [--turn] [--k N] [--chars N]
- *                                    print recalled turns for the prompt/turn query on stdin.
  *   xksm transcripts [--harness H] [FILE...]
- *                                    backfill transcripts (default: ~/.claude/projects, or
- *                                    ~/.gemini/antigravity-cli/brain for --harness agy).
- *   xksm sessions [HARNESS]          list sessions, most recent first.
- *   xksm forget HARNESS SESSION      delete every memory of a session.
- *   xksm pause HARNESS on|off        stop or resume logging for a harness.
- *   xksm mcp [--harness H]           MCP server over stdio: recall, search, remember, stats,
- *                                    sessions.
- * Memory root: $XKSM_HOME, else ~/XKS-memories: the index .index/agents.xksm ($XKSM_STORE
- * overrides it) and one folder per session, HARNESS/YYYY-MM-DD_HHMMSS_SESSION/, with session.md
- * and one file per turn (XKSM_MIRROR=0 turns the files off).
- * Namespaces per harness: H = dialogue (prompts, assistant text, notes), H-trace = tool calls,
- * tool results, thinking. Source uri: xksm-turn://H/SESSION/ROLE/TIME_US. Nothing leaves the
- * machine. */
-#define _DEFAULT_SOURCE /* timegm, localtime_r, getline, clock_gettime */
+ *   xksm sessions [HARNESS]
+ *   xksm forget HARNESS SESSION
+ *   xksm pause HARNESS on|off
+ *   xksm mcp [--harness H]
+ *   xksm mirror / verify
+ *   xksm backup [--to DIR] [--split-mb N] [--verify DIR] [--github [OWNER/REPO]]
+ *   xksm restore <DIR | --github OWNER/REPO | --from-jsonl FILE> [--replace | --merge]
+ *   xksm export --format jsonl|md|tree [--to PATH]
+ *   xksm doctor
+ *   xksm setup [claude|agy|omp|cursor|all]
+ * Nothing leaves the machine unless the user explicitly invokes `xksm backup --github` to a
+ * verified private GitHub repository. */
+#define _DEFAULT_SOURCE /* timegm, localtime_r, gmtime_r, getline, flock, mkdtemp, readlink */
 #include "harness.h"
 
+#include "../src/core/internal.h"
 #include "../src/core/sha256.h"
 #include "../src/ingest/structured.h"
+#include "../src/semantic/port.h"
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
+#include <unistd.h>
 
 #define XKSM_STR2_(x) #x
 #define XKSM_STR_(x) XKSM_STR2_(x)
-#define VERSION_STR XKSM_STR_(XKSM_VERSION_MAJOR) "." XKSM_STR_(XKSM_VERSION_MINOR) "." XKSM_STR_(XKSM_VERSION_PATCH)
+#define VERSION_STR \
+    XKSM_STR_(XKSM_VERSION_MAJOR) "." XKSM_STR_(XKSM_VERSION_MINOR) "." XKSM_STR_(XKSM_VERSION_PATCH)
 #define DEFAULT_HARNESS "claude-code"
 
 /* ---- small utilities ---------------------------------------------------------------- */
@@ -57,9 +51,12 @@ typedef struct buf {
 
 static int bput(buf *b, const char *s, size_t n)
 {
-    if (b->n + n + 1 > b->cap) {
+    if (n > (SIZE_MAX / 2) - b->n - 1)
+        return 0;
+    size_t need = b->n + n + 1;
+    if (need > b->cap) {
         size_t cap = b->cap ? b->cap : 256;
-        while (cap < b->n + n + 1)
+        while (cap < need)
             cap *= 2;
         char *p = realloc(b->p, cap);
         if (!p)
@@ -104,40 +101,53 @@ static int bjson(buf *b, const char *s, size_t n)
     return 1;
 }
 
-/* longest prefix of s[0..n) of at most max bytes that ends on a UTF-8 boundary */
-static size_t utf8_cut(const char *s, size_t n, size_t max)
+static size_t clamp_sn(int n, size_t cap)
 {
-    if (n <= max)
-        return n;
-    size_t c = max;
-    while (c > 0 && ((unsigned char)s[c] & 0xC0) == 0x80)
-        --c;
-    return c;
+    if (n <= 0 || cap == 0)
+        return 0;
+    return (size_t)n < cap ? (size_t)n : cap - 1;
 }
 
-static int64_t now_us(void)
-{
-    struct timespec t;
-    timespec_get(&t, TIME_UTC);
-    return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
-}
+static int64_t now_us(void) { return xksm__now_us(); }
 
 /* exact local time with milliseconds and UTC offset: 2026-11-06T10:35:03.123-06:00 */
 static void fmt_time(int64_t us, char out[40])
 {
+    if (us == XKSM_TIME_NONE) {
+        snprintf(out, 40, "1970-01-01T00:00:00.000+00:00");
+        return;
+    }
     time_t s = (time_t)(us / 1000000);
+    int ms = (int)((us % 1000000) / 1000);
+    if (ms < 0) {
+        ms += 1000;
+        s -= 1;
+    }
     struct tm tm;
-    localtime_r(&s, &tm);
+    if (!localtime_r(&s, &tm)) {
+        snprintf(out, 40, "1970-01-01T00:00:00.000+00:00");
+        return;
+    }
     char a[24], z[8];
-    strftime(a, sizeof a, "%Y-%m-%dT%H:%M:%S", &tm);
-    strftime(z, sizeof z, "%z", &tm); /* +hhmm */
-    snprintf(out, 40, "%s.%03d%.3s:%.2s", a, (int)((us / 1000) % 1000), z, z + 3);
+    if (!strftime(a, sizeof a, "%Y-%m-%dT%H:%M:%S", &tm))
+        snprintf(a, sizeof a, "1970-01-01T00:00:00");
+    if (strftime(z, sizeof z, "%z", &tm) < 5)
+        snprintf(z, sizeof z, "+0000");
+    snprintf(out, 40, "%.19s.%03u%.3s:%.2s", a, (unsigned)(ms % 1000), z, z + 3);
 }
 
-/* ISO 8601 UTC "YYYY-MM-DDTHH:MM:SS(.fff)Z" -> microseconds since the epoch; 0 if invalid */
+static void fmt_utc_compact(char out[32])
+{
+    time_t now = time(NULL);
+    struct tm tm;
+    gmtime_r(&now, &tm);
+    strftime(out, 32, "%Y%m%d-%H%M%SZ", &tm);
+}
+
+/* ISO 8601 "YYYY-MM-DDTHH:MM:SS(.fff)(Z | +/-HH:MM | +/-HHMM)" -> UTC microseconds; 0 if invalid */
 static int64_t parse_iso(const char *s, size_t n)
 {
-    char t[40];
+    char t[48];
     if (n < 19 || n >= sizeof t)
         return 0;
     memcpy(t, s, n);
@@ -148,13 +158,36 @@ static int64_t parse_iso(const char *s, size_t n)
         return 0;
     tm.tm_year -= 1900;
     tm.tm_mon -= 1;
+    size_t i = 19;
     int64_t frac = 0;
-    if (t[19] == '.') {
+    if (i < n && t[i] == '.') {
+        ++i;
         int64_t scale = 100000;
-        for (size_t i = 20; i < n && t[i] >= '0' && t[i] <= '9'; ++i, scale /= 10)
-            frac += (t[i] - '0') * scale;
+        while (i < n && t[i] >= '0' && t[i] <= '9') {
+            frac += (int64_t)(t[i] - '0') * scale;
+            scale /= 10;
+            ++i;
+        }
     }
-    return (int64_t)timegm(&tm) * 1000000 + frac;
+    int64_t off_sec = 0;
+    if (i < n && (t[i] == '+' || t[i] == '-')) {
+        int sign = t[i] == '+' ? 1 : -1;
+        ++i;
+        int hh = 0, mm = 0;
+        if (n - i >= 5 && t[i + 2] == ':' && t[i] >= '0' && t[i] <= '9' && t[i + 1] >= '0' &&
+            t[i + 1] <= '9' && t[i + 3] >= '0' && t[i + 3] <= '9' && t[i + 4] >= '0' &&
+            t[i + 4] <= '9') {
+            hh = (t[i] - '0') * 10 + (t[i + 1] - '0');
+            mm = (t[i + 3] - '0') * 10 + (t[i + 4] - '0');
+            off_sec = (int64_t)sign * ((int64_t)hh * 3600 + (int64_t)mm * 60);
+        } else if (n - i >= 4 && t[i] >= '0' && t[i] <= '9' && t[i + 1] >= '0' && t[i + 1] <= '9' &&
+                   t[i + 2] >= '0' && t[i + 2] <= '9' && t[i + 3] >= '0' && t[i + 3] <= '9') {
+            hh = (t[i] - '0') * 10 + (t[i + 1] - '0');
+            mm = (t[i + 2] - '0') * 10 + (t[i + 3] - '0');
+            off_sec = (int64_t)sign * ((int64_t)hh * 3600 + (int64_t)mm * 60);
+        }
+    }
+    return ((int64_t)timegm(&tm) - off_sec) * 1000000 + frac;
 }
 
 static int read_all(FILE *f, buf *b)
@@ -193,6 +226,19 @@ static int pis(const char *p, size_t n, const char *s)
     return n == l && !memcmp(p, s, l);
 }
 
+/* Bounded substring search (never reads past hay[0..hlen)). */
+static const char *find_sub(const char *hay, size_t hlen, const char *needle, size_t nlen)
+{
+    if (nlen == 0)
+        return hay;
+    if (nlen > hlen)
+        return NULL;
+    for (size_t i = 0; i + nlen <= hlen; ++i)
+        if (hay[i] == needle[0] && !memcmp(hay + i, needle, nlen))
+            return hay + i;
+    return NULL;
+}
+
 /* harness names become namespace and uri parts: [a-z0-9._-], 1..48 */
 static int harness_ok(const char *h)
 {
@@ -207,8 +253,7 @@ static int harness_ok(const char *h)
 }
 
 /* ---- the store --------------------------------------------------------------------------- */
-/* the memory root: $XKSM_HOME, else ~/XKS-memories (created, private to the user) */
-static int root_path(char *out, size_t cap)
+static int root_path_ex(char *out, size_t cap, int create_dirs)
 {
     const char *e = getenv("XKSM_HOME"), *home = getenv("HOME");
     int n;
@@ -220,31 +265,31 @@ static int root_path(char *out, size_t cap)
         return 0;
     if (n < 0 || (size_t)n >= cap)
         return 0;
-    char dir[4096];
-    snprintf(dir, sizeof dir, "%s", out);
-    for (char *p = dir + 1; *p; ++p) /* mkdir -p */
-        if (*p == '/') {
-            *p = 0;
-            mkdir(dir, 0700);
-            *p = '/';
-        }
-    return mkdir(dir, 0700) == 0 || errno == EEXIST;
+    return create_dirs ? xksm__mkdir_p(out) : 1;
 }
 
-/* the index: $XKSM_STORE, else ROOT/.index/agents.xksm */
-static int store_path(char *out, size_t cap)
+static int root_path(char *out, size_t cap) { return root_path_ex(out, cap, 1); }
+
+int xksm_cli_default_store(char *out, size_t cap, int create_dirs)
 {
     const char *e = getenv("XKSM_STORE");
-    if (e && *e)
-        return snprintf(out, cap, "%s", e) < (int)cap;
+    if (e && *e) {
+        int n = snprintf(out, cap, "%s", e);
+        return n > 0 && (size_t)n < cap;
+    }
     char root[3072], dir[3200];
-    if (!root_path(root, sizeof root))
+    if (!root_path_ex(root, sizeof root, create_dirs))
         return 0;
-    snprintf(dir, sizeof dir, "%s/.index", root);
-    if (mkdir(dir, 0700) != 0 && errno != EEXIST)
+    int dn = snprintf(dir, sizeof dir, "%s/.index", root);
+    if (dn < 0 || (size_t)dn >= sizeof dir)
         return 0;
-    return snprintf(out, cap, "%s/agents.xksm", dir) < (int)cap;
+    if (create_dirs && mkdir(dir, 0700) != 0 && errno != EEXIST)
+        return 0;
+    int sn = snprintf(out, cap, "%s/agents.xksm", dir);
+    return sn > 0 && (size_t)sn < cap;
 }
+
+static int store_path(char *out, size_t cap) { return xksm_cli_default_store(out, cap, 1); }
 
 /* the readable session files follow every stored turn unless XKSM_MIRROR=0 */
 static void mirror(xksm *x, xksm_id source)
@@ -305,16 +350,21 @@ static int paused(const hctx *h)
     return xksm_kv_get(h->x, key, v, sizeof v, &n) == XKSM_OK && n == 1 && v[0] == '1';
 }
 
-static void hex16(const char *text, size_t len, char out[33])
+static void hex_bytes(const uint8_t *d, size_t len, char *out)
 {
     static const char hx[] = "0123456789abcdef";
-    uint8_t d[32];
-    xksm__sha256(text, len, d);
-    for (int i = 0; i < 16; ++i) {
+    for (size_t i = 0; i < len; ++i) {
         out[2 * i] = hx[d[i] >> 4];
         out[2 * i + 1] = hx[d[i] & 15];
     }
-    out[32] = 0;
+    out[2 * len] = 0;
+}
+
+static void hex16(const char *text, size_t len, char out[33])
+{
+    uint8_t d[32];
+    xksm__sha256(text, len, d);
+    hex_bytes(d, 16, out);
 }
 
 /* one turn (or trace block) = one source with exact time, role and session; every chunk
@@ -327,11 +377,13 @@ static xksm_status store_turn(const hctx *h, int trace_ns, const char *role, con
     const char *sid = session && *session ? session : "unknown";
     char t[40], uri[640], head[256];
     fmt_time(event_us, t);
-    snprintf(uri, sizeof uri, "xksm-turn://%s/%s/%s/%lld", h->harness, sid, role,
-             (long long)event_us);
+    int ul = snprintf(uri, sizeof uri, "xksm-turn://%s/%s/%s/%lld", h->harness, sid, role,
+                      (long long)event_us);
     int hl = snprintf(head, sizeof head, "%s | %s | session %.8s\n", t, role, sid);
+    if (ul < 0 || (size_t)ul >= sizeof uri || hl < 0 || (size_t)hl >= sizeof head)
+        return XKSM_EINVAL;
     buf body = {0};
-    if (hl < 0 || !bput(&body, head, (size_t)hl) || !bput(&body, text, len)) {
+    if (!bput(&body, head, (size_t)hl) || !bput(&body, text, len)) {
         free(body.p);
         return XKSM_ENOMEM;
     }
@@ -403,21 +455,21 @@ static int line_cb(void *ctx, const char *path, size_t pl, int kind, const char 
 {
     line *L = ctx;
     if (pis(path, pl, "type") && kind == XKSM_JSON_STRING) {
-        snprintf(L->type, sizeof L->type, "%.*s", (int)vl, v);
+        snprintf(L->type, sizeof L->type, "%.*s", (int)(vl < 64 ? vl : 64), v);
     } else if (pis(path, pl, "source") && kind == XKSM_JSON_STRING) {
-        snprintf(L->agy_source, sizeof L->agy_source, "%.*s", (int)vl, v);
+        snprintf(L->agy_source, sizeof L->agy_source, "%.*s", (int)(vl < 64 ? vl : 64), v);
     } else if (pis(path, pl, "created_at") && kind == XKSM_JSON_STRING) {
         L->agy_ts = parse_iso(v, vl);
     } else if (pis(path, pl, "content") && kind == XKSM_JSON_STRING) {
         return bput(&L->agy_content, v, vl);
     } else if (pis(path, pl, "isSidechain")) {
-        L->sidechain = kind == XKSM_JSON_BOOL && v[0] == 't';
+        L->sidechain = kind == XKSM_JSON_BOOL && vl > 0 && v[0] == 't';
     } else if (pis(path, pl, "isMeta")) {
-        L->meta = kind == XKSM_JSON_BOOL && v[0] == 't';
+        L->meta = kind == XKSM_JSON_BOOL && vl > 0 && v[0] == 't';
     } else if (pis(path, pl, "timestamp") && kind == XKSM_JSON_STRING) {
         L->ts = parse_iso(v, vl);
     } else if (pis(path, pl, "sessionId") && kind == XKSM_JSON_STRING) {
-        snprintf(L->session, sizeof L->session, "%.*s", (int)vl, v);
+        snprintf(L->session, sizeof L->session, "%.*s", (int)(vl < 95 ? vl : 95), v);
     } else if (pis(path, pl, "message.content") && kind == XKSM_JSON_STRING) {
         return bput(&L->content, v, vl);
     } else if (pl > 16 && !memcmp(path, "message.content[", 16)) {
@@ -433,7 +485,7 @@ static int line_cb(void *ctx, const char *path, size_t pl, int kind, const char 
         if (!B)
             return 1;
         if (pis(r, rl, ".type") && kind == XKSM_JSON_STRING)
-            snprintf(B->type, sizeof B->type, "%.*s", (int)vl, v);
+            snprintf(B->type, sizeof B->type, "%.*s", (int)(vl < 23 ? vl : 23), v);
         else if (pis(r, rl, ".text") && kind == XKSM_JSON_STRING)
             return bput(&B->text, v, vl);
         else if (pis(r, rl, ".name") && kind == XKSM_JSON_STRING)
@@ -472,20 +524,21 @@ static void line_free(line *L)
     free(L->agy_content.p);
 }
 
-/* Strip AGY <USER_REQUEST>...</USER_REQUEST> envelope and trailing metadata blocks. */
+/* Bounded strip of AGY <USER_REQUEST>...</USER_REQUEST> envelope (never reads past s[0..n)). */
 static void strip_agy_request(const char *s, size_t n, const char **out_p, size_t *out_n)
 {
-    const char *open = "<USER_REQUEST>", *close = "</USER_REQUEST>";
+    static const char open_tag[] = "<USER_REQUEST>";
+    static const char close_tag[] = "</USER_REQUEST>";
     const char *p = s;
     size_t len = n;
-    const char *a = len >= 14 ? strstr(p, open) : NULL;
-    if (a && (size_t)(a - p) < len) {
-        a += 14;
-        size_t rem = len - (size_t)(a - p);
-        const char *b = strstr(a, close);
-        if (b && (size_t)(b - a) <= rem) {
-            p = a;
-            len = (size_t)(b - a);
+    const char *a = find_sub(p, len, open_tag, sizeof open_tag - 1);
+    if (a) {
+        const char *body = a + (sizeof open_tag - 1);
+        size_t rem = len - (size_t)(body - p);
+        const char *b = find_sub(body, rem, close_tag, sizeof close_tag - 1);
+        if (b) {
+            p = body;
+            len = (size_t)(b - body);
         }
     }
     while (len && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t'))
@@ -516,7 +569,6 @@ typedef struct ingest_stats {
     char seen[64][33]; /* hashes of dialogue texts stored in this call (ring) */
     size_t nseen;
     int compacted; /* 1 when a compaction checkpoint was seen in the transcript */
-    /* latest step / tool signal captured from newly ingested lines (for per-turn recall) */
     char last_step[1024];
     size_t last_step_n;
     char last_tool[1024];
@@ -527,17 +579,16 @@ static void capture_tail(char dst[1024], size_t *dn, const char *s, size_t n)
 {
     if (!s || !n)
         return;
-    /* Keep the tail up to 1000 bytes on a UTF-8 boundary (recent errors/output sit at end). */
     size_t max = 1000;
     const char *p = s;
     size_t len = n;
     if (len > max) {
         p = s + (len - max);
         len = max;
-        while (len && (((unsigned char)*p & 0xC0) == 0x80))
+        while (len && (((unsigned char)*p & 0xC0u) == 0x80u))
             ++p, --len;
     }
-    size_t keep = utf8_cut(p, len, max);
+    size_t keep = xksm__utf8_cut(p, len, max);
     memcpy(dst, p, keep);
     dst[keep] = 0;
     *dn = keep;
@@ -570,7 +621,7 @@ static void dialogue(const hctx *h, const char *session, const char *cwd, const 
         hex16(t, n, st->seen[st->nseen++ % 64]);
         char lk[256];
         snprintf(lk, sizeof lk, "%s:last:%s:%s", h->harness, session ? session : "", role);
-        xksm_kv_put(h->x, lk, st->seen[(st->nseen - 1) % 64], 32); /* across calls */
+        xksm_kv_put(h->x, lk, st->seen[(st->nseen - 1) % 64], 32);
     }
 }
 
@@ -584,9 +635,10 @@ static void trace(const hctx *h, const char *session, const char *cwd, const cha
     if (cap && n > cap) {
         buf b = {0};
         char note[96];
-        size_t keep = utf8_cut(t, n, cap);
+        size_t keep = xksm__utf8_cut(t, n, cap);
         int nl = snprintf(note, sizeof note, "\n[truncated: %zu of %zu bytes kept]", keep, n);
-        s = bput(&b, t, keep) && nl > 0 && bput(&b, note, (size_t)nl)
+        size_t nn = clamp_sn(nl, sizeof note);
+        s = bput(&b, t, keep) && nn > 0 && bput(&b, note, nn)
                 ? store_turn(h, 1, role, session, cwd, b.p, b.n, ts)
                 : XKSM_ENOMEM;
         free(b.p);
@@ -661,8 +713,7 @@ static void ingest_line(const hctx *h, const char *s, size_t n, const char *fall
     line_free(&L);
 }
 
-/* the complete lines of a transcript after the recorded offset (at most budget bytes, 0 =
- * all); the offset is kept per harness and transcript path in the store */
+/* the complete lines of a transcript after the recorded offset (at most budget bytes, 0 = all) */
 static void ingest_transcript(const hctx *h, const char *path, const char *session,
                               const char *cwd, size_t budget, ingest_stats *st)
 {
@@ -683,7 +734,7 @@ static void ingest_transcript(const hctx *h, const char *path, const char *sessi
         off = atoll(v);
     }
     if (off < 0 || off > (long long)sb.st_size)
-        off = 0; /* rewritten or truncated: start over (dedup absorbs repeats) */
+        off = 0;
     size_t want = (size_t)(sb.st_size - off);
     if (budget && want > budget)
         want = budget;
@@ -706,7 +757,7 @@ static void ingest_transcript(const hctx *h, const char *path, const char *sessi
         ls = le + 1;
         done = ls;
     }
-    if (!done && budget && got == budget) { /* one line longer than the budget: skip it */
+    if (!done && budget && got == budget) {
         done = got;
         st->bad_lines++;
     }
@@ -715,30 +766,39 @@ static void ingest_transcript(const hctx *h, const char *path, const char *sessi
     xksm_kv_put(h->x, key, v, strlen(v));
 }
 
-/* keep the word-vector table current: build when absent (>= 200 memories) or after 25 %
- * growth (allow_build), and embed every memory that has no vector yet */
+/* Keep the word-vector table current: skip xksm_memory_count when allow_build == 0,
+ * and use flock() on <store>.build.lock to serialize rebuilds safely across processes. */
 static void maintain(xksm *x, int allow_build)
 {
-    int64_t live = xksm_memory_count(x, NULL); /* live: other processes insert too */
-    size_t built = xksm_semantic_built_memories(x), total = live > 0 ? (size_t)live : 0;
-    int need = allow_build && ((built == 0 && total >= 200) || (built && total * 4 >= built * 5));
-    if (need) {
-        char v[32] = {0};
-        size_t vl = 0;
-        int64_t now = now_us();
-        if (xksm_kv_get(x, "build_started_us", v, sizeof v - 1, &vl) == XKSM_OK &&
-            now - atoll(v) < 120LL * 1000000)
-            need = 0; /* another process is building */
-        else {
-            snprintf(v, sizeof v, "%lld", (long long)now);
-            xksm_kv_put(x, "build_started_us", v, strlen(v));
+    if (allow_build) {
+        int64_t live = xksm_memory_count(x, NULL);
+        size_t built = xksm_semantic_built_memories(x), total = live > 0 ? (size_t)live : 0;
+        int need = (built == 0 && total >= 200) || (built && total * 4 >= built * 5);
+        if (need) {
+            int lfd = -1;
+            const char *dbf = sqlite3_db_filename(x->db, "main");
+            if (dbf && *dbf) {
+                char lpath[4200];
+                int ln = snprintf(lpath, sizeof lpath, "%s.build.lock", dbf);
+                if (ln > 0 && (size_t)ln < sizeof lpath) {
+                    lfd = open(lpath, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+                    if (lfd >= 0 && flock(lfd, LOCK_EX | LOCK_NB) != 0) {
+                        close(lfd);
+                        lfd = -1;
+                        need = 0; /* another process holds the rebuild lock */
+                    }
+                }
+            }
+            if (need) {
+                xksm_semantic_report r;
+                if (xksm_semantic_build(x, NULL, &r) != XKSM_OK)
+                    fprintf(stderr, "xksm: word-vector build: %s\n", xksm_errmsg(x));
+            }
+            if (lfd >= 0) {
+                flock(lfd, LOCK_UN);
+                close(lfd);
+            }
         }
-    }
-    if (need) {
-        xksm_semantic_report r;
-        if (xksm_semantic_build(x, NULL, &r) != XKSM_OK)
-            fprintf(stderr, "xksm: word-vector build: %s\n", xksm_errmsg(x));
-        xksm_kv_delete(x, "build_started_us");
     }
     xksm_status s = xksm_semantic_update(x, NULL);
     if (s != XKSM_OK && s != XKSM_ENOTFOUND)
@@ -746,7 +806,6 @@ static void maintain(xksm *x, int allow_build)
 }
 
 /* ---- recall formatting ------------------------------------------------------------------ */
-/* harness, session and role from xksm-turn://H/SESSION/ROLE/TIME */
 static void uri_parts(const char *uri, char *harness, size_t hc, char *sid, size_t sc, char *role,
                       size_t rc)
 {
@@ -765,7 +824,7 @@ static void uri_parts(const char *uri, char *harness, size_t hc, char *sid, size
     snprintf(role, rc, "%.*s", (int)(c ? c - b - 1 : (long)strlen(b + 1)), b + 1);
 }
 
-/* ---- per-session injected-memory tracking (prevents repeat bloat & restores on compact) - */
+/* ---- per-session injected-memory tracking ----------------------------------------------- */
 typedef struct inj_entry {
     int64_t id;
     uint64_t turn;
@@ -816,7 +875,7 @@ static void inj_record(const hctx *h, const char *sid, inj_entry e[INJ_MAX], siz
         if (!found) {
             if (n < INJ_MAX) {
                 e[n++] = (inj_entry){ids[k], turn};
-            } else { /* evict oldest turn */
+            } else {
                 size_t old = 0;
                 for (size_t i = 1; i < n; ++i)
                     if (e[i].turn < e[old].turn)
@@ -852,8 +911,6 @@ static uint64_t next_turn_seq(const hctx *h, const char *sid)
     return (uint64_t)v;
 }
 
-/* Append up to k hits as lines "[time | harness | role | session | memory id] text";
- * when shown_ids != NULL, stores the ids actually emitted (up to k). */
 static size_t format_hits_ids(xksm *x, const xksm_id *ids, size_t n, const char *exclude_session,
                               size_t k, size_t per_hit, size_t total_cap, int show_harness,
                               xksm_id *shown_ids, buf *out)
@@ -875,12 +932,12 @@ static size_t format_hits_ids(xksm *x, const xksm_id *ids, size_t n, const char 
         fmt_time(m.event_us != XKSM_TIME_NONE ? m.event_us : m.created_us, t);
         const char *body = m.text;
         size_t bl = m.text_len;
-        const char *nl = memchr(body, '\n', bl), *tag = strstr(body, " | session ");
-        if (nl && tag && tag < nl) { /* our header line: shown as the bracket instead */
+        const char *nl = memchr(body, '\n', bl), *tag = find_sub(body, bl, " | session ", 11);
+        if (nl && tag && tag < nl) {
             bl -= (size_t)(nl + 1 - body);
             body = nl + 1;
         }
-        size_t keep = utf8_cut(body, bl, per_hit);
+        size_t keep = xksm__utf8_cut(body, bl, per_hit);
         buf ln = {0};
         char head[256];
         int hl = show_harness
@@ -889,7 +946,8 @@ static size_t format_hits_ids(xksm *x, const xksm_id *ids, size_t n, const char 
                                 (long long)m.id)
                      : snprintf(head, sizeof head, "[%s | %s | session %.8s | memory %lld] ", t,
                                 role[0] ? role : "note", sid[0] ? sid : "-", (long long)m.id);
-        int ok = hl > 0 && bput(&ln, head, (size_t)hl);
+        size_t hn = clamp_sn(hl, sizeof head);
+        int ok = hn > 0 && bput(&ln, head, hn);
         for (size_t j = 0; ok && j < keep; ++j) {
             char c = body[j] == '\n' || body[j] == '\r' || body[j] == '\t' ? ' ' : body[j];
             ok = bput(&ln, &c, 1);
@@ -921,9 +979,9 @@ static size_t recall_text(xksm *x, const char *query, const char *ns, const char
 {
     xksm_hybrid_opts ho = {0};
     ho.ns = ns;
-    ho.limit = k * 3 + 8; /* room for hits of the current session, which are skipped */
+    ho.limit = k * 3 + 8;
     xksm_hybrid_result r;
-    if (xksm_semantic_recall(x, query, NULL, &ho, &r) != XKSM_OK)
+    if (xksm__semantic_recall_nosnip(x, query, NULL, &ho, &r) != XKSM_OK)
         return 0;
     xksm_id *ids = malloc(sizeof *ids * (r.count ? r.count : 1));
     size_t shown = 0;
@@ -937,9 +995,13 @@ static size_t recall_text(xksm *x, const char *query, const char *ns, const char
     return shown;
 }
 
-/* Strip noisy timestamp/delimiter lines when assembling a per-turn recall query. */
+/* Strip noisy timestamp/delimiter lines (<...>, Created At:, Completed At:) from recall queries. */
 static void append_query_clean(buf *q, const char *s, size_t n, size_t cap)
 {
+    static const char delim_open[] = "\x3c\xe2\x80\xa2\xe2\x80\xa2\xe2\x80\xa2\x3e";
+    static const char delim_close[] = "\x3c/\xe2\x80\xa2\xe2\x80\xa2\xe2\x80\xa2\x3e";
+    const size_t open_len = sizeof delim_open - 1;
+    const size_t close_len = sizeof delim_close - 1;
     if (!s || !n || q->n >= cap)
         return;
     if (q->n && q->p[q->n - 1] != ' ')
@@ -947,7 +1009,14 @@ static void append_query_clean(buf *q, const char *s, size_t n, size_t cap)
     size_t i = 0;
     int prev_sp = 1;
     while (i < n && q->n < cap) {
-        /* skip delimiter tokens "<•••>" / "</•••>" and boilerplate "Created At:" lines */
+        if (i + open_len <= n && !memcmp(s + i, delim_open, open_len)) {
+            i += open_len;
+            continue;
+        }
+        if (i + close_len <= n && !memcmp(s + i, delim_close, close_len)) {
+            i += close_len;
+            continue;
+        }
         if (i + 11 <= n && !memcmp(s + i, "Created At:", 11)) {
             while (i < n && s[i] != '\n')
                 ++i;
@@ -967,7 +1036,6 @@ static void append_query_clean(buf *q, const char *s, size_t n, size_t cap)
             ++i;
             continue;
         }
-        /* copy a full UTF-8 sequence so we never split a code point at cap */
         size_t cl = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : 4;
         if (i + cl > n)
             cl = n - i;
@@ -991,7 +1059,6 @@ static void build_turn_query(const char *prompt, size_t prompt_n, const char *to
         append_query_clean(q, pp, pn, 2048);
         return;
     }
-    /* Mid-loop agentic turn: prioritize live tool/step signal, anchored by user prompt. */
     if (tool_name && *tool_name)
         append_query_clean(q, tool_name, strlen(tool_name), 1200);
     if (tool_ctx && tool_ctx_n)
@@ -1004,8 +1071,6 @@ static void build_turn_query(const char *prompt, size_t prompt_n, const char *to
         append_query_clean(q, pp, pn, 2048);
 }
 
-/* Per-turn vocab-vector recall with same-harness isolation, session cooldown dedup, and
- * mid-loop relevance gating. */
 static size_t turn_context_block(const hctx *h, const char *query, const char *session,
                                  uint64_t turn, int is_mid_turn, size_t k_override,
                                  size_t cap_override, int track_session, buf *out)
@@ -1017,7 +1082,7 @@ static size_t turn_context_block(const hctx *h, const char *query, const char *s
                               : (is_mid_turn ? env_size("XKSM_TURN_CHARS", 2400)
                                              : env_size("XKSM_CONTEXT_CHARS", 4000));
     if (cap > 9500)
-        cap = 9500; /* stays under Claude Code's 10,000-character hook limit */
+        cap = 9500;
     if (!k || !query || !*query)
         return 0;
     uint64_t cooldown = (uint64_t)env_size("XKSM_INJECT_COOLDOWN", 8);
@@ -1030,7 +1095,7 @@ static size_t turn_context_block(const hctx *h, const char *query, const char *s
     ho.limit = k * 6 + 24;
     ho.depth = ho.limit > 50 ? ho.limit : 50;
     xksm_hybrid_result r;
-    if (xksm_semantic_recall(h->x, query, NULL, &ho, &r) != XKSM_OK)
+    if (xksm__semantic_recall_nosnip(h->x, query, NULL, &ho, &r) != XKSM_OK)
         return 0;
     int have_vec = xksm_semantic_dim(h->x) > 0;
     xksm_id *cand = malloc(sizeof *cand * (r.count ? r.count : 1));
@@ -1082,7 +1147,6 @@ static size_t context_block(const hctx *h, const char *prompt, const char *sessi
 /* ---- Claude Code, AGY and Cursor hook --------------------------------------------------- */
 typedef struct hook_in {
     buf event, session, transcript, prompt, last, cwd, cursor_ver;
-    /* AGY camelCase fields + tool context for per-turn recall */
     buf ev_camel, conv_id, tr_camel, last_user, tool_name, tool_ctx;
     long invocation_num;
     int is_agy_hint;
@@ -1134,14 +1198,13 @@ static int hook_cb(void *ctx, const char *path, size_t pl, int kind, const char 
         if (pis(path, pl, "tool_name") || pis(path, pl, "toolCall.name"))
             return bput(&h->tool_name, v, vl);
     }
-    /* Capture bounded tool input/response/error signal for mid-loop agentic turn recall. */
     if (kind != XKSM_JSON_NULL && h->tool_ctx.n < 1500 &&
         ((pl >= 10 && !memcmp(path, "tool_input", 10)) ||
          (pl >= 13 && !memcmp(path, "tool_response", 13)) ||
          (pl >= 13 && !memcmp(path, "toolCall.args", 13)) || pis(path, pl, "error"))) {
         size_t take = vl;
         if (h->tool_ctx.n + take > 1500)
-            take = utf8_cut(v, vl, 1500 - h->tool_ctx.n);
+            take = xksm__utf8_cut(v, vl, 1500 - h->tool_ctx.n);
         if (h->tool_ctx.n && !bput(&h->tool_ctx, " ", 1))
             return 0;
         return bput(&h->tool_ctx, v, take);
@@ -1149,8 +1212,6 @@ static int hook_cb(void *ctx, const char *path, size_t pl, int kind, const char 
     return 1;
 }
 
-/* store a dialogue text from hook input unless the transcript pass of this call already
- * stored it; register it so a later transcript copy is skipped */
 static void live(const hctx *h, const char *session, const char *cwd, const char *role,
                  const buf *t, const ingest_stats *st)
 {
@@ -1162,8 +1223,9 @@ static void live(const hctx *h, const char *session, const char *cwd, const char
     size_t ll = 0;
     snprintf(lk, sizeof lk, "%s:last:%s:%s", h->harness, session ? session : "", role);
     int stored = was_seen(st, hx) ||
-                 (xksm_kv_get(h->x, lk, last, 32, &ll) == XKSM_OK && ll == 32 && !memcmp(last, hx, 32));
-    if (stored) /* the transcript copy is already in the store (this or an earlier call) */
+                 (xksm_kv_get(h->x, lk, last, 32, &ll) == XKSM_OK && ll == 32 &&
+                  !memcmp(last, hx, 32));
+    if (stored)
         return;
     if (store_turn(h, 0, role, session, cwd, t->p, t->n, now_us()) == XKSM_OK) {
         char key[320];
@@ -1172,17 +1234,9 @@ static void live(const hctx *h, const char *session, const char *cwd, const char
     }
 }
 
-static double prof_t(void)
-{
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
-}
-
-/* XKSM_PROFILE=1: phase times of a hook call on stderr */
 static void prof(const char *what, double *t)
 {
-    double n = prof_t();
+    double n = xksm__now_s();
     if (getenv("XKSM_PROFILE"))
         fprintf(stderr, "xksm profile: %-10s %.4f s\n", what, n - *t);
     *t = n;
@@ -1196,7 +1250,8 @@ static void emit_claude_context(const char *event_name, const buf *ctx)
     bputs(&o, "\",\"additionalContext\":\"");
     bjson(&o, ctx->p, ctx->n);
     bputs(&o, "\"}}\n");
-    fwrite(o.p, 1, o.n, stdout);
+    if (o.p)
+        fwrite(o.p, 1, o.n, stdout);
     free(o.p);
 }
 
@@ -1210,23 +1265,159 @@ static void emit_agy_inject(const buf *ctx)
     bputs(&o, "{\"injectSteps\":[{\"systemMessage\":{\"systemMessage\":\"");
     bjson(&o, ctx->p, ctx->n);
     bputs(&o, "\"}}]}\n");
-    fwrite(o.p, 1, o.n, stdout);
+    if (o.p)
+        fwrite(o.p, 1, o.n, stdout);
     free(o.p);
+}
+
+static void hook_agy(const hctx *h, const hook_in *hi, const char *ev, const char *sid,
+                     const char *tr, const char *cwd, double *pt)
+{
+    ingest_stats st = {0};
+    if (!strcmp(ev, "PreInvocation")) {
+        if (*tr)
+            ingest_transcript(h, tr, sid, cwd, env_size("XKSM_INGEST_BUDGET", 8u << 20), &st);
+        if (st.compacted)
+            inj_clear(h, sid);
+        prof("ingest", pt);
+        const char *up = NULL;
+        size_t un = 0;
+        int prompt_changed = 0;
+        if (hi->last_user.n) {
+            strip_agy_request(hi->last_user.p, hi->last_user.n, &up, &un);
+            if (un && !plumbing(up, un)) {
+                char hx[33], pk[256], prev[33] = {0};
+                size_t pl = 0;
+                hex16(up, un, hx);
+                snprintf(pk, sizeof pk, "%s:agy_prompt:%s", h->harness, sid);
+                if (xksm_kv_get(h->x, pk, prev, 32, &pl) != XKSM_OK || pl != 32 ||
+                    memcmp(prev, hx, 32)) {
+                    prompt_changed = 1;
+                    buf ub = {(char *)up, un, un};
+                    live(h, sid, cwd, "user", &ub, &st);
+                    xksm_kv_put(h->x, pk, hx, 32);
+                }
+            }
+        }
+        prof("store", pt);
+        uint64_t turn = next_turn_seq(h, sid);
+        int is_mid_turn = (hi->invocation_num > 1) || (turn > 1 && !prompt_changed && !st.compacted);
+        buf q = {0}, ctx = {0};
+        build_turn_query(up, un, bs(&hi->tool_name), bs(&hi->tool_ctx), hi->tool_ctx.n, &st,
+                         is_mid_turn, &q);
+        size_t shown = turn_context_block(h, bs(&q), sid, turn, is_mid_turn, 0, 0, 1, &ctx);
+        prof("recall", pt);
+        maintain(h->x, 0);
+        prof("embed", pt);
+        emit_agy_inject(shown ? &ctx : NULL);
+        free(q.p);
+        free(ctx.p);
+    } else if (!strcmp(ev, "PostToolUse") || !strcmp(ev, "PostInvocation") ||
+               !strcmp(ev, "SessionStart")) {
+        if (*tr)
+            ingest_transcript(h, tr, sid, cwd, env_size("XKSM_INGEST_BUDGET", 8u << 20), &st);
+        if (st.compacted)
+            inj_clear(h, sid);
+        maintain(h->x, 0);
+        fputs("{}\n", stdout);
+    } else if (!strcmp(ev, "Stop")) {
+        if (*tr)
+            ingest_transcript(h, tr, sid, cwd, 0, &st);
+        if (st.compacted)
+            inj_clear(h, sid);
+        maintain(h->x, 1);
+        fputs("{\"decision\":\"allow\"}\n", stdout);
+    } else {
+        fputs("{}\n", stdout);
+    }
+}
+
+static void hook_claude_or_cursor(const hctx *h, const hook_in *hi, const char *ev, const char *sid,
+                                  const char *tr, const char *cwd, int is_cursor, double *pt)
+{
+    ingest_stats st = {0};
+    int prompt_ev = !strcmp(ev, "UserPromptSubmit") ||
+                    (is_cursor && !strcmp(ev, "beforeSubmitPrompt"));
+    int post_ev = !strcmp(ev, "PostToolUse") || (is_cursor && !strcmp(ev, "postToolUse"));
+    int stop_ev = !strcmp(ev, "Stop") || (is_cursor && !strcmp(ev, "stop"));
+    int end_ev = !strcmp(ev, "SessionEnd") || (is_cursor && !strcmp(ev, "sessionEnd"));
+    int compact_ev = !strcmp(ev, "PreCompact") || (is_cursor && !strcmp(ev, "preCompact"));
+
+    if (prompt_ev) {
+        if (*tr)
+            ingest_transcript(h, tr, sid, cwd, env_size("XKSM_INGEST_BUDGET", 8u << 20), &st);
+        if (st.compacted)
+            inj_clear(h, sid);
+        prof("ingest", pt);
+        uint64_t turn = next_turn_seq(h, sid);
+        if (hi->prompt.n && *sid) {
+            char pk[256];
+            size_t keep = xksm__utf8_cut(hi->prompt.p, hi->prompt.n, 800);
+            snprintf(pk, sizeof pk, "%s:cur_prompt:%s", h->harness, sid);
+            xksm_kv_put(h->x, pk, hi->prompt.p, keep);
+        }
+        buf ctx = {0};
+        size_t shown = turn_context_block(h, bs(&hi->prompt), sid, turn, 0, 0, 0, 1, &ctx);
+        prof("recall", pt);
+        live(h, sid, cwd, "user", &hi->prompt, &st);
+        prof("store", pt);
+        maintain(h->x, 0);
+        prof("embed", pt);
+        if (shown && !is_cursor)
+            emit_claude_context("UserPromptSubmit", &ctx);
+        free(ctx.p);
+    } else if (post_ev) {
+        if (*tr)
+            ingest_transcript(h, tr, sid, cwd, env_size("XKSM_INGEST_BUDGET", 8u << 20), &st);
+        if (st.compacted)
+            inj_clear(h, sid);
+        uint64_t turn = next_turn_seq(h, sid);
+        char ap[801] = {0};
+        size_t apn = 0;
+        const char *qp = bs(&hi->prompt);
+        size_t qpn = hi->prompt.n;
+        if (!qpn && *sid) {
+            char pk[256];
+            snprintf(pk, sizeof pk, "%s:cur_prompt:%s", h->harness, sid);
+            if (xksm_kv_get(h->x, pk, ap, sizeof ap - 1, &apn) == XKSM_OK && apn) {
+                if (apn >= sizeof ap)
+                    apn = sizeof ap - 1;
+                ap[apn] = 0;
+                qp = ap;
+                qpn = apn;
+            }
+        }
+        buf q = {0}, ctx = {0};
+        build_turn_query(qp, qpn, bs(&hi->tool_name), bs(&hi->tool_ctx), hi->tool_ctx.n, &st, 1,
+                         &q);
+        size_t shown = turn_context_block(h, bs(&q), sid, turn, 1, 0, 0, 1, &ctx);
+        maintain(h->x, 0);
+        if (shown && !is_cursor)
+            emit_claude_context("PostToolUse", &ctx);
+        free(q.p);
+        free(ctx.p);
+    } else if (stop_ev || end_ev || compact_ev) {
+        if (compact_ev)
+            inj_clear(h, sid);
+        if (*tr)
+            ingest_transcript(h, tr, sid, cwd, 0, &st);
+        if (stop_ev)
+            live(h, sid, cwd, "assistant", &hi->last, &st);
+        maintain(h->x, 1);
+    }
 }
 
 int xksm_cli_hook(const char *harness)
 {
     buf in = {0};
-    double pt = prof_t();
+    double pt = xksm__now_s();
     hook_in hi = {0};
     if (!read_all(stdin, &in) || xksm__json_walk(in.p, in.n, hook_cb, &hi, NULL, NULL) != 1) {
         fprintf(stderr, "xksm hook: unreadable hook input\n");
         if (harness && !strcmp(harness, "agy"))
             fputs("{}\n", stdout);
-        goto done; /* never break the session: exit 0 */
+        goto done;
     }
-    /* Non-empty cursor_version: Cursor 3.30 puts that string on every hook payload.
-     * Harness stays "cursor" so a Claude recall does not surface Cursor turns. */
     int is_cursor = hi.cursor_ver.n > 0;
     int is_agy = !is_cursor && (hi.is_agy_hint || (harness && !strcmp(harness, "agy")));
     if (is_cursor)
@@ -1253,142 +1444,12 @@ int xksm_cli_hook(const char *harness)
     const char *sid = hi.session.n ? bs(&hi.session) : bs(&hi.conv_id);
     const char *tr = hi.transcript.n ? bs(&hi.transcript) : bs(&hi.tr_camel);
     const char *cwd = bs(&hi.cwd);
-    ingest_stats st = {0};
 
-    if (is_agy) {
-        if (!strcmp(ev, "PreInvocation")) {
-            if (*tr)
-                ingest_transcript(&h, tr, sid, cwd, env_size("XKSM_INGEST_BUDGET", 8u << 20), &st);
-            if (st.compacted)
-                inj_clear(&h, sid);
-            prof("ingest", &pt);
-            /* AGY repeats lastUserInput across invocations of one user turn: store only when new */
-            const char *up = NULL;
-            size_t un = 0;
-            int prompt_changed = 0;
-            if (hi.last_user.n) {
-                strip_agy_request(hi.last_user.p, hi.last_user.n, &up, &un);
-                if (un && !plumbing(up, un)) {
-                    char hx[33], pk[256], prev[33] = {0};
-                    size_t pl = 0;
-                    hex16(up, un, hx);
-                    snprintf(pk, sizeof pk, "%s:agy_prompt:%s", h.harness, sid);
-                    if (xksm_kv_get(x, pk, prev, 32, &pl) != XKSM_OK || pl != 32 ||
-                        memcmp(prev, hx, 32)) {
-                        prompt_changed = 1;
-                        buf ub = {(char *)up, un, un};
-                        live(&h, sid, cwd, "user", &ub, &st);
-                        xksm_kv_put(x, pk, hx, 32);
-                    }
-                }
-            }
-            prof("store", &pt);
-            uint64_t turn = next_turn_seq(&h, sid);
-            int is_mid_turn = (hi.invocation_num > 1) || (turn > 1 && !prompt_changed && !st.compacted);
-            buf q = {0}, ctx = {0};
-            build_turn_query(up, un, bs(&hi.tool_name), bs(&hi.tool_ctx), hi.tool_ctx.n, &st,
-                             is_mid_turn, &q);
-            size_t shown = turn_context_block(&h, bs(&q), sid, turn, is_mid_turn, 0, 0, 1, &ctx);
-            prof("recall", &pt);
-            maintain(x, 0); /* embed newly ingested turns; rebuilds happen at Stop */
-            prof("embed", &pt);
-            emit_agy_inject(shown ? &ctx : NULL);
-            free(q.p);
-            free(ctx.p);
-        } else if (!strcmp(ev, "PostToolUse") || !strcmp(ev, "PostInvocation") ||
-                   !strcmp(ev, "SessionStart")) {
-            if (*tr)
-                ingest_transcript(&h, tr, sid, cwd, env_size("XKSM_INGEST_BUDGET", 8u << 20), &st);
-            if (st.compacted)
-                inj_clear(&h, sid);
-            maintain(x, 0);
-            fputs("{}\n", stdout);
-        } else if (!strcmp(ev, "Stop")) {
-            if (*tr)
-                ingest_transcript(&h, tr, sid, cwd, 0, &st);
-            if (st.compacted)
-                inj_clear(&h, sid);
-            maintain(x, 1);
-            fputs("{\"decision\":\"allow\"}\n", stdout);
-        } else {
-            fputs("{}\n", stdout);
-        }
-        xksm_close(x);
-        prof("close", &pt);
-        goto done;
-    }
+    if (is_agy)
+        hook_agy(&h, &hi, ev, sid, tr, cwd, &pt);
+    else
+        hook_claude_or_cursor(&h, &hi, ev, sid, tr, cwd, is_cursor, &pt);
 
-    int prompt_ev = !strcmp(ev, "UserPromptSubmit") ||
-                    (is_cursor && !strcmp(ev, "beforeSubmitPrompt"));
-    int post_ev = !strcmp(ev, "PostToolUse") || (is_cursor && !strcmp(ev, "postToolUse"));
-    int stop_ev = !strcmp(ev, "Stop") || (is_cursor && !strcmp(ev, "stop"));
-    int end_ev = !strcmp(ev, "SessionEnd") || (is_cursor && !strcmp(ev, "sessionEnd"));
-    int compact_ev = !strcmp(ev, "PreCompact") || (is_cursor && !strcmp(ev, "preCompact"));
-    if (prompt_ev) {
-        if (*tr) /* the previous turn's tool calls and results, bounded */
-            ingest_transcript(&h, tr, sid, cwd, env_size("XKSM_INGEST_BUDGET", 8u << 20), &st);
-        if (st.compacted)
-            inj_clear(&h, sid);
-        prof("ingest", &pt);
-        uint64_t turn = next_turn_seq(&h, sid);
-        if (hi.prompt.n && *sid) { /* anchor subsequent PostToolUse turn recalls */
-            char pk[256];
-            size_t keep = utf8_cut(hi.prompt.p, hi.prompt.n, 800);
-            snprintf(pk, sizeof pk, "%s:cur_prompt:%s", h.harness, sid);
-            xksm_kv_put(x, pk, hi.prompt.p, keep);
-        }
-        buf ctx = {0};
-        size_t shown = turn_context_block(&h, bs(&hi.prompt), sid, turn, 0, 0, 0, 1, &ctx);
-        prof("recall", &pt);
-        live(&h, sid, cwd, "user", &hi.prompt, &st);
-        prof("store", &pt);
-        maintain(x, 0); /* embed now; table builds happen at Stop */
-        prof("embed", &pt);
-        /* Cursor beforeSubmitPrompt accepts continue and user_message only.
-         * hookSpecificOutput is a Claude field; an empty stdout lets the prompt through. */
-        if (shown && !is_cursor)
-            emit_claude_context("UserPromptSubmit", &ctx);
-        free(ctx.p);
-    } else if (post_ev) {
-        /* during a turn: ingest tool activity, then run per-turn vocab-vector recall to
-         * surface fresh prior-session context relevant to the current agentic step */
-        if (*tr)
-            ingest_transcript(&h, tr, sid, cwd, env_size("XKSM_INGEST_BUDGET", 8u << 20), &st);
-        if (st.compacted)
-            inj_clear(&h, sid);
-        uint64_t turn = next_turn_seq(&h, sid);
-        char ap[801] = {0};
-        size_t apn = 0;
-        const char *qp = bs(&hi.prompt);
-        size_t qpn = hi.prompt.n;
-        if (!qpn && *sid) {
-            char pk[256];
-            snprintf(pk, sizeof pk, "%s:cur_prompt:%s", h.harness, sid);
-            if (xksm_kv_get(x, pk, ap, sizeof ap - 1, &apn) == XKSM_OK && apn) {
-                if (apn >= sizeof ap)
-                    apn = sizeof ap - 1;
-                ap[apn] = 0;
-                qp = ap;
-                qpn = apn;
-            }
-        }
-        buf q = {0}, ctx = {0};
-        build_turn_query(qp, qpn, bs(&hi.tool_name), bs(&hi.tool_ctx), hi.tool_ctx.n, &st, 1, &q);
-        size_t shown = turn_context_block(&h, bs(&q), sid, turn, 1, 0, 0, 1, &ctx);
-        maintain(x, 0);
-        if (shown && !is_cursor)
-            emit_claude_context("PostToolUse", &ctx);
-        free(q.p);
-        free(ctx.p);
-    } else if (stop_ev || end_ev || compact_ev) {
-        if (compact_ev)
-            inj_clear(&h, sid); /* compaction resets cooldown so next turn restores context */
-        if (*tr)
-            ingest_transcript(&h, tr, sid, cwd, 0, &st);
-        if (stop_ev) /* the transcript may lag the final message */
-            live(&h, sid, cwd, "assistant", &hi.last, &st);
-        maintain(x, 1);
-    }
     xksm_close(x);
     prof("close", &pt);
 done:
@@ -1416,6 +1477,14 @@ static const char *opt(int argc, char **argv, const char *name)
         if (!strcmp(argv[i], name))
             return argv[i + 1];
     return NULL;
+}
+
+static int has_flag(int argc, char **argv, const char *name)
+{
+    for (int i = 0; i < argc; ++i)
+        if (!strcmp(argv[i], name))
+            return 1;
+    return 0;
 }
 
 static int trace_role(const char *role)
@@ -1450,20 +1519,12 @@ int xksm_cli_turn(int argc, char **argv)
         if (!paused(&h) && in.n) {
             int64_t t = tus ? (int64_t)strtoll(tus, NULL, 10) : now_us();
             rc = store_turn(&h, trace_role(role), role, sid, cwd, in.p, in.n, t) != XKSM_OK;
-            maintain(x, !strcmp(role, "assistant")); /* end of a turn: table may rebuild */
+            maintain(x, !strcmp(role, "assistant"));
         }
     }
     xksm_close(x);
     free(in.p);
     return rc;
-}
-
-static int has_flag(int argc, char **argv, const char *name)
-{
-    for (int i = 0; i < argc; ++i)
-        if (!strcmp(argv[i], name))
-            return 1;
-    return 0;
 }
 
 int xksm_cli_context(int argc, char **argv)
@@ -1510,6 +1571,38 @@ static int ends(const char *s, const char *suf)
     return a >= b && !strcmp(s + a - b, suf);
 }
 
+/* Extract AGY conversation ID from explicit path like .../<conv_id>/.system_generated/logs/transcript.jsonl
+ * or fall back to filename stem / parent directory name. */
+static void agy_fallback_sid(const char *path, char *out, size_t cap)
+{
+    out[0] = 0;
+    const char *sg = strstr(path, "/.system_generated/");
+    if (sg && sg > path) {
+        const char *p = sg;
+        while (p > path && p[-1] != '/')
+            --p;
+        if (p < sg) {
+            snprintf(out, cap, "%.*s", (int)(sg - p), p);
+            return;
+        }
+    }
+    const char *slash = strrchr(path, '/');
+    const char *base = slash ? slash + 1 : path;
+    const char *dot = strrchr(base, '.');
+    size_t len = dot && dot > base ? (size_t)(dot - base) : strlen(base);
+    if (len > 0 && strcmp(base, "transcript.jsonl") != 0) {
+        snprintf(out, cap, "%.*s", (int)(len < cap - 1 ? len : cap - 1), base);
+        return;
+    }
+    if (slash && slash > path) {
+        const char *p = slash;
+        while (p > path && p[-1] != '/')
+            --p;
+        if (p < slash)
+            snprintf(out, cap, "%.*s", (int)(slash - p), p);
+    }
+}
+
 int xksm_cli_transcripts(int argc, char **argv)
 {
     const char *har = DEFAULT_HARNESS;
@@ -1527,8 +1620,12 @@ int xksm_cli_transcripts(int argc, char **argv)
     ingest_stats st = {0};
     size_t nf = 0;
     if (argc > first) {
-        for (int i = first; i < argc; ++i, ++nf)
-            ingest_transcript(&h, argv[i], "", NULL, 0, &st);
+        for (int i = first; i < argc; ++i, ++nf) {
+            char fsid[128] = {0};
+            if (!strcmp(h.harness, "agy"))
+                agy_fallback_sid(argv[i], fsid, sizeof fsid);
+            ingest_transcript(&h, argv[i], fsid, NULL, 0, &st);
+        }
     } else if (!strcmp(h.harness, "agy")) {
         const char *home = getenv("HOME"), *ov = getenv("XKSM_AGY_BRAIN");
         char root[4096];
@@ -1542,9 +1639,10 @@ int xksm_cli_transcripts(int argc, char **argv)
             if (e->d_name[0] == '.')
                 continue;
             char p[4700];
-            snprintf(p, sizeof p, "%s/%s/.system_generated/logs/transcript.jsonl", root, e->d_name);
+            int pn = snprintf(p, sizeof p, "%s/%s/.system_generated/logs/transcript.jsonl", root,
+                              e->d_name);
             struct stat sb;
-            if (stat(p, &sb) == 0 && S_ISREG(sb.st_mode)) {
+            if (pn > 0 && (size_t)pn < sizeof p && stat(p, &sb) == 0 && S_ISREG(sb.st_mode)) {
                 ingest_transcript(&h, p, e->d_name, NULL, 0, &st);
                 ++nf;
             }
@@ -1561,16 +1659,20 @@ int xksm_cli_transcripts(int argc, char **argv)
             if (e->d_name[0] == '.')
                 continue;
             char sub[4400];
-            snprintf(sub, sizeof sub, "%s/%s", root, e->d_name);
+            int sn = snprintf(sub, sizeof sub, "%s/%s", root, e->d_name);
+            if (sn < 0 || (size_t)sn >= sizeof sub)
+                continue;
             DIR *d2 = opendir(sub);
             struct dirent *f;
             while (d2 && (f = readdir(d2))) {
                 if (!ends(f->d_name, ".jsonl"))
                     continue;
                 char p[4700];
-                snprintf(p, sizeof p, "%s/%s", sub, f->d_name);
-                ingest_transcript(&h, p, "", NULL, 0, &st);
-                ++nf;
+                int pn = snprintf(p, sizeof p, "%s/%s", sub, f->d_name);
+                if (pn > 0 && (size_t)pn < sizeof p) {
+                    ingest_transcript(&h, p, "", NULL, 0, &st);
+                    ++nf;
+                }
             }
             if (d2)
                 closedir(d2);
@@ -1649,6 +1751,7 @@ int xksm_cli_pause(const char *harness, const char *arg)
 typedef struct rpc {
     buf method, id, name, query, text, scope, proto;
     int id_kind;
+    int has_id;
     long limit;
 } rpc;
 
@@ -1657,6 +1760,7 @@ static int rpc_cb(void *ctx, const char *path, size_t pl, int kind, const char *
     rpc *r = ctx;
     if (pis(path, pl, "id")) {
         r->id_kind = kind;
+        r->has_id = 1;
         return bput(&r->id, v, vl);
     }
     if (kind == XKSM_JSON_STRING) {
@@ -1702,8 +1806,10 @@ static void put_id(buf *o, const rpc *r)
         bputs(o, "\"");
         bjson(o, bs(&r->id), r->id.n);
         bputs(o, "\"");
-    } else {
+    } else if (r->id.n) {
         bput(o, bs(&r->id), r->id.n);
+    } else {
+        bputs(o, "null");
     }
 }
 
@@ -1723,7 +1829,7 @@ static void reply_error(const rpc *r, int code, const char *msg)
 {
     buf o = {0};
     bputs(&o, "{\"jsonrpc\":\"2.0\",\"id\":");
-    if (r && r->id.n)
+    if (r && r->has_id)
         put_id(&o, r);
     else
         bputs(&o, "null");
@@ -1742,7 +1848,7 @@ static void reply_text(const rpc *r, const char *text, size_t n, int is_error)
     bputs(&o, "{\"content\":[{\"type\":\"text\",\"text\":\"");
     bjson(&o, text, n);
     bputs(&o, is_error ? "\"}],\"isError\":true}" : "\"}],\"isError\":false}");
-    reply(r, o.p);
+    reply(r, bs(&o));
     free(o.p);
 }
 
@@ -1783,8 +1889,6 @@ static void tool_call(const hctx *h, const rpc *r)
             reply_text(r, "query is required", 17, 1);
             return;
         }
-        /* the dialogue namespace, plus the trace namespace for 'all' (two lists merged by
-         * fused order is not defined across namespaces: show dialogue first, then trace) */
         const char *nss[2] = {all_h ? NULL : h->ns, all ? h->ns_trace : NULL};
         size_t shown = 0;
         for (int q = 0; q < 2; ++q) {
@@ -1797,7 +1901,7 @@ static void tool_call(const hctx *h, const rpc *r)
                 so.ns = nss[q];
                 so.limit = limit;
                 xksm_search_result sr;
-                if (xksm_search(h->x, bs(&r->query), &so, &sr) == XKSM_OK) {
+                if (xksm__search_internal(h->x, bs(&r->query), &so, 0, &sr) == XKSM_OK) {
                     xksm_id *ids = malloc(sizeof *ids * (sr.count ? sr.count : 1));
                     if (ids) {
                         for (size_t i = 0; i < sr.count; ++i)
@@ -1821,11 +1925,11 @@ static void tool_call(const hctx *h, const rpc *r)
         int64_t t = now_us();
         xksm_status s = store_turn(h, 0, "note", "notes", NULL, bs(&r->text), r->text.n, t);
         maintain(h->x, 0);
-        char tm[40], msg[160];
+        char tm[40], msg[256];
         fmt_time(t, tm);
-        snprintf(msg, sizeof msg, s == XKSM_OK ? "stored at %s" : "not stored: %s",
-                 s == XKSM_OK ? tm : xksm_errmsg(h->x));
-        reply_text(r, msg, strlen(msg), s != XKSM_OK);
+        int mn = snprintf(msg, sizeof msg, s == XKSM_OK ? "stored at %s" : "not stored: %s",
+                          s == XKSM_OK ? tm : xksm_errmsg(h->x));
+        reply_text(r, msg, clamp_sn(mn, sizeof msg), s != XKSM_OK);
     } else if (!strcmp(name, "sessions")) {
         xksm_session_info *l = NULL;
         size_t n = 0;
@@ -1839,24 +1943,23 @@ static void tool_call(const hctx *h, const rpc *r)
                                  (long long)l[i].turns, a, b, l[i].cwd ? ", " : "",
                                  l[i].cwd ? l[i].cwd : "");
                 if (k > 0)
-                    bput(&out, ln, (size_t)k < sizeof ln ? (size_t)k : sizeof ln - 1);
+                    bput(&out, ln, clamp_sn(k, sizeof ln));
             }
         xksm_session_list_free(l, n);
         if (!out.n)
             bputs(&out, "no sessions recorded");
         reply_text(r, bs(&out), out.n, 0);
     } else if (!strcmp(name, "stats")) {
-        xksm_cache_info ci;
-        xksm_cache_stats(h->x, &ci);
-        char path[4096], msg[4600];
-        store_path(path, sizeof path);
+        char path[4096] = {0}, msg[4600];
+        if (!store_path(path, sizeof path))
+            snprintf(path, sizeof path, "(unknown)");
         int n = snprintf(msg, sizeof msg,
                          "store %s: %lld memories in total; harness %s; word-vector table built "
-                         "from %zu memories (dimension %zu); logging %s",
+                         "from %zu memories (dimension %zu); simd %s; logging %s",
                          path, (long long)xksm_memory_count(h->x, NULL), h->harness,
                          xksm_semantic_built_memories(h->x), xksm_semantic_dim(h->x),
-                         paused(h) ? "paused" : "active");
-        reply_text(r, msg, (size_t)(n > 0 ? n : 0), 0);
+                         xksm_simd_name(), paused(h) ? "paused" : "active");
+        reply_text(r, msg, clamp_sn(n, sizeof msg), 0);
     } else {
         reply_error(r, -32602, "unknown tool");
     }
@@ -1897,7 +2000,7 @@ int xksm_cli_mcp(const char *harness)
                       "\"version\":\"" VERSION_STR "\"},\"instructions\":\"Local long-term memory "
                       "of earlier turns of this agent harness. Use recall to find what was said or "
                       "done before, search for exact names or dates, remember to store a note.\"}");
-            reply(&r, o.p);
+            reply(&r, bs(&o));
             free(o.p);
         } else if (!strcmp(m, "tools/list")) {
             reply(&r, k_tools);
@@ -1905,17 +2008,15 @@ int xksm_cli_mcp(const char *harness)
             tool_call(&h, &r);
         } else if (!strcmp(m, "ping")) {
             reply(&r, "{}");
-        } else if (r.id.n) {
+        } else if (r.has_id) {
             reply_error(&r, -32601, "method not found");
-        } /* notifications have no id and get no answer */
+        }
         rpc_free(&r);
     }
     free(ln);
     xksm_close(x);
     return 0;
 }
-
-const char *xksm_cli_harness_version(void) { return VERSION_STR; }
 
 int xksm_cli_mirror(void)
 {
@@ -1937,7 +2038,6 @@ int xksm_cli_mirror(void)
     return s != XKSM_OK;
 }
 
-/* xksm verify: recompute every hash of the agent store and its session files */
 int xksm_cli_verify(void)
 {
     char root[3072];
@@ -1958,16 +2058,1690 @@ int xksm_cli_verify(void)
     printf("memories       %zu, SHA-256 of the text differs: %zu", r.memories, r.memory_bad);
     if (r.memory_bad)
         printf(" (first: memory %lld)", (long long)r.first_bad_memory);
-    printf("\nsources        %zu, SHA-256 or size of the body differs: %zu", r.sources, r.source_bad);
+    printf("\nsources        %zu, SHA-256 or size of the body differs: %zu", r.sources,
+           r.source_bad);
     if (r.source_bad)
         printf(" (first: source %lld)", (long long)r.first_bad_source);
     if (r.sources_without_body)
         printf(", %zu without a stored body", r.sources_without_body);
-    printf("\nsession files  %zu under %s, content or name differs: %zu, unreadable: %zu", r.files, root, r.file_bad, r.file_missing);
+    printf("\nsession files  %zu under %s, content or name differs: %zu, unreadable: %zu", r.files,
+           root, r.file_bad, r.file_missing);
     if (r.file_bad || r.file_missing)
-        printf(" (first: source %lld; xksm mirror rewrites them)", (long long)r.first_bad_file_source);
+        printf(" (first: source %lld; xksm mirror rewrites them)",
+               (long long)r.first_bad_file_source);
     int ok = !r.memory_bad && !r.source_bad && !r.file_bad && !r.file_missing;
-    printf("\n%s in %.3f s (every hash recomputed from the bytes)\n", ok ? "all hashes match" : "MISMATCH", r.seconds);
+    printf("\n%s in %.3f s (every hash recomputed from the bytes)\n",
+           ok ? "all hashes match" : "MISMATCH", r.seconds);
     xksm_close(x);
     return !ok;
+}
+
+/* ==== Stage 4A: subprocess, filesystem, backup, restore, export, doctor, setup ========== */
+
+/* Run argv via fork+execvp (never a shell), capturing stdout into out. Returns 1 if spawned. */
+static int run_cmd_capture(char *const argv[], const char *cwd, buf *out, int *exit_code)
+{
+    int pfd[2];
+    if (pipe(pfd) != 0)
+        return 0;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return 0;
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        close(pfd[1]);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        if (cwd && chdir(cwd) != 0)
+            _exit(127);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+    char tmp[4096];
+    ssize_t r;
+    while ((r = read(pfd[0], tmp, sizeof tmp)) > 0) {
+        if (out)
+            bput(out, tmp, (size_t)r);
+    }
+    close(pfd[0]);
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+        ;
+    if (exit_code)
+        *exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : 128;
+    return 1;
+}
+
+static int run_cmd_status(char *const argv[], const char *cwd, int quiet)
+{
+    pid_t pid = fork();
+    if (pid < 0)
+        return -1;
+    if (pid == 0) {
+        if (quiet) {
+            int devnull = open("/dev/null", O_WRONLY);
+            if (devnull >= 0) {
+                dup2(devnull, STDOUT_FILENO);
+                dup2(devnull, STDERR_FILENO);
+                close(devnull);
+            }
+        }
+        if (cwd && chdir(cwd) != 0)
+            _exit(127);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+        ;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 128;
+}
+
+static int have_bin(const char *name)
+{
+    const char *path = getenv("PATH");
+    if (!path || !*path)
+        return 0;
+    size_t nlen = strlen(name);
+    const char *p = path;
+    while (*p) {
+        const char *c = strchr(p, ':');
+        size_t dl = c ? (size_t)(c - p) : strlen(p);
+        char full[4096];
+        if (dl > 0 && dl + 1 + nlen < sizeof full) {
+            memcpy(full, p, dl);
+            full[dl] = '/';
+            memcpy(full + dl + 1, name, nlen + 1);
+            if (access(full, X_OK) == 0)
+                return 1;
+        }
+        if (!c)
+            break;
+        p = c + 1;
+    }
+    return 0;
+}
+
+static int write_exact_file(const char *path, const char *data, size_t n, mode_t mode)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    if (fd < 0)
+        return 0;
+    size_t off = 0;
+    while (off < n) {
+        ssize_t w = write(fd, data + off, n - off);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            close(fd);
+            return 0;
+        }
+        off += (size_t)w;
+    }
+    int ok = close(fd) == 0;
+    if (ok)
+        (void)chmod(path, mode);
+    return ok;
+}
+
+static int copy_file_mode(const char *src, const char *dst, mode_t mode)
+{
+    FILE *in = fopen(src, "rb");
+    if (!in)
+        return 0;
+    int fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    if (fd < 0) {
+        fclose(in);
+        return 0;
+    }
+    uint8_t tmp[65536];
+    size_t got;
+    int ok = 1;
+    while ((got = fread(tmp, 1, sizeof tmp, in)) > 0) {
+        size_t off = 0;
+        while (off < got) {
+            ssize_t w = write(fd, tmp + off, got - off);
+            if (w < 0) {
+                if (errno == EINTR)
+                    continue;
+                ok = 0;
+                break;
+            }
+            off += (size_t)w;
+        }
+        if (!ok)
+            break;
+    }
+    ok = ok && !ferror(in);
+    fclose(in);
+    ok = (close(fd) == 0) && ok;
+    if (ok)
+        (void)chmod(dst, mode);
+    return ok;
+}
+
+static void rm_tree_rf(const char *path)
+{
+    struct stat sb;
+    if (lstat(path, &sb) != 0)
+        return;
+    if (S_ISDIR(sb.st_mode)) {
+        DIR *d = opendir(path);
+        struct dirent *e;
+        while (d && (e = readdir(d))) {
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+                continue;
+            char sub[4096];
+            int n = snprintf(sub, sizeof sub, "%s/%s", path, e->d_name);
+            if (n > 0 && (size_t)n < sizeof sub)
+                rm_tree_rf(sub);
+        }
+        if (d)
+            closedir(d);
+        rmdir(path);
+    } else {
+        unlink(path);
+    }
+}
+
+static int copy_dir_recursive(const char *src, const char *dst, int skip_dotfiles)
+{
+    if (!xksm__mkdir_p(dst))
+        return 0;
+    DIR *d = opendir(src);
+    if (!d)
+        return 0;
+    struct dirent *e;
+    int ok = 1;
+    while (ok && (e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+            continue;
+        if (skip_dotfiles && e->d_name[0] == '.')
+            continue;
+        char sp[4096], dp[4096];
+        int sn = snprintf(sp, sizeof sp, "%s/%s", src, e->d_name);
+        int dn = snprintf(dp, sizeof dp, "%s/%s", dst, e->d_name);
+        if (sn < 0 || (size_t)sn >= sizeof sp || dn < 0 || (size_t)dn >= sizeof dp)
+            continue;
+        struct stat sb;
+        if (lstat(sp, &sb) != 0)
+            continue;
+        if (S_ISDIR(sb.st_mode))
+            ok = copy_dir_recursive(sp, dp, 0);
+        else if (S_ISREG(sb.st_mode))
+            ok = copy_file_mode(sp, dp, (sb.st_mode & 0100) ? 0700 : 0600);
+    }
+    closedir(d);
+    return ok;
+}
+
+static int hash_file_sha256(const char *path, uint8_t out[32])
+{
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return 0;
+    uint8_t tmp[65536];
+    xksm_sha256 c;
+    xksm__sha256_init(&c);
+    size_t n;
+    while ((n = fread(tmp, 1, sizeof tmp, f)) > 0)
+        xksm__sha256_update(&c, tmp, n);
+    int ok = !ferror(f);
+    fclose(f);
+    xksm__sha256_final(&c, out);
+    return ok;
+}
+
+typedef struct strlist {
+    char **v;
+    size_t n, cap;
+} strlist;
+
+static int strlist_push(strlist *sl, const char *s)
+{
+    if (sl->n == sl->cap) {
+        size_t nc = sl->cap ? 2 * sl->cap : 64;
+        char **nv = realloc(sl->v, nc * sizeof *nv);
+        if (!nv)
+            return 0;
+        sl->v = nv;
+        sl->cap = nc;
+    }
+    size_t l = strlen(s);
+    char *cp = malloc(l + 1);
+    if (!cp)
+        return 0;
+    memcpy(cp, s, l + 1);
+    sl->v[sl->n++] = cp;
+    return 1;
+}
+
+static void strlist_free(strlist *sl)
+{
+    for (size_t i = 0; i < sl->n; ++i)
+        free(sl->v[i]);
+    free(sl->v);
+    memset(sl, 0, sizeof *sl);
+}
+
+static int cmp_strptr(const void *a, const void *b)
+{
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static int collect_rel_files(const char *base, const char *rel, strlist *out)
+{
+    char dir[4096];
+    int dn = rel[0] ? snprintf(dir, sizeof dir, "%s/%s", base, rel)
+                    : snprintf(dir, sizeof dir, "%s", base);
+    if (dn < 0 || (size_t)dn >= sizeof dir)
+        return 0;
+    DIR *d = opendir(dir);
+    if (!d)
+        return 0;
+    struct dirent *e;
+    int ok = 1;
+    while (ok && (e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || !strcmp(e->d_name, ".git"))
+            continue;
+        if (!rel[0] && !strcmp(e->d_name, "SHA256SUMS"))
+            continue;
+        char full[4096], subrel[4096];
+        int fn = snprintf(full, sizeof full, "%s/%s", dir, e->d_name);
+        int rn = rel[0] ? snprintf(subrel, sizeof subrel, "%s/%s", rel, e->d_name)
+                        : snprintf(subrel, sizeof subrel, "%s", e->d_name);
+        if (fn < 0 || (size_t)fn >= sizeof full || rn < 0 || (size_t)rn >= sizeof subrel)
+            continue;
+        struct stat sb;
+        if (lstat(full, &sb) != 0)
+            continue;
+        if (S_ISDIR(sb.st_mode))
+            ok = collect_rel_files(base, subrel, out);
+        else if (S_ISREG(sb.st_mode))
+            ok = strlist_push(out, subrel);
+    }
+    closedir(d);
+    return ok;
+}
+
+static int write_sha256sums(const char *dir, size_t *count_out)
+{
+    strlist files = {0};
+    if (!collect_rel_files(dir, "", &files)) {
+        strlist_free(&files);
+        return 0;
+    }
+    if (files.n > 1)
+        qsort(files.v, files.n, sizeof *files.v, cmp_strptr);
+    buf b = {0};
+    int ok = 1;
+    for (size_t i = 0; ok && i < files.n; ++i) {
+        char full[4096], hex[65];
+        uint8_t sha[32];
+        int fn = snprintf(full, sizeof full, "%s/%s", dir, files.v[i]);
+        if (fn < 0 || (size_t)fn >= sizeof full || !hash_file_sha256(full, sha)) {
+            ok = 0;
+            break;
+        }
+        hex_bytes(sha, 32, hex);
+        ok = bputs(&b, hex) && bputs(&b, "  ") && bputs(&b, files.v[i]) && bputs(&b, "\n");
+    }
+    char sumpath[4096];
+    int sn = snprintf(sumpath, sizeof sumpath, "%s/SHA256SUMS", dir);
+    ok = ok && sn > 0 && (size_t)sn < sizeof sumpath &&
+         write_exact_file(sumpath, bs(&b), b.n, 0600);
+    if (count_out)
+        *count_out = files.n;
+    free(b.p);
+    strlist_free(&files);
+    return ok;
+}
+
+static int split_zstd_db(const char *db_path, const char *index_dir, size_t split_mb,
+                         size_t *parts_out)
+{
+    if (!xksm__mkdir_p(index_dir))
+        return 0;
+    char zst_path[4200];
+    int zn = snprintf(zst_path, sizeof zst_path, "%s/agents.xksm.zst", index_dir);
+    if (zn < 0 || (size_t)zn >= sizeof zst_path)
+        return 0;
+    char *const zargv[] = {"zstd", "-19", "-q", "-f", "-o", zst_path, (char *)db_path, NULL};
+    if (run_cmd_status(zargv, NULL, 1) != 0)
+        return 0;
+    FILE *in = fopen(zst_path, "rb");
+    if (!in) {
+        unlink(zst_path);
+        return 0;
+    }
+    size_t chunk_max = split_mb * 1024u * 1024u;
+    uint8_t tmp[65536];
+    size_t part = 0;
+    int ok = 1;
+    for (;;) {
+        char ppath[4300];
+        int pn = snprintf(ppath, sizeof ppath, "%s/agents.xksm.zst.part-%02zu", index_dir, part);
+        if (pn < 0 || (size_t)pn >= sizeof ppath) {
+            ok = 0;
+            break;
+        }
+        size_t got = fread(tmp, 1, sizeof tmp, in);
+        if (got == 0) {
+            if (part == 0)
+                ok = 0;
+            break;
+        }
+        int fd = open(ppath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            ok = 0;
+            break;
+        }
+        size_t written = 0;
+        while (got > 0) {
+            size_t off = 0;
+            while (off < got) {
+                ssize_t w = write(fd, tmp + off, got - off);
+                if (w < 0) {
+                    if (errno == EINTR)
+                        continue;
+                    ok = 0;
+                    break;
+                }
+                off += (size_t)w;
+            }
+            written += got;
+            if (!ok || written >= chunk_max)
+                break;
+            size_t want = chunk_max - written;
+            if (want > sizeof tmp)
+                want = sizeof tmp;
+            got = fread(tmp, 1, want, in);
+        }
+        if (close(fd) != 0)
+            ok = 0;
+        if (!ok)
+            break;
+        ++part;
+        if (feof(in))
+            break;
+    }
+    ok = ok && !ferror(in);
+    fclose(in);
+    unlink(zst_path);
+    if (parts_out)
+        *parts_out = part;
+    return ok;
+}
+
+static int reconstruct_zstd_db(const char *index_dir, const char *dst_db)
+{
+    DIR *d = opendir(index_dir);
+    if (!d)
+        return 0;
+    strlist parts = {0};
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (!strncmp(e->d_name, "agents.xksm.zst.part-", 21)) {
+            char p[4096];
+            int n = snprintf(p, sizeof p, "%s/%s", index_dir, e->d_name);
+            if (n > 0 && (size_t)n < sizeof p)
+                strlist_push(&parts, p);
+        }
+    }
+    closedir(d);
+    if (parts.n == 0) {
+        strlist_free(&parts);
+        return 0;
+    }
+    if (parts.n > 1)
+        qsort(parts.v, parts.n, sizeof *parts.v, cmp_strptr);
+    char zst_tmp[4200];
+    int zfd = xksm__open_temp(dst_db, zst_tmp, sizeof zst_tmp);
+    if (zfd < 0) {
+        strlist_free(&parts);
+        return 0;
+    }
+    int ok = 1;
+    uint8_t tmp[65536];
+    for (size_t i = 0; ok && i < parts.n; ++i) {
+        FILE *f = fopen(parts.v[i], "rb");
+        if (!f) {
+            ok = 0;
+            break;
+        }
+        size_t got;
+        while ((got = fread(tmp, 1, sizeof tmp, f)) > 0) {
+            size_t off = 0;
+            while (off < got) {
+                ssize_t w = write(zfd, tmp + off, got - off);
+                if (w < 0) {
+                    if (errno == EINTR)
+                        continue;
+                    ok = 0;
+                    break;
+                }
+                off += (size_t)w;
+            }
+            if (!ok)
+                break;
+        }
+        ok = ok && !ferror(f);
+        fclose(f);
+    }
+    ok = (close(zfd) == 0) && ok;
+    strlist_free(&parts);
+    if (ok) {
+        char *const zargv[] = {"zstd", "-dc", "-q", "-f", "-o", (char *)dst_db, zst_tmp, NULL};
+        ok = run_cmd_status(zargv, NULL, 1) == 0;
+    }
+    unlink(zst_tmp);
+    if (ok)
+        (void)chmod(dst_db, 0600);
+    return ok;
+}
+
+static int sqlite_integrity_ok(const char *db_path)
+{
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+        sqlite3_close(db);
+        return 0;
+    }
+    sqlite3_stmt *st = NULL;
+    int ok = 0;
+    if (sqlite3_prepare_v2(db, "PRAGMA integrity_check", -1, &st, NULL) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW) {
+        const char *res = (const char *)sqlite3_column_text(st, 0);
+        ok = res && !strcmp(res, "ok") && sqlite3_step(st) == SQLITE_DONE;
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    return ok;
+}
+
+static int hex_to_bytes32(const char *hex, uint8_t out[32])
+{
+    for (int i = 0; i < 32; ++i) {
+        int hi = hex[2 * i], lo = hex[2 * i + 1];
+        int a = hi >= '0' && hi <= '9'   ? hi - '0'
+                : hi >= 'a' && hi <= 'f' ? hi - 'a' + 10
+                : hi >= 'A' && hi <= 'F' ? hi - 'A' + 10
+                                         : -1;
+        int b = lo >= '0' && lo <= '9'   ? lo - '0'
+                : lo >= 'a' && lo <= 'f' ? lo - 'a' + 10
+                : lo >= 'A' && lo <= 'F' ? lo - 'A' + 10
+                                         : -1;
+        if (a < 0 || b < 0)
+            return 0;
+        out[i] = (uint8_t)((a << 4) | b);
+    }
+    return 1;
+}
+
+static int verify_backup_dir(const char *dir, int verbose)
+{
+    char sumpath[4096];
+    int sn = snprintf(sumpath, sizeof sumpath, "%s/SHA256SUMS", dir);
+    if (sn < 0 || (size_t)sn >= sizeof sumpath)
+        return 0;
+    FILE *f = fopen(sumpath, "rb");
+    if (!f) {
+        fprintf(stderr, "xksm backup --verify: missing %s\n", sumpath);
+        return 0;
+    }
+    char *ln = NULL;
+    size_t cap = 0;
+    ssize_t len;
+    size_t checked = 0, bad = 0;
+    while ((len = getline(&ln, &cap, f)) >= 0) {
+        while (len && (ln[len - 1] == '\n' || ln[len - 1] == '\r'))
+            ln[--len] = 0;
+        if (!len)
+            continue;
+        uint8_t want[32];
+        if (len < 67 || ln[64] != ' ' || ln[65] != ' ' || !hex_to_bytes32(ln, want)) {
+            fprintf(stderr, "xksm backup --verify: malformed line in SHA256SUMS\n");
+            ++bad;
+            continue;
+        }
+        const char *rel = ln + 66;
+        if (rel[0] == '/' || strstr(rel, "..")) {
+            fprintf(stderr, "xksm backup --verify: unsafe path %s\n", rel);
+            ++bad;
+            continue;
+        }
+        char full[4096];
+        int fn = snprintf(full, sizeof full, "%s/%s", dir, rel);
+        if (fn < 0 || (size_t)fn >= sizeof full || xksm_file_matches(full, want) != XKSM_OK) {
+            fprintf(stderr, "xksm backup --verify: MISMATCH %s\n", rel);
+            ++bad;
+        }
+        ++checked;
+    }
+    free(ln);
+    fclose(f);
+    if (bad || checked == 0) {
+        fprintf(stderr, "xksm backup --verify: %zu/%zu files failed SHA-256\n", bad, checked);
+        return 0;
+    }
+
+    /* Check SQLite integrity on agents.xksm or reconstructed zstd split chunks */
+    char raw_db[4096], idx_dir[4096];
+    snprintf(raw_db, sizeof raw_db, "%s/agents.xksm", dir);
+    snprintf(idx_dir, sizeof idx_dir, "%s/index", dir);
+    struct stat sb;
+    int db_ok = 0;
+    if (stat(raw_db, &sb) == 0 && S_ISREG(sb.st_mode)) {
+        db_ok = sqlite_integrity_ok(raw_db);
+    } else if (stat(idx_dir, &sb) == 0 && S_ISDIR(sb.st_mode)) {
+        char tdir[] = "/tmp/xksm-verify-XXXXXX";
+        if (mkdtemp(tdir)) {
+            (void)chmod(tdir, 0700);
+            char rec[4200];
+            snprintf(rec, sizeof rec, "%s/agents.xksm", tdir);
+            if (reconstruct_zstd_db(idx_dir, rec))
+                db_ok = sqlite_integrity_ok(rec);
+            rm_tree_rf(tdir);
+        }
+    }
+    if (!db_ok) {
+        fprintf(stderr, "xksm backup --verify: SQLite PRAGMA integrity_check failed\n");
+        return 0;
+    }
+    if (verbose)
+        printf("verified %s: %zu files SHA-256 OK, SQLite integrity_check OK\n", dir, checked);
+    return 1;
+}
+
+static int stage_backup_into(xksm *x, const char *dir, size_t split_mb, int with_gitignore,
+                             xksm_backup_report *rep_out, size_t *files_out)
+{
+    if (!xksm__mkdir_p(dir))
+        return 0;
+    (void)chmod(dir, 0700);
+    char snap[4200];
+    int sn = snprintf(snap, sizeof snap, "%s/agents.xksm", dir);
+    if (sn < 0 || (size_t)sn >= sizeof snap)
+        return 0;
+    unlink(snap);
+    xksm_backup_report rep;
+    if (xksm_backup(x, snap, &rep) != XKSM_OK) {
+        fprintf(stderr, "xksm backup: %s\n", xksm_errmsg(x));
+        return 0;
+    }
+    size_t parts = 0;
+    if (split_mb > 0) {
+        char idir[4200];
+        snprintf(idir, sizeof idir, "%s/index", dir);
+        if (!split_zstd_db(snap, idir, split_mb, &parts)) {
+            fprintf(stderr, "xksm backup: zstd split failed (is zstd installed?)\n");
+            unlink(snap);
+            return 0;
+        }
+        unlink(snap);
+    }
+
+    /* Copy readable mirrors if present */
+    char root[3072];
+    if (root_path_ex(root, sizeof root, 0)) {
+        struct stat sb;
+        if (stat(root, &sb) == 0 && S_ISDIR(sb.st_mode)) {
+            char mdir[4200];
+            snprintf(mdir, sizeof mdir, "%s/mirrors", dir);
+            (void)copy_dir_recursive(root, mdir, 1);
+        }
+    }
+
+    /* manifest.txt */
+    char utc[32], hex[65];
+    fmt_utc_compact(utc);
+    hex_bytes(rep.sha256, 32, hex);
+    int64_t nm = xksm_memory_count(x, NULL);
+    xksm_session_info *sl = NULL;
+    size_t nsess = 0;
+    (void)xksm_session_list(x, NULL, 0, &sl, &nsess);
+    xksm_session_list_free(sl, nsess);
+    char man[1024], mpath[4200];
+    int mn = snprintf(man, sizeof man,
+                      "xks-memory-backup: 1\n"
+                      "created_utc: %s\n"
+                      "xksm_version: %s\n"
+                      "schema_version: %d\n"
+                      "memories: %lld\n"
+                      "sessions: %zu\n"
+                      "db_bytes: %llu\n"
+                      "db_sha256: %s\n"
+                      "split_mb: %zu\n"
+                      "split_parts: %zu\n",
+                      utc, xksm_version(), XKSM_SCHEMA_VERSION, (long long)(nm >= 0 ? nm : 0),
+                      nsess, (unsigned long long)rep.bytes, hex, split_mb, parts);
+    snprintf(mpath, sizeof mpath, "%s/manifest.txt", dir);
+    if (mn <= 0 || !write_exact_file(mpath, man, clamp_sn(mn, sizeof man), 0600))
+        return 0;
+
+    /* restore.sh (mode 0700) */
+    static const char k_restore_sh[] =
+        "#!/bin/sh\n"
+        "set -eu\n"
+        "DIR=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\n"
+        "exec xksm restore \"$DIR\" \"$@\"\n";
+    char rpath[4200];
+    snprintf(rpath, sizeof rpath, "%s/restore.sh", dir);
+    if (!write_exact_file(rpath, k_restore_sh, sizeof k_restore_sh - 1, 0700))
+        return 0;
+
+    if (with_gitignore) {
+        static const char k_gi[] = "*.vidx-*\n*.ptgt\n*-wal\n*-shm\n*.build.lock\n";
+        char gpath[4200];
+        snprintf(gpath, sizeof gpath, "%s/.gitignore", dir);
+        if (!write_exact_file(gpath, k_gi, sizeof k_gi - 1, 0600))
+            return 0;
+    }
+
+    size_t nfiles = 0;
+    if (!write_sha256sums(dir, &nfiles))
+        return 0;
+    if (rep_out)
+        *rep_out = rep;
+    if (files_out)
+        *files_out = nfiles;
+    return 1;
+}
+
+static int valid_gh_repo(const char *repo)
+{
+    if (!repo || !*repo || strlen(repo) > 200)
+        return 0;
+    int slashes = 0;
+    const char *p = repo;
+    for (; *p; ++p) {
+        char c = *p;
+        if (c == '/') {
+            if (p == repo || p[1] == '\0')
+                return 0;
+            ++slashes;
+        } else if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                     c == '-' || c == '_' || c == '.')) {
+            return 0;
+        }
+    }
+    return slashes == 1 && !strstr(repo, "..");
+}
+
+typedef struct gh_view {
+    int has_private;
+    int is_private;
+    buf url;
+} gh_view;
+
+static int gh_view_cb(void *ctx, const char *path, size_t pl, int kind, const char *v, size_t vl)
+{
+    gh_view *g = ctx;
+    if (pis(path, pl, "isPrivate") && kind == XKSM_JSON_BOOL) {
+        g->has_private = 1;
+        g->is_private = (vl == 4 && !memcmp(v, "true", 4));
+    } else if (pis(path, pl, "url") && kind == XKSM_JSON_STRING) {
+        g->url.n = 0;
+        return bput(&g->url, v, vl);
+    }
+    return 1;
+}
+
+static int gh_check_private(const char *repo, int *exists_out, int *is_priv_out, buf *url_out)
+{
+    *exists_out = 0;
+    *is_priv_out = 0;
+    buf out = {0};
+    int code = 1;
+    char *const argv[] = {"gh", "repo", "view", (char *)repo, "--json", "isPrivate,url", NULL};
+    if (!run_cmd_capture(argv, NULL, &out, &code)) {
+        free(out.p);
+        return 0;
+    }
+    if (code != 0) {
+        free(out.p);
+        return 1; /* repo does not exist (or inaccessible) */
+    }
+    *exists_out = 1;
+    gh_view gv = {0};
+    if (out.n && xksm__json_walk(out.p, out.n, gh_view_cb, &gv, NULL, NULL) == 1 &&
+        gv.has_private) {
+        *is_priv_out = gv.is_private;
+        if (url_out && gv.url.n) {
+            url_out->n = 0;
+            bput(url_out, gv.url.p, gv.url.n);
+        }
+    }
+    free(gv.url.p);
+    free(out.p);
+    return 1;
+}
+
+static int backup_to_github(xksm *x, const char *repo_arg, size_t split_mb)
+{
+    if (!have_bin("gh")) {
+        fprintf(stderr, "xksm backup --github: gh CLI not found on PATH\n");
+        return 1;
+    }
+    if (!have_bin("git")) {
+        fprintf(stderr, "xksm backup --github: git not found on PATH\n");
+        return 1;
+    }
+    char repo[256] = {0};
+    if (repo_arg && *repo_arg) {
+        snprintf(repo, sizeof repo, "%s", repo_arg);
+    } else {
+        buf login = {0};
+        int code = 1;
+        char *const uargv[] = {"gh", "api", "user", "--jq", ".login", NULL};
+        if (!run_cmd_capture(uargv, NULL, &login, &code) || code != 0 || !login.n) {
+            fprintf(stderr, "xksm backup --github: cannot resolve GitHub login (run `gh auth login`)\n");
+            free(login.p);
+            return 1;
+        }
+        while (login.n && (login.p[login.n - 1] == '\n' || login.p[login.n - 1] == '\r' ||
+                           login.p[login.n - 1] == ' '))
+            login.p[--login.n] = 0;
+        snprintf(repo, sizeof repo, "%s/XKS-memories-backup", bs(&login));
+        free(login.p);
+    }
+    if (!valid_gh_repo(repo)) {
+        fprintf(stderr, "xksm backup --github: invalid repository name '%s' (expected OWNER/REPO)\n",
+                repo);
+        return 1;
+    }
+
+    /* FAIL-CLOSED PRIVATE REPO ENFORCEMENT BEFORE STAGING A SINGLE BYTE */
+    int exists = 0, is_priv = 0;
+    buf url = {0};
+    if (!gh_check_private(repo, &exists, &is_priv, &url)) {
+        fprintf(stderr, "xksm backup --github: failed to query gh repo view %s\n", repo);
+        free(url.p);
+        return 1;
+    }
+    if (exists && !is_priv) {
+        fprintf(stderr,
+                "xksm backup: refusing to push memories to non-private GitHub repo %s "
+                "(isPrivate must be true)\n",
+                repo);
+        free(url.p);
+        return 1;
+    }
+    if (!exists) {
+        char *const cargv[] = {"gh",
+                               "repo",
+                               "create",
+                               repo,
+                               "--private",
+                               "--description",
+                               "Private backup of local XKS-Memory store",
+                               NULL};
+        if (run_cmd_status(cargv, NULL, 1) != 0) {
+            fprintf(stderr, "xksm backup --github: failed to create private repo %s\n", repo);
+            free(url.p);
+            return 1;
+        }
+        /* Re-verify isPrivate == true immediately after creation! */
+        exists = 0;
+        is_priv = 0;
+        if (!gh_check_private(repo, &exists, &is_priv, &url) || !exists || !is_priv) {
+            fprintf(stderr,
+                    "xksm backup: refusing to push memories to non-private GitHub repo %s "
+                    "(isPrivate must be true)\n",
+                    repo);
+            free(url.p);
+            return 1;
+        }
+    }
+
+    char remote_url[512];
+    if (url.n)
+        snprintf(remote_url, sizeof remote_url, "%s", bs(&url));
+    else
+        snprintf(remote_url, sizeof remote_url, "https://github.com/%s.git", repo);
+    free(url.p);
+
+    char stage[] = "/tmp/xksm-gh-backup-XXXXXX";
+    if (!mkdtemp(stage)) {
+        fprintf(stderr, "xksm backup --github: mkdtemp failed\n");
+        return 1;
+    }
+    (void)chmod(stage, 0700);
+
+    if (split_mb == 0 || split_mb > 45)
+        split_mb = 45;
+    xksm_backup_report rep = {0};
+    size_t nfiles = 0;
+    int rc = 1;
+    if (!stage_backup_into(x, stage, split_mb, 1, &rep, &nfiles))
+        goto cleanup;
+
+    /* Initialize git repo, commit with TZ=UTC, push to verified private remote */
+    setenv("TZ", "UTC", 1);
+    {
+        char *const g_init[] = {"git", "init", "-q", "-b", "main", NULL};
+        char *const g_rem[] = {"git", "remote", "add", "origin", remote_url, NULL};
+        char *const g_fetch[] = {"git", "fetch", "-q", "origin", "main", "--depth=1", NULL};
+        char *const g_soft[] = {"git", "reset", "-q", "--soft", "origin/main", NULL};
+        char *const g_add[] = {"git", "add", "-A", NULL};
+        char msg[256];
+        int64_t nm = xksm_memory_count(x, NULL);
+        snprintf(msg, sizeof msg, "Backup XKS-Memory store (%lld memories, schema %d)",
+                 (long long)(nm >= 0 ? nm : 0), XKSM_SCHEMA_VERSION);
+        char *const g_commit[] = {"git",
+                                  "-c",
+                                  "user.name=xksm",
+                                  "-c",
+                                  "user.email=xksm@localhost",
+                                  "commit",
+                                  "-q",
+                                  "--allow-empty",
+                                  "-m",
+                                  msg,
+                                  NULL};
+        char *const g_push[] = {"git", "push", "-q", "-u", "origin", "main", NULL};
+
+        if (run_cmd_status(g_init, stage, 1) != 0 || run_cmd_status(g_rem, stage, 1) != 0) {
+            fprintf(stderr, "xksm backup --github: git init failed\n");
+            goto cleanup;
+        }
+        if (run_cmd_status(g_fetch, stage, 1) == 0)
+            (void)run_cmd_status(g_soft, stage, 1);
+        if (run_cmd_status(g_add, stage, 1) != 0 || run_cmd_status(g_commit, stage, 1) != 0) {
+            fprintf(stderr, "xksm backup --github: git commit failed\n");
+            goto cleanup;
+        }
+        if (run_cmd_status(g_push, stage, 1) != 0) {
+            fprintf(stderr, "xksm backup --github: git push to %s failed\n", repo);
+            goto cleanup;
+        }
+    }
+    printf("pushed verified private backup to %s (%llu bytes db, %zu files, %.3f s)\n", repo,
+           (unsigned long long)rep.bytes, nfiles, rep.seconds);
+    rc = 0;
+
+cleanup:
+    rm_tree_rf(stage);
+    return rc;
+}
+
+int xksm_cli_backup(int argc, char **argv)
+{
+    const char *to_dir = NULL, *verify_dir = NULL, *gh_repo = NULL;
+    int do_github = 0;
+    size_t split_mb = 0;
+
+    for (int i = 0; i < argc; ++i) {
+        if (!strcmp(argv[i], "--to") && i + 1 < argc) {
+            to_dir = argv[++i];
+        } else if (!strcmp(argv[i], "--split-mb") && i + 1 < argc) {
+            split_mb = (size_t)strtoull(argv[++i], NULL, 10);
+        } else if (!strcmp(argv[i], "--verify") && i + 1 < argc) {
+            verify_dir = argv[++i];
+        } else if (!strcmp(argv[i], "--github")) {
+            do_github = 1;
+            if (i + 1 < argc && argv[i + 1][0] != '-')
+                gh_repo = argv[++i];
+        } else {
+            fprintf(stderr,
+                    "usage: xksm backup [--to DIR] [--split-mb N] [--verify DIR] "
+                    "[--github [OWNER/REPO]]\n");
+            return 2;
+        }
+    }
+
+    if (verify_dir)
+        return verify_backup_dir(verify_dir, 1) ? 0 : 1;
+
+    xksm *x = open_store();
+    if (!x)
+        return 1;
+
+    if (do_github) {
+        int rc = backup_to_github(x, gh_repo, split_mb);
+        xksm_close(x);
+        return rc;
+    }
+
+    char dir_buf[4096];
+    if (!to_dir) {
+        char root[3072], utc[32];
+        if (!root_path(root, sizeof root)) {
+            fprintf(stderr, "xksm backup: no memory root (set XKSM_HOME or HOME)\n");
+            xksm_close(x);
+            return 1;
+        }
+        fmt_utc_compact(utc);
+        snprintf(dir_buf, sizeof dir_buf, "%s/.backups/%s", root, utc);
+        to_dir = dir_buf;
+    }
+
+    xksm_backup_report rep = {0};
+    size_t nfiles = 0;
+    int ok = stage_backup_into(x, to_dir, split_mb, 0, &rep, &nfiles);
+    xksm_close(x);
+    if (!ok)
+        return 1;
+    char hex[65];
+    hex_bytes(rep.sha256, 32, hex);
+    printf("backup %s: %llu bytes db (sha256 %.16s...), %zu files in %.3f s\n", to_dir,
+           (unsigned long long)rep.bytes, hex, nfiles, rep.seconds);
+    return 0;
+}
+
+/* ---- xksm restore ----------------------------------------------------------------------- */
+typedef struct jsonl_rec {
+    buf ns, text;
+    int category;
+    int64_t event_us;
+    double importance;
+} jsonl_rec;
+
+static int jsonl_cb(void *ctx, const char *path, size_t pl, int kind, const char *v, size_t vl)
+{
+    jsonl_rec *r = ctx;
+    if (pis(path, pl, "namespace") && kind == XKSM_JSON_STRING)
+        return bput(&r->ns, v, vl);
+    if (pis(path, pl, "text") && kind == XKSM_JSON_STRING)
+        return bput(&r->text, v, vl);
+    if (pis(path, pl, "category") && kind == XKSM_JSON_NUMBER)
+        r->category = (int)strtol(v, NULL, 10);
+    if (pis(path, pl, "event_us") && kind == XKSM_JSON_NUMBER)
+        r->event_us = (int64_t)strtoll(v, NULL, 10);
+    if (pis(path, pl, "importance") && kind == XKSM_JSON_NUMBER)
+        r->importance = strtod(v, NULL);
+    return 1;
+}
+
+static int restore_from_jsonl(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "xksm restore: cannot open %s: %s\n", path, strerror(errno));
+        return 1;
+    }
+    xksm *x = open_store();
+    if (!x) {
+        fclose(f);
+        return 1;
+    }
+    char *ln = NULL;
+    size_t cap = 0;
+    ssize_t len;
+    size_t added = 0, skipped = 0, bad = 0;
+    while ((len = getline(&ln, &cap, f)) >= 0) {
+        while (len && (ln[len - 1] == '\n' || ln[len - 1] == '\r'))
+            ln[--len] = 0;
+        if (!len)
+            continue;
+        jsonl_rec r = {0};
+        r.category = XKSM_CAT_EPISODIC;
+        if (xksm__json_walk(ln, (size_t)len, jsonl_cb, &r, NULL, NULL) != 1 || !r.text.n) {
+            ++bad;
+            free(r.ns.p);
+            free(r.text.p);
+            continue;
+        }
+        xksm_memory_in in = {0};
+        in.ns = r.ns.n ? bs(&r.ns) : "default";
+        in.category = (r.category >= 0 && r.category <= XKSM_CAT_ARCHIVAL)
+                          ? (xksm_category)r.category
+                          : XKSM_CAT_EPISODIC;
+        in.text = r.text.p;
+        in.text_len = r.text.n;
+        in.event_us = r.event_us;
+        in.importance = (r.importance >= 0.0 && r.importance <= 1.0) ? r.importance : 0.5;
+        xksm_id id = 0;
+        xksm_status s = xksm_memory_add(x, &in, &id);
+        if (s == XKSM_OK)
+            ++added;
+        else if (s == XKSM_EXISTS)
+            ++skipped;
+        else
+            ++bad;
+        free(r.ns.p);
+        free(r.text.p);
+    }
+    free(ln);
+    fclose(f);
+    xksm_close(x);
+    printf("restored from %s: %zu added, %zu skipped, %zu invalid\n", path, added, skipped, bad);
+    return bad > 0 && added == 0 && skipped == 0 ? 1 : 0;
+}
+
+int xksm_cli_restore(int argc, char **argv)
+{
+    const char *src_dir = NULL, *gh_repo = NULL, *jsonl_file = NULL;
+    int do_replace = 0, do_merge = 0;
+    for (int i = 0; i < argc; ++i) {
+        if (!strcmp(argv[i], "--replace"))
+            do_replace = 1;
+        else if (!strcmp(argv[i], "--merge"))
+            do_merge = 1;
+        else if (!strcmp(argv[i], "--github") && i + 1 < argc)
+            gh_repo = argv[++i];
+        else if (!strcmp(argv[i], "--from-jsonl") && i + 1 < argc)
+            jsonl_file = argv[++i];
+        else if (argv[i][0] != '-' && !src_dir)
+            src_dir = argv[i];
+        else {
+            fprintf(stderr,
+                    "usage: xksm restore <DIR | --github OWNER/REPO | --from-jsonl FILE> "
+                    "[--replace | --merge]\n");
+            return 2;
+        }
+    }
+    if (jsonl_file)
+        return restore_from_jsonl(jsonl_file);
+
+    if (!src_dir && !gh_repo) {
+        fprintf(stderr, "xksm restore: specify a backup directory, --github OWNER/REPO, or --from-jsonl FILE\n");
+        return 2;
+    }
+    if (do_replace && do_merge) {
+        fprintf(stderr, "xksm restore: choose either --replace or --merge, not both\n");
+        return 2;
+    }
+
+    char clone_dir[] = "/tmp/xksm-restore-gh-XXXXXX";
+    int cloned = 0;
+    if (gh_repo) {
+        if (!valid_gh_repo(gh_repo) || !have_bin("gh")) {
+            fprintf(stderr, "xksm restore --github: invalid repo or gh CLI missing\n");
+            return 1;
+        }
+        if (!mkdtemp(clone_dir))
+            return 1;
+        (void)chmod(clone_dir, 0700);
+        cloned = 1;
+        char *const argv_c[] = {"gh", "repo", "clone", (char *)gh_repo, clone_dir, NULL};
+        if (run_cmd_status(argv_c, NULL, 1) != 0) {
+            fprintf(stderr, "xksm restore --github: failed to clone %s\n", gh_repo);
+            rm_tree_rf(clone_dir);
+            return 1;
+        }
+        src_dir = clone_dir;
+    }
+
+    /* Verify SHA256SUMS if present in backup dir */
+    char sumpath[4096];
+    snprintf(sumpath, sizeof sumpath, "%s/SHA256SUMS", src_dir);
+    struct stat sb;
+    if (stat(sumpath, &sb) == 0 && !verify_backup_dir(src_dir, 0)) {
+        if (cloned)
+            rm_tree_rf(clone_dir);
+        return 1;
+    }
+
+    /* Resolve snapshot DB file (raw agents.xksm or reconstructed zstd split chunks) */
+    char rec_dir[] = "/tmp/xksm-restore-db-XXXXXX";
+    int have_rec = 0;
+    char db_src[4200], idx_dir[4200];
+    snprintf(db_src, sizeof db_src, "%s/agents.xksm", src_dir);
+    snprintf(idx_dir, sizeof idx_dir, "%s/index", src_dir);
+    if (!(stat(db_src, &sb) == 0 && S_ISREG(sb.st_mode))) {
+        if (!mkdtemp(rec_dir)) {
+            if (cloned)
+                rm_tree_rf(clone_dir);
+            return 1;
+        }
+        (void)chmod(rec_dir, 0700);
+        have_rec = 1;
+        snprintf(db_src, sizeof db_src, "%s/agents.xksm", rec_dir);
+        if (!reconstruct_zstd_db(idx_dir, db_src)) {
+            fprintf(stderr, "xksm restore: no agents.xksm or zstd split chunks in %s\n", src_dir);
+            rm_tree_rf(rec_dir);
+            if (cloned)
+                rm_tree_rf(clone_dir);
+            return 1;
+        }
+    }
+
+    int rc = 1;
+    if (do_merge) {
+        xksm *x = open_store();
+        if (x) {
+            size_t added = 0, skipped = 0;
+            xksm_status s = xksm_merge_from(x, db_src, &added, &skipped);
+            if (s == XKSM_OK) {
+                char root[3072];
+                const char *me = getenv("XKSM_MIRROR");
+                if (!(me && !strcmp(me, "0")) && root_path(root, sizeof root))
+                    (void)xksm_mirror_rebuild(x, root, NULL);
+                printf("restored (merge): %zu added, %zu skipped\n", added, skipped);
+                rc = 0;
+            } else {
+                fprintf(stderr, "xksm restore --merge: %s\n", xksm_errmsg(x));
+            }
+            xksm_close(x);
+        }
+    } else {
+        char target[4096], root[3072];
+        if (!xksm_cli_default_store(target, sizeof target, 0)) {
+            fprintf(stderr, "xksm restore: cannot resolve store path\n");
+            goto out;
+        }
+        int exists = stat(target, &sb) == 0;
+        if (exists && !do_replace) {
+            fprintf(stderr,
+                    "xksm restore: store %s already exists; pass --replace or --merge\n", target);
+            goto out;
+        }
+        const char *env_store = getenv("XKSM_STORE");
+        char utc[32];
+        fmt_utc_compact(utc);
+        if (exists) {
+            if ((!env_store || !*env_store) && root_path_ex(root, sizeof root, 0)) {
+                char idx_old[4096], idx_aside[4200];
+                snprintf(idx_old, sizeof idx_old, "%s/.index", root);
+                snprintf(idx_aside, sizeof idx_aside, "%s/.index.replaced-%s", root, utc);
+                if (rename(idx_old, idx_aside) != 0) {
+                    fprintf(stderr, "xksm restore: cannot move %s aside: %s\n", idx_old,
+                            strerror(errno));
+                    goto out;
+                }
+            } else {
+                char aside[4200];
+                snprintf(aside, sizeof aside, "%s.replaced-%s", target, utc);
+                if (rename(target, aside) != 0) {
+                    fprintf(stderr, "xksm restore: cannot move %s aside: %s\n", target,
+                            strerror(errno));
+                    goto out;
+                }
+            }
+        }
+        if (!xksm_cli_default_store(target, sizeof target, 1)) {
+            fprintf(stderr, "xksm restore: cannot create target store directory\n");
+            goto out;
+        }
+        if (!copy_file_mode(db_src, target, 0600)) {
+            fprintf(stderr, "xksm restore: failed to copy database to %s\n", target);
+            goto out;
+        }
+        xksm *x = NULL;
+        if (xksm_open(target, &x) != XKSM_OK) {
+            fprintf(stderr, "xksm restore: open restored store: %s\n", xksm_errmsg(x));
+            xksm_close(x);
+            goto out;
+        }
+        size_t written = 0;
+        int have_r = root_path(root, sizeof root);
+        if (have_r) {
+            (void)xksm_kv_put(x, "mirror:root", root, strlen(root));
+            const char *me = getenv("XKSM_MIRROR");
+            if (!(me && !strcmp(me, "0")))
+                (void)xksm_mirror_rebuild(x, root, &written);
+        }
+        xksm_verify_report vr;
+        xksm_status vs = xksm_verify(x, have_r ? root : NULL, &vr);
+        int ok = vs == XKSM_OK && !vr.memory_bad && !vr.source_bad && !vr.file_bad &&
+                 !vr.file_missing;
+        printf("restored (replace) %s: %zu memories, %zu turn files written, verify %s\n", target,
+               vr.memories, written, ok ? "OK" : "MISMATCH");
+        xksm_close(x);
+        rc = ok ? 0 : 1;
+    }
+
+out:
+    if (have_rec)
+        rm_tree_rf(rec_dir);
+    if (cloned)
+        rm_tree_rf(clone_dir);
+    return rc;
+}
+
+/* ---- xksm export ------------------------------------------------------------------------ */
+int xksm_cli_export(int argc, char **argv)
+{
+    const char *fmt = NULL, *to_path = NULL;
+    for (int i = 0; i < argc; ++i) {
+        if (!strcmp(argv[i], "--format") && i + 1 < argc)
+            fmt = argv[++i];
+        else if (!strcmp(argv[i], "--to") && i + 1 < argc)
+            to_path = argv[++i];
+        else {
+            fprintf(stderr, "usage: xksm export --format jsonl|md|tree [--to PATH]\n");
+            return 2;
+        }
+    }
+    if (!fmt || (strcmp(fmt, "jsonl") && strcmp(fmt, "md") && strcmp(fmt, "tree"))) {
+        fprintf(stderr, "usage: xksm export --format jsonl|md|tree [--to PATH]\n");
+        return 2;
+    }
+    if (!strcmp(fmt, "tree") && !to_path) {
+        fprintf(stderr, "xksm export: --format tree requires --to DIR\n");
+        return 2;
+    }
+    xksm *x = open_store();
+    if (!x)
+        return 1;
+
+    if (!strcmp(fmt, "tree")) {
+        /* Save existing mirror:root so exporting a tree never mutates active mirror root. */
+        char old_root[4096] = {0};
+        size_t orl = 0;
+        int had_root = xksm_kv_get(x, "mirror:root", old_root, sizeof old_root - 1, &orl) == XKSM_OK;
+        size_t written = 0;
+        xksm_status s = xksm_mirror_rebuild(x, to_path, &written);
+        if (had_root)
+            (void)xksm_kv_put(x, "mirror:root", old_root, orl);
+        xksm_close(x);
+        if (s != XKSM_OK) {
+            fprintf(stderr, "xksm export tree failed\n");
+            return 1;
+        }
+        printf("exported %zu turn files to %s\n", written, to_path);
+        return 0;
+    }
+
+    FILE *out = stdout;
+    if (to_path) {
+        int fd = open(to_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd < 0 || !(out = fdopen(fd, "wb"))) {
+            if (fd >= 0)
+                close(fd);
+            fprintf(stderr, "xksm export: cannot open %s: %s\n", to_path, strerror(errno));
+            xksm_close(x);
+            return 1;
+        }
+    }
+
+    xksm_id *ids = NULL;
+    size_t n = 0;
+    int rc = 0;
+    if (xksm_memory_ids(x, NULL, 0, 0, &ids, &n) != XKSM_OK) {
+        fprintf(stderr, "xksm export: %s\n", xksm_errmsg(x));
+        rc = 1;
+    }
+    int is_jsonl = !strcmp(fmt, "jsonl");
+    for (size_t i = 0; !rc && i < n; ++i) {
+        xksm_memory m;
+        if (xksm_memory_get(x, ids[i], &m) != XKSM_OK)
+            continue;
+        if (is_jsonl) {
+            buf ln = {0};
+            char hex[65], head[256];
+            hex_bytes(m.checksum, 32, hex);
+            snprintf(head, sizeof head, "{\"id\":%lld,\"namespace\":\"", (long long)m.id);
+            bputs(&ln, head);
+            bjson(&ln, m.ns ? m.ns : "default", strlen(m.ns ? m.ns : "default"));
+            snprintf(head, sizeof head,
+                     "\",\"category\":%d,\"created_us\":%lld,\"event_us\":%lld,"
+                     "\"importance\":%.6g,\"checksum\":\"%s\",\"text\":\"",
+                     (int)m.category, (long long)m.created_us,
+                     (long long)(m.event_us == XKSM_TIME_NONE ? 0 : m.event_us), m.importance, hex);
+            bputs(&ln, head);
+            bjson(&ln, m.text, m.text_len);
+            bputs(&ln, "\"}\n");
+            fwrite(bs(&ln), 1, ln.n, out);
+            free(ln.p);
+        } else {
+            char tm[40];
+            fmt_time(m.event_us != XKSM_TIME_NONE ? m.event_us : m.created_us, tm);
+            fprintf(out, "## Memory %lld (%s | %s)\n\n%s\n\n", (long long)m.id,
+                    m.ns ? m.ns : "default", tm, m.text);
+        }
+        xksm_memory_free(&m);
+    }
+    free(ids);
+    if (to_path)
+        fclose(out);
+    xksm_close(x);
+    return rc;
+}
+
+/* ---- xksm doctor ------------------------------------------------------------------------ */
+int xksm_cli_doctor(void)
+{
+    int fails = 0, warns = 0;
+    printf("XKS-Memory doctor (v%s, schema %d, simd %s)\n", xksm_version(), XKSM_SCHEMA_VERSION,
+           xksm_simd_name());
+    if (have_bin("xksm"))
+        printf("[PASS] binary: xksm on PATH (simd=%s)\n", xksm_simd_name());
+    else {
+        printf("[WARN] binary: xksm not found on PATH (fix: add ~/.local/bin to PATH)\n");
+        ++warns;
+    }
+
+    char root[3072], store[4096];
+    int have_root = root_path_ex(root, sizeof root, 0);
+    int have_store = xksm_cli_default_store(store, sizeof store, 0);
+    struct stat sb;
+    if (have_root && stat(root, &sb) == 0 && S_ISDIR(sb.st_mode)) {
+        unsigned mode = (unsigned)(sb.st_mode & 0777);
+        if (mode == 0700)
+            printf("[PASS] memory root: %s (mode 0700)\n", root);
+        else {
+            printf("[WARN] memory root: %s has mode %04o (fix: chmod 700 %s)\n", root, mode, root);
+            ++warns;
+        }
+    } else {
+        printf("[WARN] memory root: %s does not exist yet (fix: run `xksm init`)\n",
+               have_root ? root : "(unset)");
+        ++warns;
+    }
+
+    if (have_store && stat(store, &sb) == 0 && S_ISREG(sb.st_mode)) {
+        unsigned mode = (unsigned)(sb.st_mode & 0777);
+        if (mode == 0600)
+            printf("[PASS] store file: %s (mode 0600, %lld bytes)\n", store, (long long)sb.st_size);
+        else {
+            printf("[WARN] store file: %s has mode %04o (fix: chmod 600 %s)\n", store, mode, store);
+            ++warns;
+        }
+        xksm *x = NULL;
+        if (xksm_open(store, &x) != XKSM_OK) {
+            printf("[FAIL] store open: %s\n", xksm_errmsg(x));
+            ++fails;
+            xksm_close(x);
+        } else {
+            xksm_verify_report vr;
+            if (xksm_verify(x, have_root ? root : NULL, &vr) != XKSM_OK) {
+                printf("[FAIL] verify: %s\n", xksm_errmsg(x));
+                ++fails;
+            } else if (vr.memory_bad || vr.source_bad || vr.file_bad || vr.file_missing) {
+                printf("[FAIL] verify: bad memories=%zu sources=%zu files=%zu missing=%zu "
+                       "(fix: run `xksm mirror` for file mismatches)\n",
+                       vr.memory_bad, vr.source_bad, vr.file_bad, vr.file_missing);
+                ++fails;
+            } else {
+                printf("[PASS] verify: %zu memories, %zu sources, %zu files OK (%.3f s)\n",
+                       vr.memories, vr.sources, vr.files, vr.seconds);
+            }
+
+            int64_t active = xksm_memory_count(x, NULL);
+            size_t built = xksm_semantic_built_memories(x);
+            size_t dim = xksm_semantic_dim(x);
+            xksm_ns_count *nc = NULL;
+            size_t nnc = 0;
+            int64_t emb = 0;
+            if (xksm_ns_counts(x, NULL, &nc, &nnc) == XKSM_OK) {
+                for (size_t i = 0; i < nnc; ++i)
+                    emb += nc[i].embedded;
+                xksm_ns_counts_free(nc, nnc);
+            }
+            if (dim > 0)
+                printf("[PASS] semantic model: dim=%zu, built=%zu, embedded=%lld/%lld\n", dim, built,
+                       (long long)emb, (long long)(active >= 0 ? active : 0));
+            else if (active >= 200) {
+                printf("[WARN] semantic model: not built yet for %lld memories (fix: run `xksm semantic`)\n",
+                       (long long)active);
+                ++warns;
+            } else {
+                printf("[PASS] semantic model: awaiting >=200 memories (currently %lld)\n",
+                       (long long)(active >= 0 ? active : 0));
+            }
+
+            char ppath[4096] = {0};
+            if (xksm_semantic_port_path(x, ppath, sizeof ppath) > 0) {
+                xksm_port *p = xksm__port_open(ppath);
+                if (p) {
+                    printf("[PASS] semantic port: %s (%zu keys, dim %zu)\n", ppath,
+                           xksm__port_size(p), xksm__port_dim(p));
+                    xksm__port_close(p);
+                } else {
+                    printf("[FAIL] semantic port: recorded path unreadable: %s "
+                           "(fix: run `xksm port <file>`)\n",
+                           ppath);
+                    ++fails;
+                }
+            } else {
+                printf("[PASS] semantic port: none recorded (optional)\n");
+            }
+            xksm_close(x);
+        }
+    } else {
+        printf("[WARN] store file: %s not found (fix: run `xksm init`)\n",
+               have_store ? store : "(unset)");
+        ++warns;
+    }
+
+    /* Check installed harness integrations */
+    const char *home = getenv("HOME");
+    if (home && *home) {
+        char p[4096];
+        snprintf(p, sizeof p, "%s/.gemini/config/plugins/xks-memory/plugin.json", home);
+        if (stat(p, &sb) == 0)
+            printf("[PASS] harness agy: plugin installed (%s)\n", p);
+        else
+            printf("[WARN] harness agy: not installed (fix: run `xksm setup agy`)\n");
+
+        snprintf(p, sizeof p, "%s/.claude/plugins/installed_plugins.json", home);
+        if (stat(p, &sb) == 0)
+            printf("[PASS] harness claude-code: plugins registry present\n");
+        else
+            printf("[WARN] harness claude-code: not registered (fix: run `xksm setup claude`)\n");
+
+        snprintf(p, sizeof p, "%s/.omp/agent/extensions/xks-memory.ts", home);
+        if (stat(p, &sb) == 0)
+            printf("[PASS] harness omp: extension installed (%s)\n", p);
+        else
+            printf("[WARN] harness omp: not installed (fix: run `xksm setup omp`)\n");
+
+        snprintf(p, sizeof p, "%s/.cursor/hooks.json", home);
+        if (stat(p, &sb) == 0)
+            printf("[PASS] harness cursor: hooks config present (%s)\n", p);
+        else
+            printf("[WARN] harness cursor: not installed (fix: run `xksm setup cursor`)\n");
+    }
+
+    printf("doctor summary: %d failed, %d warnings\n", fails, warns);
+    return fails ? 1 : 0;
+}
+
+/* ---- xksm setup ------------------------------------------------------------------------- */
+static int find_share_dir(char *out, size_t cap)
+{
+    const char *e = getenv("XKSM_SHARE");
+    struct stat sb;
+    if (e && *e && stat(e, &sb) == 0 && S_ISDIR(sb.st_mode)) {
+        snprintf(out, cap, "%s", e);
+        return 1;
+    }
+    char exe[4096];
+    ssize_t el = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (el > 0) {
+        exe[el] = 0;
+        char *slash = strrchr(exe, '/');
+        if (slash) {
+            *slash = 0;
+            int n = snprintf(out, cap, "%s/../share/xks-memory", exe);
+            if (n > 0 && (size_t)n < cap && stat(out, &sb) == 0 && S_ISDIR(sb.st_mode))
+                return 1;
+        }
+    }
+    const char *home = getenv("HOME");
+    if (home && *home) {
+        int n = snprintf(out, cap, "%s/.local/share/xks-memory", home);
+        if (n > 0 && (size_t)n < cap && stat(out, &sb) == 0 && S_ISDIR(sb.st_mode))
+            return 1;
+    }
+    if (stat("/usr/local/share/xks-memory", &sb) == 0 && S_ISDIR(sb.st_mode)) {
+        snprintf(out, cap, "/usr/local/share/xks-memory");
+        return 1;
+    }
+    return 0;
+}
+
+/* Non-clobbering JSON merge of "xks-memory" server entry into mcp.json (preserves siblings). */
+static int merge_omp_mcp_json(const char *dst_path)
+{
+    static const char k_entry[] =
+        "\"xks-memory\":{\"command\":\"xksm\",\"args\":[\"mcp\",\"--harness\",\"omp\"]}";
+    buf cur = {0};
+    FILE *f = fopen(dst_path, "rb");
+    if (f) {
+        (void)read_all(f, &cur);
+        fclose(f);
+    }
+    if (!cur.n) {
+        buf out = {0};
+        bputs(&out, "{\n  \"mcpServers\": {\n    ");
+        bputs(&out, k_entry);
+        bputs(&out, "\n  }\n}\n");
+        int ok = write_exact_file(dst_path, bs(&out), out.n, 0600);
+        free(out.p);
+        free(cur.p);
+        return ok;
+    }
+    if (strstr(cur.p, "\"xks-memory\"")) {
+        free(cur.p);
+        return 1; /* already present; leave user edits untouched */
+    }
+    const char *ms = strstr(cur.p, "\"mcpServers\"");
+    if (ms && ms >= cur.p) {
+        const char *brace = strchr(ms, '{');
+        if (brace && brace >= cur.p) {
+            size_t pos = (size_t)(brace - cur.p) + 1;
+            if (pos > cur.n)
+                pos = cur.n;
+            const char *q = brace + 1;
+            while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r')
+                ++q;
+            int has_other = (*q != '}' && *q != '\0');
+            buf out = {0};
+            bput(&out, cur.p, pos);
+            bputs(&out, "\n    ");
+            bputs(&out, k_entry);
+            if (has_other)
+                bputs(&out, ",");
+            bputs(&out, cur.p + pos);
+            int ok = write_exact_file(dst_path, bs(&out), out.n, 0600);
+            free(out.p);
+            free(cur.p);
+            return ok;
+        }
+    }
+    /* JSON object without mcpServers key: insert before closing '}' */
+    const char *last = strrchr(cur.p, '}');
+    if (last && last >= cur.p) {
+        size_t pos = (size_t)(last - cur.p);
+        if (pos > cur.n)
+            pos = cur.n;
+        size_t trim = pos;
+        while (trim > 0 && (cur.p[trim - 1] == ' ' || cur.p[trim - 1] == '\t' ||
+                            cur.p[trim - 1] == '\n' || cur.p[trim - 1] == '\r'))
+            --trim;
+        int has_keys = trim > 0 && cur.p[trim - 1] != '{';
+        buf out = {0};
+        bput(&out, cur.p, trim);
+        if (has_keys)
+            bputs(&out, ",");
+        bputs(&out, "\n  \"mcpServers\": {\n    ");
+        bputs(&out, k_entry);
+        bputs(&out, "\n  }\n}\n");
+        int ok = write_exact_file(dst_path, bs(&out), out.n, 0600);
+        free(out.p);
+        free(cur.p);
+        return ok;
+    }
+    free(cur.p);
+    return 0;
+}
+
+int xksm_cli_setup(int argc, char **argv)
+{
+    const char *target = argc >= 1 ? argv[0] : "all";
+    int do_claude = !strcmp(target, "all") || !strcmp(target, "claude") ||
+                    !strcmp(target, "claude-code");
+    int do_agy = !strcmp(target, "all") || !strcmp(target, "agy");
+    int do_omp = !strcmp(target, "all") || !strcmp(target, "omp");
+    int do_cursor = !strcmp(target, "all") || !strcmp(target, "cursor");
+    if (!do_claude && !do_agy && !do_omp && !do_cursor) {
+        fprintf(stderr, "usage: xksm setup [claude|agy|omp|cursor|all]\n");
+        return 2;
+    }
+
+    const char *home = getenv("HOME");
+    if (!home || !*home) {
+        fprintf(stderr, "xksm setup: HOME is not set\n");
+        return 1;
+    }
+    char share[4096];
+    if (!find_share_dir(share, sizeof share)) {
+        fprintf(stderr, "xksm setup: cannot find share/xks-memory (set XKSM_SHARE)\n");
+        return 1;
+    }
+
+    int rc = 0;
+    struct stat sb;
+    if (do_claude) {
+        char src[4200];
+        snprintf(src, sizeof src, "%s/claude-code", share);
+        if (stat(src, &sb) == 0 && have_bin("claude")) {
+            char *const a1[] = {"claude", "plugin", "marketplace", "add", src, NULL};
+            char *const a2[] = {"claude", "plugin", "marketplace", "update", "xks-memory", NULL};
+            char *const a3[] = {"claude", "plugin", "install", "xks-memory@xks-memory", NULL};
+            char *const a4[] = {"claude", "plugin", "update", "xks-memory@xks-memory", NULL};
+            if (run_cmd_status(a1, NULL, 1) != 0)
+                (void)run_cmd_status(a2, NULL, 1);
+            if (run_cmd_status(a3, NULL, 1) != 0)
+                (void)run_cmd_status(a4, NULL, 1);
+            printf("setup claude: registered from %s\n", src);
+        } else {
+            printf("setup claude: skipped (claude CLI or %s not present)\n", src);
+        }
+    }
+    if (do_agy) {
+        char src[4200], dst[4200], hook[4300];
+        snprintf(src, sizeof src, "%s/agy", share);
+        snprintf(dst, sizeof dst, "%s/.gemini/config/plugins/xks-memory", home);
+        if (stat(src, &sb) == 0 && S_ISDIR(sb.st_mode)) {
+            rm_tree_rf(dst);
+            if (!copy_dir_recursive(src, dst, 0)) {
+                fprintf(stderr, "setup agy: copy failed\n");
+                rc = 1;
+            } else {
+                snprintf(hook, sizeof hook, "%s/scripts/xksm-agy-hook", dst);
+                (void)chmod(hook, 0700);
+                printf("setup agy: installed to %s\n", dst);
+            }
+        } else {
+            printf("setup agy: skipped (%s not found)\n", src);
+        }
+    }
+    if (do_omp) {
+        char src_ext[4200], dst_dir[4200], dst_ext[4300], dst_mcp[4300];
+        snprintf(src_ext, sizeof src_ext, "%s/omp/xks-memory.ts", share);
+        snprintf(dst_dir, sizeof dst_dir, "%s/.omp/agent/extensions", home);
+        snprintf(dst_ext, sizeof dst_ext, "%s/xks-memory.ts", dst_dir);
+        snprintf(dst_mcp, sizeof dst_mcp, "%s/.omp/agent/mcp.json", home);
+        if (stat(src_ext, &sb) == 0) {
+            if (!xksm__mkdir_p(dst_dir) || !copy_file_mode(src_ext, dst_ext, 0600) ||
+                !merge_omp_mcp_json(dst_mcp)) {
+                fprintf(stderr, "setup omp: failed to install extension or merge mcp.json\n");
+                rc = 1;
+            } else {
+                printf("setup omp: installed %s and merged %s\n", dst_ext, dst_mcp);
+            }
+        } else {
+            printf("setup omp: skipped (%s not found)\n", src_ext);
+        }
+    }
+    if (do_cursor) {
+        char src_dir[4200], src_hooks[4300], dst_dir[4200], dst_hooks[4300];
+        snprintf(src_dir, sizeof src_dir, "%s/cursor", share);
+        snprintf(src_hooks, sizeof src_hooks, "%s/hooks.json", src_dir);
+        snprintf(dst_dir, sizeof dst_dir, "%s/.cursor", home);
+        snprintf(dst_hooks, sizeof dst_hooks, "%s/hooks.json", dst_dir);
+        if (stat(src_hooks, &sb) == 0) {
+            if (!xksm__mkdir_p(dst_dir) || !copy_file_mode(src_hooks, dst_hooks, 0600)) {
+                fprintf(stderr, "setup cursor: failed to install %s\n", dst_hooks);
+                rc = 1;
+            } else {
+                printf("setup cursor: installed %s\n", dst_hooks);
+            }
+        } else {
+            printf("setup cursor: skipped (%s not found)\n", src_hooks);
+        }
+    }
+    return rc;
 }

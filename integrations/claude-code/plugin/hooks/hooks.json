@@ -25,7 +25,7 @@
     "PreCompact": [
       {
         "hooks": [
-          { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/xksm-hook", "async": true, "timeout": 300 }
+          { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/xksm-hook", "timeout": 15 }
         ]
       }
     ],

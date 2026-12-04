@@ -30,8 +30,8 @@ xksm_status xksm_kv_get(xksm *x, const char *key, void *value, size_t cap, size_
     int step = sqlite3_step(st);
     xksm_status rc = XKSM_ENOTFOUND;
     if (step == SQLITE_ROW) {
-        size_t n = (size_t)sqlite3_column_bytes(st, 0);
         const void *b = sqlite3_column_blob(st, 0);
+        size_t n = (size_t)sqlite3_column_bytes(st, 0);
         if (cap)
             memcpy(value, b ? b : "", n < cap ? n : cap);
         if (len)
@@ -86,7 +86,8 @@ xksm_status xksm_source_info(xksm *x, xksm_id source, char *uri, size_t cap, int
         return xksm__fail(x, XKSM_EIO, "source %lld: %s", (long long)source, sqlite3_errmsg(x->db));
     }
     xksm_status rc = XKSM_ENOTFOUND;
-    if (sqlite3_step(st) == SQLITE_ROW) {
+    int step = sqlite3_step(st);
+    if (step == SQLITE_ROW) {
         const char *u = (const char *)sqlite3_column_text(st, 0);
         if (cap) {
             size_t n = u ? strlen(u) : 0;
@@ -98,6 +99,8 @@ xksm_status xksm_source_info(xksm *x, xksm_id source, char *uri, size_t cap, int
         if (imported_us)
             *imported_us = sqlite3_column_int64(st, 1);
         rc = XKSM_OK;
+    } else if (step != SQLITE_DONE) {
+        rc = xksm__fail(x, XKSM_EIO, "source %lld: %s", (long long)source, sqlite3_errmsg(x->db));
     }
     sqlite3_finalize(st);
     return rc;

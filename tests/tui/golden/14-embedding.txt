@@ -1,10 +1,10 @@
 ┌ XKS-Memory  [all harnesses]  12 memories  live, last change ##:##:## +1  fixture.xksm ───────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ 1 Sessions | 2 Search | 3 Memories | 4 Embedding | 5 Store |                                                                                                                                         │
+│ 1 Sessions | 2 Search | 3 Memories | 4 Embedding | 5 Store | 6 Backup                                                                                                                                │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ┌ Embedding ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
 │Word-vector table  not built yet (the hooks build it at 200 memories; b builds it now)                                                                                                                │
 │  store now holds 12 memories (+0.0 % since the build; the hooks rebuild at +25 %)                                                                                                                    │
-│  count-based: PPMI over word co-occurrence, randomized SVD on the CPU (AVX2/FMA, 4-core pool); no neural model                                                                                       │
+│  count-based: PPMI over word co-occurrence, randomized SVD on host CPU (avx2+fma, 4-core pool); no neural model                                                                                      │
 │Port  none recorded (recall works without expansion; p sets one)                                                                                                                                      │
 │  static word vectors made once offline by an embedding model; used to relate query words to store words                                                                                              │
 │Recall  hybrid: BM25 on the typed query (own thread) + RRF with the lattice vector scan over the port-expanded query                                                                                  │

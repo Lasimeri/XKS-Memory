@@ -1,0 +1,12 @@
+#!/bin/sh
+# xksm-agy-mcp: AGY MCP server launcher for XKS-Memory.
+# Search order: $XKSM_BIN, stamped install prefix, ~/.local/bin/xksm, PATH.
+# Ensures AGY MCP works even when ~/.local/bin or a custom --prefix is not on PATH.
+STAMPED_XKSM_BIN=""
+for c in "${XKSM_BIN-}" "${STAMPED_XKSM_BIN-}" "$HOME/.local/bin/xksm" "$(command -v xksm 2>/dev/null)"; do
+    if [ -n "$c" ] && [ -x "$c" ]; then
+        exec "$c" "$@"
+    fi
+done
+echo "XKS-Memory: xksm binary not found (set XKSM_BIN or install to ~/.local/bin)" >&2
+exit 1

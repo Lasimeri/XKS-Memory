@@ -52,12 +52,20 @@ static int ocl_init(ocl *o, size_t l, char *device, size_t device_len)
     }
     if (!dev)
         return 0;
-    if (device && device_len)
-        clGetDeviceInfo(dev, CL_DEVICE_NAME, device_len, device, NULL);
+    if (device && device_len) {
+        device[0] = 0;
+        if (clGetDeviceInfo(dev, CL_DEVICE_NAME, device_len, device, NULL) != CL_SUCCESS)
+            device[0] = 0;
+        device[device_len - 1] = 0;
+    }
     size_t maxwg = 0;
-    clGetDeviceInfo(dev, CL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof maxwg, &maxwg, NULL);
+    cl_ulong local_mem = 0;
+    if (clGetDeviceInfo(dev, CL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof maxwg, &maxwg, NULL) != CL_SUCCESS ||
+        clGetDeviceInfo(dev, CL_DEVICE_LOCAL_MEM_SIZE, sizeof local_mem, &local_mem, NULL) != CL_SUCCESS)
+        return 0;
     o->ls = (l + 31) / 32 * 32;
-    if (o->ls > maxwg)
+    if (maxwg < 256 || o->ls > maxwg ||
+        local_mem < (cl_ulong)o->ls * (sizeof(cl_uint) + sizeof(cl_float)))
         return 0;
     cl_int err;
     o->ctx = clCreateContext(NULL, 1, &dev, NULL, NULL, &err);
@@ -72,12 +80,8 @@ static int ocl_init(ocl *o, size_t l, char *device, size_t device_len)
         return 0;
     char opts[64];
     snprintf(opts, sizeof opts, "-cl-std=CL1.2 -DLS=%zu", o->ls);
-    if (clBuildProgram(o->prog, 1, &dev, opts, NULL, NULL) != CL_SUCCESS) {
-        char log[4096] = {0};
-        clGetProgramBuildInfo(o->prog, dev, CL_PROGRAM_BUILD_LOG, sizeof log - 1, log, NULL);
-        fprintf(stderr, "xksm opencl build failed:\n%s\n", log);
+    if (clBuildProgram(o->prog, 1, &dev, opts, NULL, NULL) != CL_SUCCESS)
         return 0;
-    }
     o->spmm = clCreateKernel(o->prog, "spmm_csr", &err);
     if (err == CL_SUCCESS)
         o->gram = clCreateKernel(o->prog, "gram_partial", &err);
@@ -107,7 +111,9 @@ static cl_mem scratch(ocl *o, size_t n, int *ok)
 
 static int dcsr_upload(ocl *o, const xksm_csr *a, dcsr *d)
 {
-    int ok = a->nnz < UINT32_MAX;
+    if (a->nnz >= UINT32_MAX)
+        return 0;
+    int ok = 1;
     uint32_t *rp = malloc(sizeof *rp * ((size_t)a->rows + 1));
     if (!rp)
         return 0;
@@ -157,9 +163,13 @@ static int gram(ocl *o, cl_mem y, cl_uint m, cl_uint l, cl_mem part, float *hpar
                             NULL) != CL_SUCCESS)
         return 0;
     memset(g, 0, sizeof(double) * l * l);
-    for (cl_uint c = 0; c < nch; ++c) /* partials summed in double */
-        for (size_t i = 0; i < (size_t)l * l; ++i)
-            g[i] += hpart[(size_t)c * l * l + i];
+    for (cl_uint c = 0; c < nch; ++c) /* upper triangle summed in double, then mirrored */
+        for (size_t i = 0; i < (size_t)l; ++i)
+            for (size_t j = i; j < (size_t)l; ++j)
+                g[i * l + j] += hpart[((size_t)c * l + i) * l + j];
+    for (size_t i = 0; i < (size_t)l; ++i)
+        for (size_t j = 0; j < i; ++j)
+            g[i * l + j] = g[j * l + i];
     return 1;
 }
 

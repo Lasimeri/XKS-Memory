@@ -1,5 +1,7 @@
-/* sparse.c: CSR construction, transpose and sparse x dense multiply. */
+/* sparse.c: CSR construction, transpose, and multi-tier SIMD nnz-balanced SpMM. */
 #include "sparse.h"
+
+#include "../vector/kernels.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -123,11 +125,37 @@ typedef struct spmm_job {
     size_t l;
 } spmm_job;
 
-static void spmm_slice(void *p, unsigned w, unsigned n)
+/* Binary search on rowptr[0..rows] for nnz-balanced partitioning across workers. */
+static uint32_t row_for_nnz(const uint64_t *rowptr, uint32_t rows, uint64_t target)
+{
+    uint32_t lo = 0, hi = rows;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (rowptr[mid] < target)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+static void slice_bounds(const xksm_csr *a, unsigned w, unsigned n, uint32_t *lo_out,
+                         uint32_t *hi_out)
+{
+    if (n <= 1 || a->nnz == 0) {
+        *lo_out = (uint32_t)((uint64_t)a->rows * w / n);
+        *hi_out = (uint32_t)((uint64_t)a->rows * (w + 1) / n);
+        return;
+    }
+    *lo_out = w == 0 ? 0u : row_for_nnz(a->rowptr, a->rows, a->nnz * w / n);
+    *hi_out = w + 1 == n ? a->rows : row_for_nnz(a->rowptr, a->rows, a->nnz * (w + 1) / n);
+}
+
+static void spmm_slice_scalar(void *p, unsigned w, unsigned n)
 {
     spmm_job *j = p;
-    uint32_t lo = (uint32_t)((uint64_t)j->a->rows * w / n);
-    uint32_t hi = (uint32_t)((uint64_t)j->a->rows * (w + 1) / n);
+    uint32_t lo, hi;
+    slice_bounds(j->a, w, n, &lo, &hi);
     size_t l = j->l;
     for (uint32_t r = lo; r < hi; ++r) {
         float *yr = j->y + (size_t)r * l;
@@ -135,17 +163,86 @@ static void spmm_slice(void *p, unsigned w, unsigned n)
         for (uint64_t i = j->a->rowptr[r]; i < j->a->rowptr[r + 1]; ++i) {
             float v = j->a->val[i];
             const float *xr = j->x + (size_t)j->a->col[i] * l;
-            for (size_t c = 0; c < l; ++c) /* contiguous: the compiler vectorizes this */
+            for (size_t c = 0; c < l; ++c)
                 yr[c] += v * xr[c];
         }
     }
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define XKSM_SPMM_SIMD 1
+
+__attribute__((target("ssse3,sse3"))) static void spmm_slice_sse3(void *p, unsigned w, unsigned n)
+{
+    spmm_job *j = p;
+    uint32_t lo, hi;
+    slice_bounds(j->a, w, n, &lo, &hi);
+    size_t l = j->l;
+    for (uint32_t r = lo; r < hi; ++r) {
+        float *yr = j->y + (size_t)r * l;
+        memset(yr, 0, sizeof(float) * l);
+        for (uint64_t i = j->a->rowptr[r]; i < j->a->rowptr[r + 1]; ++i) {
+            float v = j->a->val[i];
+            __m128 vv = _mm_set1_ps(v);
+            const float *xr = j->x + (size_t)j->a->col[i] * l;
+            size_t c = 0;
+            for (; c + 16 <= l; c += 16) {
+                _mm_storeu_ps(yr + c, _mm_add_ps(_mm_loadu_ps(yr + c), _mm_mul_ps(vv, _mm_loadu_ps(xr + c))));
+                _mm_storeu_ps(yr + c + 4, _mm_add_ps(_mm_loadu_ps(yr + c + 4), _mm_mul_ps(vv, _mm_loadu_ps(xr + c + 4))));
+                _mm_storeu_ps(yr + c + 8, _mm_add_ps(_mm_loadu_ps(yr + c + 8), _mm_mul_ps(vv, _mm_loadu_ps(xr + c + 8))));
+                _mm_storeu_ps(yr + c + 12, _mm_add_ps(_mm_loadu_ps(yr + c + 12), _mm_mul_ps(vv, _mm_loadu_ps(xr + c + 12))));
+            }
+            for (; c + 4 <= l; c += 4)
+                _mm_storeu_ps(yr + c, _mm_add_ps(_mm_loadu_ps(yr + c), _mm_mul_ps(vv, _mm_loadu_ps(xr + c))));
+            for (; c < l; ++c)
+                yr[c] += v * xr[c];
+        }
+    }
+}
+
+__attribute__((target("avx2,fma"))) static void spmm_slice_avx2(void *p, unsigned w, unsigned n)
+{
+    spmm_job *j = p;
+    uint32_t lo, hi;
+    slice_bounds(j->a, w, n, &lo, &hi);
+    size_t l = j->l;
+    for (uint32_t r = lo; r < hi; ++r) {
+        float *yr = j->y + (size_t)r * l;
+        memset(yr, 0, sizeof(float) * l);
+        for (uint64_t i = j->a->rowptr[r]; i < j->a->rowptr[r + 1]; ++i) {
+            float v = j->a->val[i];
+            __m256 vv = _mm256_set1_ps(v);
+            const float *xr = j->x + (size_t)j->a->col[i] * l;
+            size_t c = 0;
+            for (; c + 32 <= l; c += 32) {
+                _mm256_storeu_ps(yr + c, _mm256_fmadd_ps(vv, _mm256_loadu_ps(xr + c), _mm256_loadu_ps(yr + c)));
+                _mm256_storeu_ps(yr + c + 8, _mm256_fmadd_ps(vv, _mm256_loadu_ps(xr + c + 8), _mm256_loadu_ps(yr + c + 8)));
+                _mm256_storeu_ps(yr + c + 16, _mm256_fmadd_ps(vv, _mm256_loadu_ps(xr + c + 16), _mm256_loadu_ps(yr + c + 16)));
+                _mm256_storeu_ps(yr + c + 24, _mm256_fmadd_ps(vv, _mm256_loadu_ps(xr + c + 24), _mm256_loadu_ps(yr + c + 24)));
+            }
+            for (; c + 8 <= l; c += 8)
+                _mm256_storeu_ps(yr + c, _mm256_fmadd_ps(vv, _mm256_loadu_ps(xr + c), _mm256_loadu_ps(yr + c)));
+            for (; c < l; ++c)
+                yr[c] += v * xr[c];
+        }
+    }
+}
+#endif
+
 void xksm__spmm(xksm_pool *pool, const xksm_csr *a, const float *x, float *y, size_t l)
 {
     spmm_job j = {a, x, y, l};
+    xksm_task fn = spmm_slice_scalar;
+#ifdef XKSM_SPMM_SIMD
+    int t = xksm__simd_tier();
+    if (t == XKSM_SIMD_AVX2)
+        fn = spmm_slice_avx2;
+    else if (t == XKSM_SIMD_SSSE3)
+        fn = spmm_slice_sse3;
+#endif
     if (pool)
-        xksm__pool_run(pool, spmm_slice, &j);
+        xksm__pool_run(pool, fn, &j);
     else
-        spmm_slice(&j, 0, 1);
+        fn(&j, 0, 1);
 }

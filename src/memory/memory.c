@@ -5,8 +5,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define XKSM_MAX_TEXT ((size_t)16 << 20) /* 16 MiB per memory; larger input is chunked */
-
 /* RFC 3629 UTF-8: no overlong forms, no surrogates, nothing above U+10FFFF. */
 int xksm__utf8_valid(const uint8_t *s, size_t n)
 {
@@ -303,8 +301,9 @@ xksm_status xksm_memory_get(xksm *x, xksm_id id, xksm_memory *m)
     m->importance = sqlite3_column_double(st, 7);
     m->pinned = sqlite3_column_int(st, 8);
     m->source_id = sqlite3_column_int64(st, 9);
-    if (sqlite3_column_bytes(st, 10) == 32)
-        memcpy(m->checksum, sqlite3_column_blob(st, 10), 32);
+    const void *chk = sqlite3_column_blob(st, 10);
+    if (chk && sqlite3_column_bytes(st, 10) == 32)
+        memcpy(m->checksum, chk, 32);
     release(st);
     if (!m->ns || !m->text) {
         xksm_memory_free(m);

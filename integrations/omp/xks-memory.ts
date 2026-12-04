@@ -41,9 +41,10 @@ import { basename } from "node:path";
 const HARNESS = "omp";
 const HOOK_TIMEOUT_MS = 20000;
 const TOOL_SIGNAL_LIMIT = 1500;
+const STAMPED_XKSM_BIN = "";
 
 function xksmBinary(): string | null {
-  const candidates = [process.env.XKSM_BIN, `${homedir()}/.local/bin/xksm`];
+  const candidates = [process.env.XKSM_BIN, STAMPED_XKSM_BIN, `${homedir()}/.local/bin/xksm`];
   for (const c of candidates) if (c && existsSync(c)) return c;
   const which = spawnSync("sh", ["-c", "command -v xksm"], { encoding: "utf8" });
   const p = which.stdout?.trim();

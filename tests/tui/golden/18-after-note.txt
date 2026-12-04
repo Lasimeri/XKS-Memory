@@ -1,11 +1,11 @@
 ┌ XKS-Memory  [all harnesses]  13 memories  live, last change ##:##:## +1  fixture.xksm ───────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ 1 Sessions | 2 Search | 3 Memories | 4 Embedding | 5 Store |                                                                                                                                         │
+│ 1 Sessions | 2 Search | 3 Memories | 4 Embedding | 5 Store | 6 Backup                                                                                                                                │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ┌ Store ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
 │store fixture.xksm   session files root                                                                                                                                                               │
-│library 0.3.0, schema 4, file 0.1 MB                                                                                                                                                                  │
+│library 0.4.0, schema 4, SIMD avx2+fma, file 0.1 MB                                                                                                                                                   │
 │13 memories now, 4 sessions in view                                                                                                                                                                   │
-│RAM cache of this process: 25 % of records, capacity 3, resident 3, 0.0 MB, hits 22, misses 64                                                                                                        │
+│RAM cache of this process: 25 % of records, capacity 3, resident 3, 0.0 MB, hits 18, misses 52                                                                                                        │
 │everything stays on this machine; store file mode 600: private to this user                                                                                                                           │
 │integrity ##:##:##: 12 memories, 12 sources, 12 session files: every SHA-256 matches in # s                                                                                                           │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
@@ -46,7 +46,7 @@
 │                                                                                                                                                                                                      │
 │                                                                                                                                                                                                      │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
-note stored as memory 13 in notes; not embedded yet (no semantic model built)
+note stored as memory 13 in notes; not embedded yet (no word-vector table built yet (build it first))
 Up Down harness  P pause or resume logging  V verify every hash  ? help
 --- styles
 0: 0+1=9,0 1+87=9,0,b 88+112=9,0
@@ -97,5 +97,5 @@ Up Down harness  P pause or resume logging  V verify every hash  ? help
 45: 0+1=9,0 199+1=9,0
 46: 0+1=9,0 199+1=9,0
 47: 0+200=9,0
-48: 0+77=4,0
+48: 0+101=4,0
 49: 0+71=9,0

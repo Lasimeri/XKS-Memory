@@ -117,9 +117,9 @@ int main(int argc, char **argv)
     CHECK(xksm_search(x, "ctest AND NOT", &raw, &r) == XKSM_EINVAL);
     CHECK(r.count == 0 && r.hits == NULL);
 
-    /* hostile input in quoted modes: operators and quotes are plain text */
+    /* hostile input in quoted modes: operators, quotes, and punctuation-only '*' terms */
     const char *hostile[] = {"NEAR(a b) \" - OR AND (", "\"", "ctest\" OR \"3090", "*", "-ctest",
-                             "{text}: ctest", "a\"\"b"};
+                             "{text}: ctest", "a\"\"b", "---*", "***", "!!!*", "---* ctest"};
     int errors = 0;
     for (size_t i = 0; i < sizeof hostile / sizeof *hostile; ++i) {
         xksm_search_opts any = {NULL, 0, XKSM_MATCH_ANY, 10};
@@ -129,6 +129,9 @@ int main(int argc, char **argv)
             xksm_search_free(&r);
     }
     CHECK(errors == 0);
+    /* punctuation-only prefix term skipped, valid term still matches */
+    n = run(x, "---* *** ctest", XKSM_MATCH_ANY, NULL, 0, ids, NULL);
+    CHECK(n == 2 && has(ids, n, b) && has(ids, n, d));
     /* the injected OR inside one term stays inside quotes: no extra matches */
     n = run(x, "ctest\" OR \"3090", XKSM_MATCH_ALL, NULL, 0, ids, NULL);
     CHECK(n == 0);

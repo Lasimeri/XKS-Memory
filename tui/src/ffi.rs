@@ -5,7 +5,16 @@ use std::os::raw::{c_char, c_int};
 
 pub type xksm_status = c_int;
 pub const XKSM_OK: xksm_status = 0;
-pub const XKSM_ENOTFOUND: xksm_status = 2;
+pub const XKSM_EINVAL: xksm_status = 1;
+pub const XKSM_ENOMEM: xksm_status = 2;
+pub const XKSM_EIO: xksm_status = 3;
+pub const XKSM_ESCHEMA: xksm_status = 4;
+pub const XKSM_ENOTFOUND: xksm_status = 5;
+pub const XKSM_EXISTS: xksm_status = 6;
+pub const XKSM_ECORRUPT: xksm_status = 7;
+
+pub const XKSM_CAT_SEMANTIC: c_int = 2;
+pub const XKSM_CAT_PROJECT: c_int = 4;
 
 #[repr(C)]
 pub struct xksm {
@@ -159,12 +168,8 @@ pub struct xksm_import_result {
     pub duplicates: usize,
 }
 
-pub const XKSM_EXISTS: xksm_status = 6;
-pub const XKSM_ECORRUPT: xksm_status = 7;
-pub const XKSM_CAT_SEMANTIC: c_int = 2;
-pub const XKSM_CAT_PROJECT: c_int = 4;
-
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct xksm_verify_report {
     pub memories: usize,
     pub memory_bad: usize,
@@ -180,44 +185,160 @@ pub struct xksm_verify_report {
     pub seconds: f64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct xksm_backup_report {
+    pub bytes: u64,
+    pub sha256: [u8; 32],
+    pub seconds: f64,
+}
+
 extern "C" {
     pub fn xksm_open(path: *const c_char, out: *mut *mut xksm) -> xksm_status;
     pub fn xksm_close(db: *mut xksm);
     pub fn xksm_errmsg(db: *const xksm) -> *const c_char;
-    pub fn xksm_schema_version(db: *mut xksm) -> c_int;
+    pub fn xksm_schema_version(db: *const xksm) -> c_int;
     pub fn xksm_version() -> *const c_char;
+    pub fn xksm_simd_name() -> *const c_char;
     pub fn xksm_memory_get(db: *mut xksm, id: i64, out: *mut xksm_memory) -> xksm_status;
     pub fn xksm_memory_free(m: *mut xksm_memory);
     pub fn xksm_memory_delete(db: *mut xksm, id: i64) -> xksm_status;
-    pub fn xksm_source_info(db: *mut xksm, source: i64, uri: *mut c_char, cap: usize, imported_us: *mut i64) -> xksm_status;
-    pub fn xksm_search(db: *mut xksm, query: *const c_char, opts: *const xksm_search_opts, out: *mut xksm_search_result) -> xksm_status;
+    pub fn xksm_source_info(
+        db: *mut xksm,
+        source: i64,
+        uri: *mut c_char,
+        cap: usize,
+        imported_us: *mut i64,
+    ) -> xksm_status;
+    pub fn xksm_search(
+        db: *mut xksm,
+        query: *const c_char,
+        opts: *const xksm_search_opts,
+        out: *mut xksm_search_result,
+    ) -> xksm_status;
     pub fn xksm_search_free(r: *mut xksm_search_result);
-    pub fn xksm_semantic_recall(db: *mut xksm, text: *const c_char, xo: *const u8, ho: *const xksm_hybrid_opts, out: *mut xksm_hybrid_result) -> xksm_status;
+    pub fn xksm_semantic_recall(
+        db: *mut xksm,
+        text: *const c_char,
+        xo: *const u8,
+        ho: *const xksm_hybrid_opts,
+        out: *mut xksm_hybrid_result,
+    ) -> xksm_status;
     pub fn xksm_hybrid_free(r: *mut xksm_hybrid_result);
-    pub fn xksm_semantic_build(db: *mut xksm, opts: *const u8, rep: *mut xksm_semantic_report) -> xksm_status;
+    pub fn xksm_semantic_build(
+        db: *mut xksm,
+        opts: *const u8,
+        rep: *mut xksm_semantic_report,
+    ) -> xksm_status;
     pub fn xksm_semantic_update(db: *mut xksm, embedded: *mut usize) -> xksm_status;
     pub fn xksm_semantic_built_memories(db: *mut xksm) -> usize;
     pub fn xksm_semantic_dim(db: *mut xksm) -> usize;
     pub fn xksm_semantic_port_set(db: *mut xksm, path: *const c_char) -> xksm_status;
     pub fn xksm_semantic_port_path(db: *mut xksm, buf: *mut c_char, cap: usize) -> usize;
     pub fn xksm_cache_stats(db: *const xksm, out: *mut xksm_cache_info);
-    pub fn xksm_session_list(db: *mut xksm, harness: *const c_char, limit: usize, out: *mut *mut xksm_session_info, count: *mut usize) -> xksm_status;
+    pub fn xksm_session_list(
+        db: *mut xksm,
+        harness: *const c_char,
+        limit: usize,
+        out: *mut *mut xksm_session_info,
+        count: *mut usize,
+    ) -> xksm_status;
     pub fn xksm_session_list_free(list: *mut xksm_session_info, count: usize);
-    pub fn xksm_session_forget(db: *mut xksm, harness: *const c_char, id: *const c_char, deleted: *mut usize) -> xksm_status;
-    pub fn xksm_session_memories(db: *mut xksm, harness: *const c_char, id: *const c_char, ids: *mut *mut i64, count: *mut usize) -> xksm_status;
-    pub fn xksm_ns_counts(db: *mut xksm, model: *const c_char, out: *mut *mut xksm_ns_count, count: *mut usize) -> xksm_status;
+    pub fn xksm_session_forget(
+        db: *mut xksm,
+        harness: *const c_char,
+        id: *const c_char,
+        deleted: *mut usize,
+    ) -> xksm_status;
+    pub fn xksm_session_memories(
+        db: *mut xksm,
+        harness: *const c_char,
+        id: *const c_char,
+        ids: *mut *mut i64,
+        count: *mut usize,
+    ) -> xksm_status;
+    pub fn xksm_ns_counts(
+        db: *mut xksm,
+        model: *const c_char,
+        out: *mut *mut xksm_ns_count,
+        count: *mut usize,
+    ) -> xksm_status;
     pub fn xksm_ns_counts_free(list: *mut xksm_ns_count, count: usize);
-    pub fn xksm_kv_get(db: *mut xksm, key: *const c_char, value: *mut u8, cap: usize, len: *mut usize) -> xksm_status;
-    pub fn xksm_kv_put(db: *mut xksm, key: *const c_char, value: *const u8, len: usize) -> xksm_status;
-    pub fn xksm_memory_add(db: *mut xksm, input: *const xksm_memory_in, id_out: *mut i64) -> xksm_status;
-    pub fn xksm_import_file(db: *mut xksm, path: *const c_char, opts: *const xksm_import_opts, result: *mut xksm_import_result) -> xksm_status;
+    pub fn xksm_kv_get(
+        db: *mut xksm,
+        key: *const c_char,
+        value: *mut u8,
+        cap: usize,
+        len: *mut usize,
+    ) -> xksm_status;
+    pub fn xksm_kv_put(
+        db: *mut xksm,
+        key: *const c_char,
+        value: *const u8,
+        len: usize,
+    ) -> xksm_status;
+    pub fn xksm_memory_add(
+        db: *mut xksm,
+        input: *const xksm_memory_in,
+        id_out: *mut i64,
+    ) -> xksm_status;
+    pub fn xksm_import_file(
+        db: *mut xksm,
+        path: *const c_char,
+        opts: *const xksm_import_opts,
+        result: *mut xksm_import_result,
+    ) -> xksm_status;
     pub fn xksm_memory_count(db: *mut xksm, ns: *const c_char) -> i64;
     pub fn xksm_mirror_prune(db: *mut xksm, source: i64) -> xksm_status;
     pub fn xksm_change_counter(db: *mut xksm) -> i64;
     pub fn xksm_sha256_digest(data: *const u8, n: usize, out: *mut u8);
-    pub fn xksm_source_sha256(db: *mut xksm, source: i64, out: *mut u8, bytes: *mut i64) -> xksm_status;
+    pub fn xksm_source_sha256(
+        db: *mut xksm,
+        source: i64,
+        out: *mut u8,
+        bytes: *mut i64,
+    ) -> xksm_status;
     pub fn xksm_file_matches(path: *const c_char, sha: *const u8) -> xksm_status;
-    pub fn xksm_verify(db: *mut xksm, root: *const c_char, out: *mut xksm_verify_report) -> xksm_status;
-    pub fn xksm_memory_ids(db: *mut xksm, ns: *const c_char, offset: usize, limit: usize, ids: *mut *mut i64, count: *mut usize) -> xksm_status;
+    pub fn xksm_verify(
+        db: *mut xksm,
+        root: *const c_char,
+        out: *mut xksm_verify_report,
+    ) -> xksm_status;
+    pub fn xksm_backup(
+        db: *mut xksm,
+        dest_path: *const c_char,
+        report: *mut xksm_backup_report,
+    ) -> xksm_status;
+    pub fn xksm_merge_from(
+        db: *mut xksm,
+        src_path: *const c_char,
+        added: *mut usize,
+        skipped: *mut usize,
+    ) -> xksm_status;
+    pub fn xksm_memory_ids(
+        db: *mut xksm,
+        ns: *const c_char,
+        offset: usize,
+        limit: usize,
+        ids: *mut *mut i64,
+        count: *mut usize,
+    ) -> xksm_status;
     pub fn free(p: *mut std::ffi::c_void);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_codes_match_header() {
+        assert_eq!(XKSM_OK, 0);
+        assert_eq!(XKSM_EINVAL, 1);
+        assert_eq!(XKSM_ENOMEM, 2);
+        assert_eq!(XKSM_EIO, 3);
+        assert_eq!(XKSM_ESCHEMA, 4);
+        assert_eq!(XKSM_ENOTFOUND, 5);
+        assert_eq!(XKSM_EXISTS, 6);
+        assert_eq!(XKSM_ECORRUPT, 7);
+    }
 }

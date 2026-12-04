@@ -488,6 +488,21 @@ int main(int argc, char **argv)
         CHECK(xksm_kv_get(x, "semantic:embedded_upto", v, sizeof v - 1, &vl) == XKSM_OK);
         v[vl] = 0;
         CHECK(atoll(v) == id);
+
+        /* Cold single-query point-lookup embed MUST be bit-identical to warm in-RAM embed */
+        float q_warm[16], q_cold[16];
+        const char *qtxt = "t1w03 t1w07 t1w03 t0w01";
+        CHECK(xksm_semantic_embed(x, qtxt, strlen(qtxt), q_warm, 16) == XKSM_OK);
+        xksm *x_cold = NULL;
+        CHECK(xksm_open(P, &x_cold) == XKSM_OK);
+        CHECK(xksm_semantic_dim(x_cold) == 16);
+        CHECK(xksm_semantic_embed(x_cold, qtxt, strlen(qtxt), q_cold, 16) == XKSM_OK);
+        CHECK(!memcmp(q_warm, q_cold, sizeof q_warm));
+        /* Cross-process rebuild invalidation: rebuild on x, verify x_cold sees new model */
+        so.dim = 12;
+        CHECK(xksm_semantic_build(x, &so, &rep) == XKSM_OK);
+        CHECK(xksm_semantic_dim(x_cold) == 12);
+        xksm_close(x_cold);
     }
     xksm_close(x);
     remove_db(P);

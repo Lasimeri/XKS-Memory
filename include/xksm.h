@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 #define XKSM_VERSION_MAJOR 0
-#define XKSM_VERSION_MINOR 3
+#define XKSM_VERSION_MINOR 4
 #define XKSM_VERSION_PATCH 0
 
 /* Schema version written to PRAGMA user_version by the newest migration. */
@@ -51,8 +51,12 @@ typedef enum xksm_state {
     /* Deleted memories are removed, not stored with a state. */
 } xksm_state;
 
-/* Library version string, e.g. "0.2.0". */
+/* Library version string, e.g. "0.4.0". */
 const char *xksm_version(void);
+
+/* Active host-CPU SIMD kernel tier selected at runtime via CPUID:
+ * "avx2+fma", "ssse3+sse3", or "scalar". */
+const char *xksm_simd_name(void);
 
 /* Open or create a store at path and migrate it to XKSM_SCHEMA_VERSION.
  * On error *out is still set when allocation succeeded, so xksm_errmsg can be read;
@@ -284,6 +288,22 @@ typedef struct xksm_verify_report {
  * sources, and the session files under root (NULL = the root recorded by the mirror, none
  * when nothing was mirrored). XKSM_OK means the check ran; the counts say what it found. */
 xksm_status xksm_verify(xksm *db, const char *root, xksm_verify_report *out);
+
+/* ---- live-safe backup & merge ------------------------------------------------------------ */
+typedef struct xksm_backup_report {
+    uint64_t bytes;        /* bytes written to the snapshot database */
+    uint8_t sha256[32];    /* SHA-256 of the snapshot database */
+    double seconds;
+} xksm_backup_report;
+
+/* Write a live-safe, atomic, WAL-free snapshot of db to dest_path (via VACUUM INTO,
+ * with sqlite3_backup fallback). dest_path must not already exist; created mode 0600. */
+xksm_status xksm_backup(xksm *db, const char *dest_path, xksm_backup_report *report);
+
+/* Merge active memories (and their sources, sessions, and vectors when compatible) from
+ * src_path into db, deduplicating by (namespace, sha256). Idempotent: running twice adds
+ * 0 memories on the second pass. added/skipped may be NULL. */
+xksm_status xksm_merge_from(xksm *db, const char *src_path, size_t *added, size_t *skipped);
 
 /* Active memory ids of a namespace (NULL = all), newest first (event time, else creation),
  * limit (0 = all) from offset; free with free(). */

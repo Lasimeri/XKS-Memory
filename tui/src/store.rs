@@ -46,6 +46,7 @@ pub struct NsCount {
     pub embedded: i64,
 }
 
+#[derive(Clone)]
 pub struct BuildReport {
     pub memories: usize,
     pub embedded: usize,
@@ -53,6 +54,13 @@ pub struct BuildReport {
     pub nnz: u64,
     pub t_svd: f64,
     pub t_total: f64,
+}
+
+#[derive(Clone)]
+pub struct BackupReport {
+    pub bytes: u64,
+    pub sha256: [u8; 32],
+    pub seconds: f64,
 }
 
 pub struct CacheInfo {
@@ -112,6 +120,10 @@ impl Store {
 
     pub fn version() -> String {
         cstr(unsafe { xksm_version() })
+    }
+
+    pub fn simd_name() -> String {
+        cstr(unsafe { xksm_simd_name() })
     }
 
     pub fn schema(&self) -> i32 {
@@ -216,7 +228,13 @@ impl Store {
         let v = (0..r.count)
             .map(|i| {
                 let h = unsafe { &*r.hits.add(i) };
-                Hit { id: h.id, score: h.score, lexical_rank: h.lexical_rank, vector_rank: h.vector_rank, vector_score: h.vector_score }
+                Hit {
+                    id: h.id,
+                    score: h.score,
+                    lexical_rank: h.lexical_rank,
+                    vector_rank: h.vector_rank,
+                    vector_score: h.vector_score,
+                }
             })
             .collect();
         unsafe { xksm_hybrid_free(&mut r) };
@@ -226,13 +244,24 @@ impl Store {
     pub fn words(&self, q: &str, ns: Option<&str>, limit: usize) -> Result<Vec<Hit>, String> {
         let cq = c(q);
         let cns = ns.map(c);
-        let so = xksm_search_opts { ns: cns.as_ref().map_or(ptr::null(), |x| x.as_ptr()), categories: 0, match_: 0, limit };
+        let so = xksm_search_opts {
+            ns: cns.as_ref().map_or(ptr::null(), |x| x.as_ptr()),
+            categories: 0,
+            match_: 0,
+            limit,
+        };
         let mut r = xksm_search_result { hits: ptr::null_mut(), count: 0 };
         self.check(unsafe { xksm_search(self.db, cq.as_ptr(), &so, &mut r) })?;
         let v = (0..r.count)
             .map(|i| {
                 let h = unsafe { &*r.hits.add(i) };
-                Hit { id: h.id, score: h.score, lexical_rank: i + 1, vector_rank: 0, vector_score: 0.0 }
+                Hit {
+                    id: h.id,
+                    score: h.score,
+                    lexical_rank: i + 1,
+                    vector_rank: 0,
+                    vector_score: 0.0,
+                }
             })
             .collect();
         unsafe { xksm_search_free(&mut r) };
@@ -260,7 +289,14 @@ impl Store {
     pub fn build(&self) -> Result<BuildReport, String> {
         let mut r: xksm_semantic_report = unsafe { std::mem::zeroed() };
         self.check(unsafe { xksm_semantic_build(self.db, ptr::null(), &mut r) })?;
-        Ok(BuildReport { memories: r.memories, embedded: r.embedded, vocab: r.vocab, nnz: r.nnz, t_svd: r.t_svd, t_total: r.t_total })
+        Ok(BuildReport {
+            memories: r.memories,
+            embedded: r.embedded,
+            vocab: r.vocab,
+            nnz: r.nnz,
+            t_svd: r.t_svd,
+            t_total: r.t_total,
+        })
     }
 
     pub fn update(&self) -> Result<usize, String> {
@@ -287,7 +323,14 @@ impl Store {
     pub fn cache(&self) -> CacheInfo {
         let mut ci: xksm_cache_info = unsafe { std::mem::zeroed() };
         unsafe { xksm_cache_stats(self.db, &mut ci) };
-        CacheInfo { capacity: ci.capacity, resident: ci.resident, hits: ci.hits, misses: ci.misses, bytes: ci.bytes, percent: ci.percent }
+        CacheInfo {
+            capacity: ci.capacity,
+            resident: ci.resident,
+            hits: ci.hits,
+            misses: ci.misses,
+            bytes: ci.bytes,
+            percent: ci.percent,
+        }
     }
 
     /// active memories counted now (sees other processes' inserts)
@@ -307,7 +350,8 @@ impl Store {
     pub fn source_sha256(&self, source: i64) -> Option<([u8; 32], i64)> {
         let mut out = [0u8; 32];
         let mut bytes = 0i64;
-        (unsafe { xksm_source_sha256(self.db, source, out.as_mut_ptr(), &mut bytes) } == XKSM_OK).then_some((out, bytes))
+        (unsafe { xksm_source_sha256(self.db, source, out.as_mut_ptr(), &mut bytes) } == XKSM_OK)
+            .then_some((out, bytes))
     }
 
     /// the session file of a turn source, relative to the memory root (kv mirror:file:N)
@@ -332,12 +376,30 @@ impl Store {
         }
     }
 
-    /// recompute every hash of the store and the session files under root
-    pub fn verify(&self, root: &str) -> Result<xksm_verify_report, String> {
-        let r = c(root);
+    /// recompute every hash of the store and the session files under root (None = no file check)
+    pub fn verify(&self, root: Option<&str>) -> Result<xksm_verify_report, String> {
+        let r = root.map(c);
         let mut rep: xksm_verify_report = unsafe { std::mem::zeroed() };
-        self.check(unsafe { xksm_verify(self.db, r.as_ptr(), &mut rep) })?;
+        self.check(unsafe {
+            xksm_verify(self.db, r.as_ref().map_or(ptr::null(), |x| x.as_ptr()), &mut rep)
+        })?;
         Ok(rep)
+    }
+
+    /// write a live-safe, atomic, WAL-free snapshot of the store to dest_path (mode 0600)
+    pub fn backup(&self, dest_path: &str) -> Result<BackupReport, String> {
+        let p = c(dest_path);
+        let mut rep: xksm_backup_report = unsafe { std::mem::zeroed() };
+        self.check(unsafe { xksm_backup(self.db, p.as_ptr(), &mut rep) })?;
+        Ok(BackupReport { bytes: rep.bytes, sha256: rep.sha256, seconds: rep.seconds })
+    }
+
+    /// merge active memories (dedup by namespace + sha256) from another store file
+    pub fn merge_from(&self, src_path: &str) -> Result<(usize, usize), String> {
+        let p = c(src_path);
+        let (mut added, mut skipped) = (0usize, 0usize);
+        self.check(unsafe { xksm_merge_from(self.db, p.as_ptr(), &mut added, &mut skipped) })?;
+        Ok((added, skipped))
     }
 
     /// a value that moves on every commit to the store, by this handle or any other process
@@ -351,7 +413,14 @@ impl Store {
         let mut ids: *mut i64 = ptr::null_mut();
         let mut n = 0usize;
         self.check(unsafe {
-            xksm_memory_ids(self.db, cns.as_ref().map_or(ptr::null(), |x| x.as_ptr()), offset, limit, &mut ids, &mut n)
+            xksm_memory_ids(
+                self.db,
+                cns.as_ref().map_or(ptr::null(), |x| x.as_ptr()),
+                offset,
+                limit,
+                &mut ids,
+                &mut n,
+            )
         })?;
         let v = (0..n).map(|i| unsafe { *ids.add(i) }).collect();
         unsafe { free(ids as *mut _) };
@@ -383,7 +452,14 @@ impl Store {
     /// import a text, Markdown, JSON, JSONL or CSV file (format from the extension): (chunks, added, duplicates)
     pub fn import_file(&self, path: &str, ns: &str) -> Result<(usize, usize, usize), String> {
         let (cp, cns) = (c(path), c(ns));
-        let o = xksm_import_opts { ns: cns.as_ptr(), category: XKSM_CAT_PROJECT, format: 0, chunk_target: 0, event_us: 0, header: ptr::null() };
+        let o = xksm_import_opts {
+            ns: cns.as_ptr(),
+            category: XKSM_CAT_PROJECT,
+            format: 0,
+            chunk_target: 0,
+            event_us: 0,
+            header: ptr::null(),
+        };
         let mut r = xksm_import_result { source_id: 0, chunks: 0, added: 0, duplicates: 0 };
         let rc = unsafe { xksm_import_file(self.db, cp.as_ptr(), &o, &mut r) };
         if rc == XKSM_EXISTS {

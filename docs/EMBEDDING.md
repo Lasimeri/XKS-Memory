@@ -18,7 +18,7 @@ in `reports/semantic-2026-11-06.md`.
 5. Stage B: the semantic port (built once, offline, with an embedding model)
 6. Stage C: recall (the query path, no model)
 7. Vector storage and the square-lattice scan
-8. Accelerator interface (Knights Corner, GPU)
+8. Host-CPU SIMD dispatch and optional OpenCL GPU rSVD
 9. Evaluation: method and every configuration measured
 10. Verification that no model runs at query time
 11. Operating it: commands
@@ -32,7 +32,7 @@ in `reports/semantic-2026-11-06.md`.
 | Question | Answer |
 |---|---|
 | What embeds memories? | A count-based semantic model learned from the store's own memories: PPMI over word co-occurrence, factored by randomized SVD into 128-dimension word vectors; a memory vector is the SIF-weighted average of its word vectors with the common component removed. No neural network. |
-| Where does that run? | On the CPU (AVX2/FMA kernels, worker pool). 0.959 s for 2,856 memories. An OpenCL GPU path exists and is opt-in. |
+| Where does that run? | On the host CPU (runtime CPUID SIMD: `avx2+fma` -> `ssse3+sse3` -> `scalar`, 4-core embedding pool). 0.773 s for 2,856 memories. An OpenCL GPU path exists and is opt-in. |
 | What does the embedding model do? | It is run once, offline, to produce the **semantic port**: a static table of 434,204 word vectors (1,339,261,952 bytes). After that the model is not needed. |
 | What happens at query time? | Hybrid recall: BM25 over the query as typed, fused by reciprocal rank fusion with a vector search whose query vector adds, for every content word, its nearest store words in the port (same script or code bucket), weighted by cosine. |
 | How good is it? | On the 50-query set: term-query MRR 0.860 (recall@10 1.000), paraphrase-query MRR 0.213 (recall@10 0.480). The full neural model would give 1.000 and 0.321, but it is excluded at query time by rule. |
@@ -44,9 +44,10 @@ in `reports/semantic-2026-11-06.md`.
 - **No neural model at query time, ever.** Running the embedding model continuously is not an
   option for this project. The model may be used offline to produce data (the port); the
   library, the CLI and recall never load it.
-- **CPU first.** Everything at run time runs on the CPU with AVX2/FMA where the CPU has it
-  and plain C otherwise. Accelerators (the Xeon Phi 7120A MVEX units, a GPU) are added later
-  behind interfaces that already exist, and are verified against the CPU reference.
+- **Pure Host-CPU first.** Everything at run time runs on the host CPU with runtime CPUID
+  dispatch (`avx2+fma` -> `ssse3+sse3` -> `scalar`, queryable via `xksm_simd_name()`). No
+  specialized accelerator hardware is required. An optional OpenCL GPU path for rSVD exists
+  behind the same parity-verified interface.
 - **Maximum retrieval precision; size is not a concern.** The port is 1.34 GB because more
   words cover more queries.
 - **Multilingual and code support without cross-contamination.** Words relate only to words
@@ -231,8 +232,8 @@ word; it never mixes port vectors into the store's vector space.
 
 ### 5.1 The model used to build it
 
-`nomic-embed-text-v2-moe`, F32 GGUF (1,907,985,280 bytes), through the llama.cpp build in
-`~/llama-phi/llama.cpp`, on the RTX 3090 Ti. F32 was used for numerical accuracy (the Q6_K
+`nomic-embed-text-v2-moe`, F32 GGUF (1,907,985,280 bytes), built offline with a local
+`llama.cpp` checkout on an RTX 3090 Ti. F32 was used for numerical accuracy (the Q6_K
 rows had been measured at cosine 0.999865 to F32, so quantization was not the issue, but F32
 removes the question).
 
@@ -242,7 +243,7 @@ removes the question).
 |---|---|---|
 | Model vocabulary whole-word pieces | 142,311 | SentencePiece pieces starting with U+2581 and attribute NORMAL, 2 to 47 bytes, lowercased |
 | Store vocabulary (`semantic_vocab`) | 13,277 | every model word of the store |
-| Code identifiers | 92,832 | identifiers (contain `_`, camelCase, or letters with digits), seen at least twice, from the store's memories and from 2,237 source files (45.7 MB) of `~/XKS-Memory` and `~/llama-phi/llama.cpp` (`.c .h .cpp .hpp .cc .cu .cl .rs .py .sh .cmake`, `CMakeLists.txt`; hidden and `build*` directories skipped) |
+| Code identifiers | 92,832 | identifiers (contain `_`, camelCase, or letters with digits), seen at least twice, from the store's memories and from 2,237 source files (45.7 MB) of local C/C++/Rust/shell repositories (`.c .h .cpp .hpp .cc .cu .cl .rs .py .sh .cmake`, `CMakeLists.txt`; hidden and `build*` directories skipped) |
 | Local documentation words (`--words=`) | 185,784 | 208,081 words harvested from 779 text files of `/usr/share/doc` and 32,427 man pages (`tools/port_words.sh`) |
 | **Total** | **434,204** | |
 
@@ -299,8 +300,8 @@ load).
 ### 5.6 Building it
 
 ```
-cmake -S . -B build -DXKSM_LLAMA_DIR=$HOME/llama-phi/llama.cpp \
-      -DXKSM_LLAMA_BUILD=$HOME/llama-phi/llama.cpp/build-native-cuda
+cmake -S . -B build -DXKSM_LLAMA_DIR=/path/to/llama.cpp \
+      -DXKSM_LLAMA_BUILD=/path/to/llama.cpp/build
 cmake --build build --target port_build
 tools/port_words.sh words.txt /usr/share/doc /usr/share/man
 build/port_build MODEL.f32.gguf STORE OUT.port --words=words.txt REPO_DIR...
@@ -374,15 +375,17 @@ hits are returned with both ranks and both raw scores, so every result explains 
 ### 6.5 Fallback
 
 If no query word is known to the model and none has a related store word, the vector side is
-empty and recall returns the lexical list alone (no error). If no port is recorded, recall
-reports it (`XKSM_ENOTFOUND`).
+empty and recall returns the lexical list alone (no error). If no port is recorded in the
+store, `xksm_semantic_recall` degrades gracefully and embeds the query with the store's own
+word-vector table without port expansion (and if no word-vector table exists yet, returns BM25
+alone).
 
 ### 6.6 Cost
 
 `/usr/bin/time build/xksm recall STORE ...`: 0.06 s wall in two runs, RSS 537 MB (mostly the
 shared read-only mapping of the port). That includes opening the store, mapping the port,
 hashing 434,204 keys, building the bucket candidates, the expansion, BM25, the scan and
-fusion. In a long-lived process (the planned MCP tool) the open costs are paid once.
+fusion. In long-lived processes (`xksm mcp` and `xksm-tui`) the open costs are paid once.
 
 ## 7. Vector storage and the square-lattice scan
 
@@ -396,9 +399,9 @@ fusion. In a long-lived process (the planned MCP tool) the open costs are paid o
 - Measured on placeholder vectors: lattice + rerank 2.90x to 3.09x faster than the exact f32
   scan at recall@10 1.0 (`reports/vector-lattice-2026-11-06.md`).
 
-## 8. Accelerator interface
+## 8. Host-CPU SIMD dispatch and optional OpenCL GPU rSVD
 
-`src/vector/backend.h` defines the vector backend:
+`src/vector/backend.h` defines the vector backend interface:
 
 ```c
 typedef struct xksm_vbackend {
@@ -409,11 +412,12 @@ typedef struct xksm_vbackend {
 } xksm_vbackend;
 ```
 
-The CPU implementation (`xksm__vbackend_cpu`) is the reference. A Knights Corner backend
-(MVEX units of the 7120A, plan in `docs/KNC_VECTOR_PLAN.md`) or a GPU backend implements the
-same call and is accepted only if it returns the same hits as the CPU on the same inputs.
-The Stage A SVD already has a GPU implementation (OpenCL) verified against the CPU (sigma
-difference 2.52e-07) and is opt-in.
+The pure host-CPU implementation (`xksm__vbackend_cpu`) runs everywhere with runtime CPUID
+dispatch across three tiers: `avx2+fma` -> `ssse3+sse3` -> `scalar` (queryable via
+`xksm_simd_name()`). Every SIMD kernel is parity-tested against the scalar reference in
+`test_vector` and `test_linalg`. No specialized accelerator card is required.
+The Stage A SVD also has an optional OpenCL GPU implementation (`backends/opencl/`), verified
+against the CPU (sigma difference 2.52e-07) and opt-in (`opts.gpu = 1` or `2`).
 
 ## 9. Evaluation
 
@@ -522,7 +526,7 @@ build/xksm search notes.xksm cache eviction      # BM25 only
 | `k` (RRF) | 60 | same | RRF constant |
 | `w_lexical`, `w_vector` | 1, 1 | same | list weights |
 | `match` | ANY | same | lexical match mode |
-| threads | 8 (1..128) | `xksm_set_threads` | worker pool size |
+| recall / embed threads | 4 / 4 (1..128) | `xksm_set_threads`, `xksm_set_embed_threads` | separate recall and embedding worker pools (`XKSM_THREADS`, `XKSM_EMBED_THREADS`) |
 
 ## 13. API reference (include/xksm.h)
 
@@ -554,12 +558,12 @@ hit for hit, lexical fallback, bad port refused), `test_linalg` (29), `test_ocl`
   19 kana keys); those languages need a word source (a segmenter or a word list).
 - **Paraphrase ceiling**: related word forms do not reach notes written in entirely different
   terms; the neural model reaches paraphrase MRR 0.321 and is excluded at query time.
-- **Stage A updates**: the model is rebuilt as a whole; incremental fold-in of new memories
-  is open work.
-- **Accelerators**: Knights Corner and GPU backends of `topk_dot` and of the lattice scan are
-  planned (phase 10, phase 11).
-- **OpenCL link**: `libxksm` links the OpenCL loader when OpenCL is found at build time; a
-  build without it is `-DXKSM_OPENCL=OFF` and loses only the opt-in GPU SVD.
+- **Stage A incremental updates**: implemented via `xksm_semantic_update` (incremental fold-in
+  of newly arrived memories above a watermark; words new since the last build gain vector
+  signal on the next full rebuild at +25 % store growth, while BM25 finds them immediately).
+- **Host-CPU SIMD**: runtime CPUID selects `avx2+fma` -> `ssse3+sse3` -> `scalar` with zero
+  specialized hardware required; OpenCL GPU rSVD remains opt-in (`-DXKSM_OPENCL=OFF` disables
+  linking `libOpenCL` cleanly).
 
 ## 15. Decision history
 

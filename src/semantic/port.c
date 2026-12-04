@@ -2,6 +2,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "port.h"
 
+#include "../core/internal.h"
+
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,14 +21,6 @@ struct xksm_port {
     uint32_t *slot, mask;
 };
 
-static uint64_t fnv(const char *s, size_t n)
-{
-    uint64_t h = 1469598103934665603ull;
-    for (size_t i = 0; i < n; ++i)
-        h = (h ^ (uint8_t)s[i]) * 1099511628211ull;
-    return h;
-}
-
 void xksm__port_close(xksm_port *p)
 {
     if (!p)
@@ -42,18 +36,24 @@ void xksm__port_close(xksm_port *p)
 
 xksm_port *xksm__port_open(const char *path)
 {
-    int fd = open(path, O_RDONLY);
+    if (!path || !*path)
+        return NULL;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return NULL;
     struct stat st;
     xksm_port *p = calloc(1, sizeof *p);
-    if (!p || fstat(fd, &st) != 0 || st.st_size < 16) {
+    if (!p || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 16) {
         close(fd);
         free(p);
         return NULL;
     }
     p->size = (size_t)st.st_size;
-    p->mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec;
+#if defined(__APPLE__)
+    p->mtime_ns = (int64_t)st.st_mtimespec.tv_sec * 1000000000LL + st.st_mtimespec.tv_nsec;
+#else
+    p->mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+#endif
     void *m = mmap(NULL, p->size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (m == MAP_FAILED) {
@@ -64,17 +64,23 @@ xksm_port *xksm__port_open(const char *path)
     uint32_t d32, n32;
     memcpy(&d32, p->map + 8, 4);
     memcpy(&n32, p->map + 12, 4);
-    if (memcmp(p->map, "XKSMPRT1", 8) || !d32 || !n32) {
+    /* Guard shift overflow (n32 >= 2^30) and absurd dimensions before any allocation. */
+    if (memcmp(p->map, "XKSMPRT1", 8) || !d32 || !n32 || d32 > 65536u || n32 >= 0x40000000u) {
         xksm__port_close(p);
         return NULL;
     }
     p->dim = d32;
     p->n = n32;
+    /* Check dim * n * sizeof(float) against file size before allocating hash tables. */
+    if (p->n > p->size / (sizeof(float) * p->dim)) {
+        xksm__port_close(p);
+        return NULL;
+    }
     p->key = malloc(sizeof *p->key * p->n);
     p->klen = malloc(p->n);
     p->bucket = malloc(p->n);
     uint32_t cap = 1;
-    while (cap < 2 * n32)
+    while (cap < 2u * n32)
         cap <<= 1;
     p->mask = cap - 1;
     p->slot = calloc(cap, sizeof *p->slot);
@@ -84,21 +90,33 @@ xksm_port *xksm__port_open(const char *path)
     }
     size_t off = 16;
     for (size_t i = 0; i < p->n; ++i) {
-        if (off + 2 > p->size) {
+        if (p->size - off < 2u) {
             xksm__port_close(p);
             return NULL;
         }
-        p->bucket[i] = p->map[off];
-        p->klen[i] = p->map[off + 1];
-        p->key[i] = (const char *)p->map + off + 2;
-        off += 2u + p->klen[i];
-        uint32_t h = (uint32_t)fnv(p->key[i], p->klen[i]) & p->mask;
+        uint8_t b = p->map[off];
+        uint8_t kl = p->map[off + 1];
+        off += 2u;
+        if (kl > p->size - off) {
+            xksm__port_close(p);
+            return NULL;
+        }
+        p->bucket[i] = b;
+        p->klen[i] = kl;
+        p->key[i] = (const char *)p->map + off;
+        off += kl;
+        uint32_t h = (uint32_t)xksm__fnv64(p->key[i], kl) & p->mask;
         while (p->slot[h])
             h = (h + 1) & p->mask;
         p->slot[h] = (uint32_t)i + 1;
     }
-    off = (off + 63) / 64 * 64;
-    if (off + sizeof(float) * p->dim * p->n != p->size) {
+    if (off > SIZE_MAX - 63u) {
+        xksm__port_close(p);
+        return NULL;
+    }
+    off = xksm__up64(off);
+    size_t vec_bytes = sizeof(float) * p->dim * p->n;
+    if (off > p->size || p->size - off != vec_bytes) {
         xksm__port_close(p);
         return NULL;
     }
@@ -115,7 +133,7 @@ int64_t xksm__port_find(const xksm_port *p, const char *s, size_t n)
 {
     if (!p || n == 0 || n > 255)
         return -1;
-    for (uint32_t h = (uint32_t)fnv(s, n) & p->mask; p->slot[h]; h = (h + 1) & p->mask) {
+    for (uint32_t h = (uint32_t)xksm__fnv64(s, n) & p->mask; p->slot[h]; h = (h + 1) & p->mask) {
         uint32_t i = p->slot[h] - 1;
         if (p->klen[i] == n && !memcmp(p->key[i], s, n))
             return i;

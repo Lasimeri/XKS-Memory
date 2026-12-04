@@ -2,6 +2,66 @@
 
 ## Unreleased
 
+## 0.4.0 - 2026-12-04
+
+Pure host-CPU SIMD engine, live-safe backup/restore/merge & enforced-private GitHub backup,
+cross-distro installer & uninstaller, and hardened MSRV 1.75 Rust TUI with Tab 6 Backup.
+
+- **Pure host-CPU SIMD dispatch**: runtime CPUID selection across `avx2+fma` -> `ssse3+sse3`
+  -> `scalar` for vector scans, square-lattice int8 dots, and rSVD linear algebra; new public
+  API `xksm_simd_name()` in `include/xksm.h`. Removed obsolete specialized co-processor
+  backend plans; zero special hardware required.
+- **Live-safe backup, restore, merge & diagnostics**:
+  - New C ABI calls `xksm_backup()` (atomic WAL-free snapshot via `VACUUM INTO` with
+    `sqlite3_backup` fallback, mode `0600`, SHA-256 report) and `xksm_merge_from()` (idempotent
+    deduplicated merge by `(namespace, sha256)`).
+  - New CLI commands: `xksm backup [DEST]`, `xksm backup --verify FILE`,
+    `xksm backup --github` (creates/updates an enforced-private GitHub backup repo),
+    `xksm restore SRC [DEST]`, `xksm merge SRC`, and `xksm doctor`.
+- **C core hardening**: eliminated concurrent schema migration races, fixed thread-pool
+  condition variable cleanup, hardened SHA-256/header C++ and NULL-input edge cases, and
+  verified zero `-Werror` diagnostics across Release, ASan+UBSan, and TSan suites.
+- **Rust TUI (`0.4.0`, MSRV 1.75, zero third-party crates)**:
+  - Locked `tui/Cargo.lock` at `version = 3` and set `rust-version = "1.75"`; zero warnings
+    under `cargo clippy --offline --locked --all-targets -- -D warnings`.
+  - Added portable C17 POSIX shim `tui/src/termshim.c` (compiled into `libtermshim.a` with
+    `-Werror` by `tui/build.rs`) handling `termios` raw mode, `TIOCGWINSZ`, `wcwidth`,
+    `localtime_r`, `chmod`, and async-signal-safe `SIGTERM`/`SIGHUP`/`SIGQUIT` terminal restore.
+  - Added Tab `6 Backup` (`B` local backup to `$XKSM_HOME/.backups/`, `V` verify backup,
+    `M` merge from backup, `X` export session to `$XKSM_HOME/.exports/` with sanitized filenames
+    and explicit `chmod 0600`, plus `xksm backup --github` guidance).
+  - Displayed active host-CPU SIMD tier on Tab `5 Store`, added empty-store onboarding box,
+    exact item counts in destructive confirmation prompts, cursor-aware input editing
+    (`Left`/`Right`/`Home`/`End`/`Delete`/`Ctrl-W`), and background worker threads for slow
+    operations (`b` build, `V` verify, `B` backup) with live elapsed time.
+  - Fixed all verified bugs and panics: `XKSM_ENOTFOUND = 5` (was `2`), `Ctrl-W` multi-byte
+    UTF-8 whitespace panic, delete-last-row OOB panic, `fmt_time` edge-value slice panics,
+    stdin EOF / `POLLHUP` 100 % CPU busy-spin, `80x20` Help overlay border overflow, 6-tab
+    right-border clipping, tab (`\t`) wrapping width mismatch, right-edge pending-wrap in
+    `Screen::flush`, split multi-byte UTF-8 input across `read()` boundaries, bounded
+    `detail_scroll`, auto-creation of missing `.index/` parent directory (`0700`), `reload_snap()`
+    after every local mutation, `--version`/`-V`, and unknown `-x` option rejection.
+- **Cross-distro installer, tools & integrations**:
+  - `tools/install.sh`: added `--uninstall` (never touches `~/XKS-memories`), `--no-omp`,
+    `--no-cursor`, option-value validation, `trap` temp cleanup, `CFLAGS`/`LDFLAGS`/`pkg-config`
+    honoring in SQLite >= 3.42 probe with Debian 12 / Ubuntu 22.04 guidance, Cargo MSRV 1.75
+    graceful fallback (`-DXKSM_TUI=OFF`), stale CMake cache invalidation, targeted `--no-test`
+    build, POSIX pre-0.2 migration with `chmod 600`, atomic staged AGY plugin install with
+    `agy plugin validate --strict`, auto-wired `omp` hooks + non-clobbering `mcp.json` merge,
+    prefix stamping into wrapper scripts for off-`PATH` prefixes, surfaced Claude Code stderr,
+    and explicit `export PATH` snippet.
+  - `integrations/agy/`: added `scripts/xksm-agy-mcp` wrapper so AGY MCP works off `PATH`
+    (validated with `agy plugin validate --strict --json`).
+  - `integrations/claude-code/`: made `PreCompact` hook synchronous (`timeout: 15`) so cooldown
+    reset cannot race the next turn.
+  - `integrations/cursor/`: added dedicated Cursor 3.30+ hooks package (`hooks.json`,
+    `scripts/xksm-cursor-hook`, `README.md`).
+  - `tools/release-check.sh`: fixed silent TUI assertion bypass, added `--tag`/tool checks,
+    Clippy, `xksm doctor`, backup/verify/restore, upgrade-in-place, and `--uninstall` checks.
+  - `tools/port_words.sh` & `tools/port_build.c`: added `.zst`/`.xz` man-page support,
+    POSIX-safe binary check, `DT_UNKNOWN` `lstat()` fallback, and `fwrite()`/`fclose()` checks.
+  - Added `tests/install_smoke.sh` and extended `tests/tui_golden.sh` with 5 regression suites.
+
 ## 0.3.0 - 2026-12-03
 
 Per-turn vocab-vector context injection across agentic turns and native Antigravity CLI (`agy`) integration.
@@ -23,7 +83,6 @@ The library, CLI, terminal interface and Claude Code plugin share one version.
 - Phase 1: research notes, source matrix, design decisions D1-D11.
 - Phase 2: CMake build, `libxksm` C ABI (`include/xksm.h`), schema v1 (source, memory, external-content FTS5 with secure-delete, change log), ordered migrations with refusal of newer stores, `xksm init|info|version`, schema test.
 - Checksums: SHA-256 (32-byte schema columns) with a run-time-selected SHA-NI kernel and a portable scalar kernel; FIPS and OpenSSL cross-checked; benchmark `bench_sha256`. SHA-512 (CPU and batched CUDA) was built, measured and replaced; measurements kept in `reports/sha512-2026-11-06.md`.
-- Plan for SHA-256 on the Knights Corner card: `docs/KNC_SHA256_PLAN.md`.
 - Memory API: `xksm_memory_add` (RFC 3629 UTF-8 validation, CRLF and whitespace normalization, SHA-256 checksum, per-namespace dedup returning `XKSM_EXISTS`), `xksm_memory_get`, `xksm_memory_free`, `xksm_memory_delete` (one transaction; change log keeps id and action only). Test proves deleted text leaves the database file and WAL.
 - Cached prepared statements; `xksm_memory_add_batch` (one transaction, per-item status, all-or-nothing on I/O failure); `bench_insert`; measurements and FTS5 cost ablation in `reports/insert-2026-11-06.md`.
 - Tier-1 RAM record cache: capacity 25 % of the records (ceil(records / 4)), read-through, CLOCK eviction, delete propagation, `xksm_cache_stats`; `bench_get`; `reports/cache-2026-11-06.md`.
@@ -31,10 +90,9 @@ The library, CLI, terminal interface and Claude Code plugin share one version.
 - Optional RAM ceiling for the record cache: `xksm_cache_set_byte_limit` (off by default); stats report bytes in use.
 - Record cache size settable from 5 % to 50 % of the records (`xksm_cache_set_percent`, default 25 %).
 - Vector kernels (f32 AVX2/FMA, square-lattice int8 AVX2, scalar references) and `bench_vector`; lattice scan + exact rerank measured 2.90x to 3.09x faster than the exact scan at recall@10 1.0 on placeholder data.
-- CPU worker pool (POSIX threads), default 8 threads, settable 1 to 128 (`xksm_set_threads`, `xksm_get_threads`); parallel exact and square-lattice top-k; `bench_threads`; suite clean under ThreadSanitizer.
+- CPU worker pool (POSIX threads), settable 1 to 128 (`xksm_set_threads`, `xksm_get_threads`); parallel exact and square-lattice top-k; `bench_threads`; suite clean under ThreadSanitizer.
 - Lexical search: `xksm_search`, `xksm search <store> <words>...`; quoted terms, ANY/ALL/RAW modes, BM25 order with id tiebreak, active memories only, namespace and category filters, snippets; two-stage filtering (2.0x at p50); `bench_search`; `reports/search-2026-11-06.md`.
 - Vector store: schema v2 (`memory_vec`, migrated from v1), `xksm_vector_put`, `xksm_vector_search` (lattice scan on the worker pool, exact rerank, filters, deletion propagates). Fixed a data race in lazy CPUID dispatch found by ThreadSanitizer.
-- Plan change: the Knights Corner MVEX vector units are the vector accelerator (`docs/KNC_VECTOR_PLAN.md`, D18); the CUDA GPU backend becomes future work (roadmap phases 10 and 11 swapped).
 - Roadmap phase 16: Claude Code integration (hook + MCP tool) as the final goal.
 - Hybrid retrieval: `xksm_hybrid_search` (reciprocal rank fusion, k = 60, list weights, per-hit ranks and scores from each list).
 - Benchmarks: `bench_wiki` (MediaWiki XML slice import), `eval_retrieval` (recall@k and MRR against a ground-truth query set); first quality baseline in `reports/retrieval-quality-2026-11-06.md`.
@@ -44,7 +102,7 @@ The library, CLI, terminal interface and Claude Code plugin share one version.
 - `static_gguf`: static embeddings from a GGUF model's token table (own GGUF parser, Q6_K dequantization, Unigram tokenizer verified against llama.cpp), row-error comparison between GGUF files; measured in `reports/semantic-2026-11-06.md`.
 - Distillation tool `distill_llama` (static token table from a llama.cpp embedding model, one forward pass per token on the GPU), All-but-the-Top and nearest-neighbour probes in `static_gguf`; measured: no gain on this task, reasons in `reports/semantic-2026-11-06.md`.
 - `relate_llama`: query expansion with an embedding model restricted to the store vocabulary; `eval_retrieval` mode `xhybrid` (lexical on original queries, vectors on expanded ones).
-- Semantic port: `tools/port_build` (offline, GPU) and model-free expansion `xksm_semantic_port_load` / `xksm_semantic_embed_expanded` with script and code buckets; vector-backend interface for future Knights Corner or GPU implementations.
+- Semantic port: `tools/port_build` (offline, GPU) and model-free expansion `xksm_semantic_port_load` / `xksm_semantic_embed_expanded` with script and code buckets; vector-backend interface (`src/vector/backend.h`).
 - Semantic build runs on the CPU by default: pool-parallel AVX2/FMA Gram, CholQR2 and projections (SVD 3.320 s -> 0.449 s on a Ryzen 7 5800X, retrieval identical); the OpenCL GPU path is opt-in (`gpu` = 1 or 2).
 - Default recall setup: `xksm_semantic_recall` and `xksm recall` (hybrid: BM25 on the typed query + RRF with the vector scan over the port-expanded query, every content word); `xksm_semantic_port_set` / `xksm port` record the port in the store (kept across rebuilds); option `unknown_only` replaces `known_too`.
 - docs/EMBEDDING.md: complete reference of the embedding and recall system; tools/port_words.sh: reproducible local word list for the port.
@@ -58,7 +116,6 @@ The library, CLI, terminal interface and Claude Code plugin share one version.
 - `xksm-tui` 0.2.0: no terminal crates (D29): own raw-mode, input and diff-rendering layer in `tui/src/term.rs`; 35 % less CPU than the ratatui build on the same session.
 - Memories in `~/XKS-memories` (D30): `.index/agents.xksm` plus one folder per session with `session.md` and a file per turn, written live; `xksm mirror`; forget and delete remove the files; `tools/install.sh` moves stores from the old location.
 - Live updates (D31): `xksm_change_counter` (library); `xksm-tui` polls it every 200 ms and reloads every list on screen (selection kept, new rows marked `+`, statistics from a per-change snapshot); async `PostToolUse` hook stores tool calls and results during a turn (plugin 0.2.0).
-- `xksm-tui` test harness (P1 of the TUI plan): headless screen + `--script` / `--snapshot` key-script runner; `tests/tui_golden.sh` (19 golden screens, UTF-8 and C locale); 9 unit tests of the terminal layer (`cargo test`); CMake builds and tests the TUI against the same tree's library (`XKSM_TUI`, off in sanitizer builds). Decoder: split escape sequences, CSI modifiers, Delete, Ctrl-W; `NO_COLOR`; width table for non-UTF-8 locales; minimum size 80x20; refuses a non-terminal. Fixed: writing over half of a wide character left the other half behind.
-- Integrity (D32): `xksm_sha256_digest`, `xksm_source_sha256`, `xksm_file_matches`, `xksm_verify`, `XKSM_ECORRUPT`; `xksm verify`; the TUI shows and re-checks the SHA-256 of an open memory, its source and its session file, `V` verifies the store. Turn lists newest first, search `o` newest / best first. Golden test: 24 screens (47 compared), including a tampered session file and its repair.
-- `xksm-tui`: shows memories without a key pressed: the newest session's turns on start, the preview follows the selection and a new session; Memories previews the selected namespace. Golden test 27 screens (53 compared).
-- Release setup: one version (0.2.0) for the library, CLI, TUI and plugin, enforced at configure time; `tools/install.sh` checks requirements (SQLite >= 3.42 with FTS5 by a compiled probe), runs the tests before installing, works without Ninja, installs the TUI built by CMake; `tools/release-check.sh` (install from a clean clone or a release tarball into a scratch prefix, locally); `docs/INSTALL.md` (install and recovery). No GitHub workflows: verification is local.
+- `xksm-tui` test harness: headless screen + `--script` / `--snapshot` key-script runner; `tests/tui_golden.sh` (golden screens, UTF-8 and C locale); unit tests of the terminal layer (`cargo test`); CMake builds and tests the TUI against the same tree's library (`XKSM_TUI`, off in sanitizer builds).
+- Integrity (D32): `xksm_sha256_digest`, `xksm_source_sha256`, `xksm_file_matches`, `xksm_verify`, `XKSM_ECORRUPT`; `xksm verify`; the TUI shows and re-checks the SHA-256 of an open memory, its source and its session file, `V` verifies the store. Turn lists newest first, search `o` newest / best first.
+- Release setup: one version for the library, CLI, TUI and plugin, enforced at configure time; `tools/install.sh` checks requirements (SQLite >= 3.42 with FTS5 by a compiled probe), runs the tests before installing, works without Ninja, installs the TUI built by CMake; `tools/release-check.sh` (install from a clean clone or a release tarball into a scratch prefix, locally); `docs/INSTALL.md` (install and recovery).

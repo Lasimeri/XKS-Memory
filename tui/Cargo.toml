@@ -1,8 +1,9 @@
 [package]
 name = "xksm-tui"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
-description = "Terminal interface for XKS-Memory: sessions, recall and search, memories, embedding state (std only, no terminal crates)"
+rust-version = "1.75"
+description = "Terminal interface for XKS-Memory: sessions, recall and search, memories, embedding state, backup (std only, no terminal crates)"
 license = "MIT"
 publish = false
 
@@ -10,7 +11,7 @@ publish = false
 name = "xksm-tui"
 path = "src/main.rs"
 
-# No dependencies: the terminal layer (raw mode, input decoding, diff rendering) is src/term.rs.
+# No dependencies: the terminal layer (raw mode, input decoding, diff rendering) is src/term.rs + src/termshim.c.
 
 [profile.release]
 opt-level = 3

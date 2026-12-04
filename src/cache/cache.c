@@ -15,11 +15,13 @@ typedef struct entry {
 } entry;
 
 struct xksm_cache {
+    sqlite3 *db;
     entry *e;        /* dense entries [0, size) */
     uint32_t size, cap, hand;
     int32_t *slot;   /* index table: entry number or -1; length 1 << bits */
     unsigned bits;
     int64_t records; /* rows in the store, drives cap */
+    int counted;     /* 0 until lazily initialized from SQLite on first put/stats/resize */
     uint64_t hits, misses, evictions;
     size_t bytes, limit; /* RAM in use; optional ceiling (0 = none, the default) */
     int64_t pct;         /* capacity as a percentage of records, 5..50, default 25 */
@@ -32,8 +34,10 @@ static inline uint32_t hash_id(int64_t id, unsigned bits)
 
 static uint32_t target_cap(const struct xksm_cache *c)
 {
+    if (c->records <= 0)
+        return 0;
     int64_t t = (c->records * c->pct + 99) / 100; /* ceil(records * pct / 100) */
-    return t > (int64_t)UINT32_MAX / 4 ? UINT32_MAX / 4 : (uint32_t)t;
+    return t > (int64_t)(UINT32_MAX / 8u) ? (UINT32_MAX / 8u) : (uint32_t)t;
 }
 
 /* table slot holding id, or the empty slot where it would go */
@@ -66,10 +70,13 @@ static void slot_remove(struct xksm_cache *c, uint32_t i)
 
 static int rehash(struct xksm_cache *c, unsigned bits)
 {
-    int32_t *s = malloc(sizeof(int32_t) << bits);
+    if (bits >= 31u)
+        return 0;
+    size_t nslots = (size_t)1u << bits;
+    int32_t *s = malloc(nslots * sizeof(int32_t));
     if (!s)
         return 0;
-    memset(s, 0xff, sizeof(int32_t) << bits);
+    memset(s, 0xff, nslots * sizeof(int32_t));
     free(c->slot);
     c->slot = s;
     c->bits = bits;
@@ -128,27 +135,47 @@ static void evict_one(struct xksm_cache *c)
         c->hand = 0;
 }
 
-/* apply the 25 % rule after the record count changed */
+/* apply the percent rule after the record count changed */
 static void resize(struct xksm_cache *c)
 {
     uint32_t want = target_cap(c);
     while (c->size > want)
         evict_one(c);
     if (want > c->cap) {
-        uint32_t grow = c->cap ? c->cap : 16;
-        while (grow < want)
-            grow *= 2;
-        entry *e = realloc(c->e, sizeof(entry) * grow);
+        uint32_t grow = c->cap ? c->cap : 16u;
+        while (grow < want) {
+            if (grow > (1u << 27))
+                return;
+            grow *= 2u;
+        }
+        entry *e = realloc(c->e, sizeof(entry) * (size_t)grow);
         if (!e)
             return; /* keep the old capacity; the cache is an optimization */
         c->e = e;
-        unsigned bits = c->bits ? c->bits : 5;
-        while ((1u << bits) < 2 * grow) /* load factor <= 0.5 */
+        unsigned bits = c->bits ? c->bits : 5u;
+        while (bits < 30u && (1u << bits) < 2u * grow) /* load factor <= 0.5 */
             ++bits;
+        if ((1u << bits) < 2u * grow)
+            return;
         if (bits != c->bits && !rehash(c, bits))
             return;
         c->cap = grow;
     }
+}
+
+static void ensure_counted(struct xksm_cache *c)
+{
+    if (!c || c->counted || !c->db)
+        return;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(c->db, "SELECT count(*) FROM memory", -1, &st, NULL) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW) {
+        c->records = sqlite3_column_int64(st, 0);
+        c->counted = 1;
+    }
+    sqlite3_finalize(st);
+    if (c->counted)
+        resize(c);
 }
 
 xksm_status xksm__cache_init(xksm *x)
@@ -156,17 +183,10 @@ xksm_status xksm__cache_init(xksm *x)
     struct xksm_cache *c = calloc(1, sizeof *c);
     if (!c)
         return XKSM_ENOMEM;
-    x->cache = c;
+    c->db = x->db;
     c->pct = XKSM_CACHE_PCT_DEFAULT;
-    sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(x->db, "SELECT count(*) FROM memory", -1, &st, NULL) != SQLITE_OK ||
-        sqlite3_step(st) != SQLITE_ROW) {
-        sqlite3_finalize(st);
-        return xksm__fail(x, XKSM_EIO, "count records: %s", sqlite3_errmsg(x->db));
-    }
-    c->records = sqlite3_column_int64(st, 0);
-    sqlite3_finalize(st);
-    resize(c);
+    c->counted = 0; /* lazy: avoid full-table SELECT count(*) on every xksm_open */
+    x->cache = c;
     return XKSM_OK;
 }
 
@@ -186,8 +206,8 @@ void xksm__cache_free(xksm *x)
 void xksm__cache_records_delta(xksm *x, int64_t delta)
 {
     struct xksm_cache *c = x->cache;
-    if (!c)
-        return;
+    if (!c || !c->counted)
+        return; /* if not yet counted, the DB already reflects delta for the lazy query */
     c->records += delta;
     if (c->records < 0)
         c->records = 0;
@@ -234,7 +254,11 @@ int xksm__cache_get(xksm *x, xksm_id id, xksm_memory *out, xksm_status *rc)
 void xksm__cache_put(xksm *x, const xksm_memory *m)
 {
     struct xksm_cache *c = x->cache;
-    if (!c || c->cap == 0 || target_cap(c) == 0)
+    if (!c)
+        return;
+    if (!c->counted)
+        ensure_counted(c);
+    if (c->cap == 0 || target_cap(c) == 0)
         return;
     if (c->slot[find(c, m->id)] >= 0)
         return; /* already resident */
@@ -284,7 +308,10 @@ int xksm_cache_set_percent(xksm *x, int percent)
     c->pct = percent < XKSM_CACHE_PCT_MIN   ? XKSM_CACHE_PCT_MIN
              : percent > XKSM_CACHE_PCT_MAX ? XKSM_CACHE_PCT_MAX
                                             : percent;
-    resize(c); /* shrinking evicts now; growing lets reads fill it */
+    if (!c->counted)
+        ensure_counted(c);
+    else
+        resize(c); /* shrinking evicts now; growing lets reads fill it */
     return (int)c->pct;
 }
 
@@ -300,10 +327,14 @@ void xksm_cache_set_byte_limit(xksm *x, size_t bytes)
 
 void xksm_cache_stats(const xksm *x, xksm_cache_info *out)
 {
+    if (!out)
+        return;
     memset(out, 0, sizeof *out);
-    const struct xksm_cache *c = x ? x->cache : NULL;
+    struct xksm_cache *c = x ? x->cache : NULL;
     if (!c)
         return;
+    if (!c->counted)
+        ensure_counted(c);
     out->records = c->records;
     out->capacity = target_cap(c);
     out->resident = c->size;

@@ -1,30 +1,46 @@
 # XKS-Memory
 
 Offline, local, long-term memory for AI coding agents and language models. Every turn of an
-agent session is stored on your machine with its exact time and embedded without a neural
-network. The related earlier turns are recalled into the next prompt. Nothing leaves the
-machine.
+agent session is stored on your machine with its exact timestamp and embedded on the host CPU
+without a neural network. Related earlier turns are recalled into every agentic turn. Nothing
+leaves your machine unless you explicitly run a private backup.
 
-- **Engine:** C17 library `libxksm` (C ABI, `include/xksm.h`), SQLite as the authoritative
-  store, AVX2/FMA kernels with plain-C fallbacks, a POSIX thread pool.
-- **Agents:** a Claude Code plugin (hooks + MCP server), an Antigravity CLI (`agy`) plugin (per-turn `PreInvocation` injection + hooks + MCP server), Cursor hook support, an omp extension, and generic CLI commands any other harness can call. Each harness is kept separate.
-- **Interfaces:** the `xksm` CLI and the `xksm-tui` terminal interface (Rust, std only: no
-  terminal crates).
-- **Embedding:** a count-based word-vector table learned from your own store, plus an optional
-  "semantic port" of word relations computed once offline. No model runs at query time
-  ([docs/EMBEDDING.md](docs/EMBEDDING.md)).
+- **Pure Host-CPU Engine:** C17 library `libxksm` (`include/xksm.h`), SQLite (WAL + FTS5
+  secure-delete) as the authoritative store, runtime CPUID-dispatched SIMD
+  (`AVX2+FMA3` -> `SSSE3+SSE3` -> `scalar`) plus SHA-NI SHA-256, and two 4-core POSIX thread
+  pools. Zero specialized accelerator hardware required.
+- **Agents:** Claude Code plugin (hooks + MCP), Antigravity CLI (`agy`) native plugin (hooks +
+  MCP + skill), `omp` extension (per-turn hooks + MCP), Cursor 3.30+ hooks, and generic CLI
+  commands for any other harness. Every harness is strictly isolated in its own namespace.
+- **Interfaces:** `xksm` CLI (`doctor`, `backup`, `restore`, `merge`, `recall`, `search`,
+  `verify`, `mcp`) and `xksm-tui` (Rust, MSRV 1.75, zero third-party crates, portable C17 POSIX
+  terminal shim, 6 views including live-safe Backup & Export).
+- **Embedding:** count-based PPMI + randomized SVD word-vector table learned from your own
+  store, plus an optional offline "semantic port" of static word relations. Zero neural models
+  run at query time ([docs/EMBEDDING.md](docs/EMBEDDING.md)).
 
-**Status: alpha.** Everything listed under "Working today" is built, tested and run on real
-data. [ROADMAP.md](ROADMAP.md) lists every phase with its state. Measurements are in
-[reports/](reports/).
+## Quickstart (3 steps)
+
+```sh
+git clone https://github.com/Lasimeri/XKS-Memory && cd XKS-Memory
+tools/install.sh                 # 1. check deps, build Release, run full tests, install & wire harnesses
+xksm doctor                      # 2. verify binary, SIMD tier, store permissions, and agent hooks
+xksm backup --github             # 3. optional: create an enforced-private GitHub backup repo
+```
+
+Uninstall cleanly at any time (never touches your memories in `~/XKS-memories`):
+
+```sh
+tools/install.sh --uninstall
+```
 
 ## Contents
 
-1. [Working today](#working-today)
-2. [How it works](#how-it-works)
-3. [Install](#install)
-4. [Use with Claude Code](#use-with-claude-code)
-5. [Use with omp and other harnesses](#use-with-omp-and-other-harnesses)
+1. [Supported agents](#supported-agents)
+2. [Working today](#working-today)
+3. [How it works](#how-it-works)
+4. [Install and requirements](#install-and-requirements)
+5. [Backup, restore, and merge](#backup-restore-and-merge)
 6. [The terminal interface](#the-terminal-interface)
 7. [Recall accuracy](#recall-accuracy)
 8. [Benchmarks](#benchmarks)
@@ -32,177 +48,141 @@ data. [ROADMAP.md](ROADMAP.md) lists every phase with its state. Measurements ar
 10. [Build and test](#build-and-test)
 11. [Documentation](#documentation)
 
+## Supported agents
+
+| Agent | Integration | Installed by `tools/install.sh` | Namespaces |
+|---|---|---|---|
+| **Claude Code** | Plugin (`hooks.json`: `UserPromptSubmit`, `PostToolUse`, sync `PreCompact`, async `Stop`, `SessionEnd` + MCP server) | Auto-registered (`--no-claude` to skip) | `claude-code`, `claude-code-trace` |
+| **Antigravity CLI (`agy`)** | Native plugin (`integrations/agy/`: `PreInvocation`, `PostToolUse`, `Stop`, `xksm-agy-mcp`, `SKILL.md`) | Atomic staged install + `--strict` validate (`--no-agy` to skip) | `agy`, `agy-trace` |
+| **omp** | Extension (`xks-memory.ts`: `before_agent_start`, `tool_result`, `session_compact`, `context`, `message_end`, `agent_end` + MCP) | Auto-linked + non-clobbering `mcp.json` merge (`--no-omp` to skip) | `omp`, `omp-trace` |
+| **Cursor (3.30+)** | Hooks (`integrations/cursor/hooks.json` + `xksm-cursor-hook`: `beforeSubmitPrompt`, `postToolUse`, `preCompact`, `stop`, `sessionEnd`) | Installed to `$PREFIX/share/xks-memory/cursor/` (`--no-cursor` to skip) | `cursor`, `cursor-trace` |
+| **Any other harness** | Generic CLI (`xksm turn`, `xksm context --turn`, `xksm mcp --harness NAME`) | Always available via `xksm` | `NAME`, `NAME-trace` |
+
 ## Working today
 
 | Area | What it does |
 |---|---|
-| Agent memory | Every turn is stored: prompts, assistant text, tool calls with their inputs, tool results, thinking. Each has its exact time (microseconds), role and session, and is embedded immediately. Related earlier turns of the same harness are recalled via the pre-calculated vocab vectors on every agentic turn (with session cooldown dedup and compaction reset) to prevent context loss during inference. |
-| Harness separation | One store, separate namespaces per harness (`claude-code`, `claude-code-trace`, `agy`, `agy-trace`, `omp`, `cursor`, ...). Each session is listed with turn count, time range and working directory. A whole session can be forgotten (secure delete). Logging can be paused per harness. |
-| Claude Code | Plugin with UserPromptSubmit, PostToolUse (per-turn context injection), Stop, PreCompact (cooldown reset) and SessionEnd hooks. MCP tools `recall`, `search`, `remember`, `sessions`, `stats`. Backfill of existing transcripts. |
-| Antigravity CLI (`agy`) | Native plugin (`integrations/agy/`) installed to `~/.gemini/config/plugins/xks-memory/`: `PreInvocation` injects vocab-vector recalled memories on every agentic turn (`injectSteps.systemMessage`), `PostToolUse` + `Stop` ingest transcripts and handle `CHECKPOINT` compaction resets, plus `xks-memory` MCP tools and `xksm transcripts --harness agy` backfill. |
-| omp | Extension on `before_agent_start` (recall injected as a message) and `message_end` (every message stored). |
-| Recall | Hybrid: BM25 on the query as typed, fused (RRF) with a lattice vector scan over a query expanded through the semantic port. It degrades gracefully: without a port there is no expansion; without a word-vector table it is BM25 only. |
-| Embedding | PPMI over word co-occurrence, randomized SVD on the CPU, SIF memory vectors. The table rebuilds itself when the store grows by 25 %; new memories are embedded as they arrive. |
-| Import | Text, Markdown, JSON, JSONL, CSV. Structured records become `path: value` lines. Strict parsers report the line and column of any error. Original bytes are kept as evidence. |
-| Search | BM25 with quoted terms (no FTS5 injection), namespace and category filters, snippets. Function words are dropped from ANY queries. |
-| Vectors | Square-lattice int8 codes with exact f32 rerank. The index is a memory-mapped snapshot file plus a small RAM tail. |
-| Threads | Two 4-core pools per process: recall (vector scans, port expansion) and embedding (table build: co-occurrence, PPMI, SVD, memory vectors); BM25 runs concurrently with the vector branch of recall on a second read connection. `XKSM_THREADS`, `XKSM_EMBED_THREADS` change them. |
-| Storage | SQLite (WAL, secure delete), schema v4 with ordered migrations, SHA-256 (SHA-NI) content hashes, per-namespace dedup, a RAM record cache (5 to 50 % of records). |
-| Terminal interface | `xksm-tui`: sessions and their turns, recall and word search, memory detail and deletion, embedding coverage, table rebuild, port, logging state. |
+| Per-turn recall | Every turn is stored (prompts, assistant text, tool calls/inputs, tool results, thinking) with microsecond timestamps and folded into the vector index immediately. Related prior-session turns of the same harness are recalled on every agentic step with session cooldown dedup and automatic compaction reset. |
+| Host-CPU SIMD | Runtime CPUID dispatch selects `avx2+fma`, `ssse3+sse3`, or portable `scalar` kernels for vector scans, square-lattice int8 dots, and rSVD linear algebra, plus SHA-NI / scalar SHA-256. Query active tier via `xksm doctor`, `xksm-tui --version`, or `xksm_simd_name()`. |
+| Recall | Hybrid: BM25 on the typed query (function words dropped in ANY mode), fused via RRF (`k = 60`) with a square-lattice int8 vector scan + exact f32 rerank over a port-expanded query. Degrades gracefully without a port or word-vector table. |
+| Embedding | Count-based PPMI over word co-occurrence, randomized SVD on the host CPU, SIF memory vectors minus first PC. Rebuilds automatically at +25 % store growth; new turns fold in immediately (`xksm_semantic_update`). Optional OpenCL GPU rSVD (`gpu = 1` or `2`). |
+| Backup & recovery | Live-safe atomic snapshots via `VACUUM INTO` (`sqlite3_backup` fallback, mode `600`), SHA-256 verification (`xksm backup --verify`), idempotent dedup merge (`xksm merge`), restore (`xksm restore`), and enforced-private GitHub backup (`xksm backup --github`). |
+| Import | Text, Markdown, JSON, JSONL, CSV. Structured records render as `path: value` lines; strict RFC parsers report line and column on error; original bytes stay stored as evidence. |
+| Threads | Two 4-core POSIX thread pools per process: recall (vector scans, port expansion) and embedding (co-occurrence, PPMI, SVD, memory vectors). BM25 runs concurrently on a second read connection. Configurable 1..128 via `XKSM_THREADS` and `XKSM_EMBED_THREADS`. |
+| Storage | SQLite (WAL, FTS5 secure-delete), schema v4 with ordered migrations, SHA-256 content hashes, per-namespace dedup, Tier-1 RAM record cache (5 to 50 % of records), memory-mapped `.vidx-*` and `.ptgt` derived index snapshots. |
+| Terminal interface | `xksm-tui`: 6 views (`1 Sessions`, `2 Search`, `3 Memories`, `4 Embedding`, `5 Store`, `6 Backup`), live 200 ms change polling, background workers for slow jobs (`b`, `V`, `B`), empty-store onboarding, SHA-256 audit, session export to `$XKSM_HOME/.exports/` (mode `600`). |
 
 ## How it works
 
 ```
-╔══════════════════════════════════════════════════════════════════════════════════╗
-║ AGENT HARNESSES (this machine)                                                   ║
-║ ┌──────────────────────────────┐  ┌──────────────────────────────┐ ┌───────────┐ ║
-║ │ Claude Code plugin           │  │ omp extension                │ │ any other │ ║
-║ │ hooks: prompt, stop, compact │  │ before_agent_start,          │ │ xksm turn │ ║
-║ │ MCP: recall search remember  │  │ message_end                  │ │ / context │ ║
-║ └──────────────┬───────────────┘  └──────────────┬───────────────┘ └─────┬─────┘ ║
-╚════════════════╪═════════════════════════════════╪═══════════════════════╪═══════╝
-                 ▼                                 ▼                       ▼        
-╔══════════════════════════════════════════════════════════════════════════════════╗
-║ xksm CLI + libxksm (C17, CPU: AVX2/FMA, 8-thread pool, no neural model)          ║
-║ ┌──────────────────────────────┐  ┌──────────────────────────────────────────┐   ║
-║ │ store a turn                 │  │ recall for a prompt                      │   ║
-║ │ exact time, role, session    │  │ BM25 on the typed query                  │   ║
-║ │ chunk, SHA-256, dedup        │  │ + lattice scan, port-expanded query      │   ║
-║ │ embed now (fold-in)          │  │ RRF k = 60, same harness only            │   ║
-║ └──────────────┬───────────────┘  └─────────────────────┬────────────────────┘   ║
-║                ▼                                        ▼                        ║
-║ ┌──────────────────────────────────────────────────────────────────────────────┐ ║
-║ │ ~/XKS-memories/.index/agents.xksm (SQLite, 600): memories, FTS5, vectors,    │ ║
-║ │ sessions; ~/XKS-memories/HARNESS/START_SESSION/: one .md file per turn       │ ║
-║ └──────────────────────────────────────────────────────────────────────────────┘ ║
-╚══════════════════════════════════════════════════════════════════════════════════╝
-  offline, once: tools/port_build + an embedding model -> the semantic port file    
+╔══════════════════════════════════════════════════════════════════════════════════════╗
+║ AGENT HARNESSES (this machine, isolated namespaces)                                  ║
+║ ┌──────────────────┐ ┌──────────────────┐ ┌──────────────────┐ ┌───────────────────┐ ║
+║ │ Claude Code      │ │ AGY plugin       │ │ omp extension    │ │ Cursor / Generic  │ ║
+║ │ hooks + MCP      │ │ PreInvocation+MCP│ │ hooks + MCP      │ │ xksm hook / turn  │ ║
+║ └────────┬─────────┘ └────────┬─────────┘ └────────┬─────────┘ └─────────┬─────────┘ ║
+╚══════════╪════════════════════╪════════════════════╪═════════════════════╪═══════════╝
+           ▼                    ▼                    ▼                     ▼
+╔══════════════════════════════════════════════════════════════════════════════════════╗
+║ xksm CLI + libxksm (C17, host-CPU AVX2+FMA3 / SSSE3+SSE3 / scalar, 2x4-core pools)   ║
+║ ┌────────────────────────────────────┐  ┌──────────────────────────────────────────┐ ║
+║ │ store a turn                       │  │ recall for a turn                        │ ║
+║ │ exact time, role, session          │  │ BM25 on typed query (concurrent thread)  │ ║
+║ │ chunk, SHA-256, dedup, fold-in     │  │ + lattice scan, port-expanded query      │ ║
+║ │ live mirror to session .md files   │  │ RRF k = 60, same harness, cooldown dedup │ ║
+║ └─────────────────┬──────────────────┘  └────────────────────┬─────────────────────┘ ║
+║                   ▼                                          ▼                       ║
+║ ┌──────────────────────────────────────────────────────────────────────────────────┐ ║
+║ │ ~/XKS-memories/.index/agents.xksm (SQLite WAL, mode 600): memories, FTS5, vecs   │ ║
+║ │ ~/XKS-memories/HARNESS/YYYY-MM-DD_HHMMSS_SESSION/: session.md + per-turn .md     │ ║
+║ │ ~/XKS-memories/.backups/ (VACUUM INTO snapshots, 600) & .exports/ (Markdown 600) │ ║
+║ └──────────────────────────────────────────────────────────────────────────────────┘ ║
+╚══════════════════════════════════════════════════════════════════════════════════════╝
+  offline, once (optional): tools/port_build + embedding model -> semantic port file
 ```
 
-The word-vector table is learned from the store's own text: which words occur near which. A
-query's vector also adds the store words most related to each query word. Those relations
-are looked up in the port (434,204 words, computed once by
-`nomic-embed-text-v2-moe` in F32) and grouped by script and by code, so a word never relates
-to its own translation. Full description: [docs/EMBEDDING.md](docs/EMBEDDING.md).
+## Install and requirements
 
-## Install
+Requirements:
+- C17 compiler (`gcc` or `clang`)
+- CMake >= 3.20
+- **SQLite >= 3.42** with FTS5 (`libsqlite3-dev` / `sqlite-devel` / `sqlite`) and `sqlite3` CLI (for tests).
+  Note: Debian 12 (SQLite 3.40) and Ubuntu 22.04 (SQLite 3.37) need a local SQLite >= 3.42
+  build via `CFLAGS`/`LDFLAGS` (printed automatically by `tools/install.sh --check`); Ubuntu
+  24.04+, Debian 13+, Arch, and Fedora ship SQLite >= 3.42 natively.
+- Optional: Ninja, **Rust / Cargo >= 1.75** for `xksm-tui` (zero external crates, offline
+  build; if Cargo is missing or < 1.75, `tools/install.sh` warns and installs `xksm` with
+  `-DXKSM_TUI=OFF`), OpenCL headers/ICD for opt-in GPU rSVD.
 
-Install from source with one command; `tools/release-check.sh` proves it locally from a clean
-clone or from a release tarball (scratch prefix and memory root, nothing uploaded).
-
-Requirements: a C17 compiler, CMake 3.20+, SQLite 3.42+ with FTS5 (development files) and the
-`sqlite3` command (tests); optional: Ninja, Rust (cargo) for the terminal interface, OpenCL
-for the GPU path of the table build. `tools/install.sh --check` tests them and prints the
-package command for Arch (built and tested) and, untested, Debian/Ubuntu and Fedora:
-
-```
-sudo pacman -S --needed base-devel cmake ninja sqlite rust                          # Arch
-sudo apt install build-essential cmake ninja-build libsqlite3-dev sqlite3 cargo      # Debian, Ubuntu
-sudo dnf install gcc cmake ninja-build sqlite-devel sqlite cargo                     # Fedora
+```sh
+sudo pacman -S --needed base-devel cmake ninja sqlite rust                         # Arch, CachyOS
+sudo apt install build-essential cmake ninja-build libsqlite3-dev sqlite3 cargo     # Ubuntu 24.04+, Debian 13+
+sudo dnf install gcc cmake ninja-build sqlite-devel sqlite cargo                    # Fedora
 ```
 
-```
-git clone https://github.com/Lasimeri/XKS-Memory && cd XKS-Memory
-tools/install.sh                 # build, run the tests, install to ~/.local, register the Claude Code plugin
-tools/install.sh --backfill      # also import existing Claude Code transcripts
-tools/install.sh --port FILE     # also record a semantic port (see docs/EMBEDDING.md)
-tools/install.sh --no-claude --prefix /opt/xksm
-```
+Installer options:
 
-Nothing is installed when a test fails. Recovering a machine (the source is gone, the
-memories may or may not be): [docs/INSTALL.md](docs/INSTALL.md).
+```sh
+tools/install.sh --check                      # verify build requirements only
+tools/install.sh                              # build, run all tests, install to ~/.local, wire agents
+tools/install.sh --backfill                   # also import existing Claude Code and AGY transcripts
+tools/install.sh --port FILE                  # also record an offline semantic port in the store
+tools/install.sh --prefix /opt/xksm --no-test # custom prefix (stamped into wrappers, works off PATH)
+tools/install.sh --uninstall                  # remove binaries, libs, plugin links; keeps ~/XKS-memories
+```
 
 What gets installed:
 
 | Path | Contents |
 |---|---|
-| `~/.local/bin/xksm`, `~/.local/bin/xksm-tui` | the CLI and the terminal interface |
-| `~/.local/share/xks-memory/claude-code/` | Claude Code marketplace + plugin |
-| `~/.local/share/xks-memory/agy/`, `~/.gemini/config/plugins/xks-memory/` | Antigravity CLI (`agy`) native plugin (hooks, MCP, skill) |
-| `~/.local/share/xks-memory/omp/xks-memory.ts`, `mcp.json` | omp extension and MCP server definition |
-| `~/.local/lib/libxksm.a`, `~/.local/include/xksm.h` | the library |
-| `~/XKS-memories/` | your memories (created on first use; never part of the install): `.index/agents.xksm` is the search index, and `HARNESS/YYYY-MM-DD_HHMMSS_SESSION/` holds `session.md` plus one file per turn, named by time and role (`2026-11-06_11-09-01.517_user_e336ebc9.md`) |
+| `$PREFIX/bin/xksm`, `$PREFIX/bin/xksm-tui` | CLI and terminal interface |
+| `$PREFIX/share/xks-memory/claude-code/` | Claude Code marketplace + plugin |
+| `$PREFIX/share/xks-memory/agy/`, `~/.gemini/config/plugins/xks-memory/` | AGY native plugin (hooks, MCP wrapper, skill) |
+| `$PREFIX/share/xks-memory/omp/` | `omp` extension (`xks-memory.ts`) and MCP template |
+| `$PREFIX/share/xks-memory/cursor/` | Cursor 3.30+ hooks config, wrapper, and guide |
+| `$PREFIX/lib/libxksm.a`, `$PREFIX/include/xksm.h` | Static C library and public C ABI header |
+| `~/XKS-memories/` (`$XKSM_HOME`) | Your private data (mode `700`), never inside the repo or prefix |
 
-The application and your data are separate: reinstalling or deleting the repository never
-touches the store.
+## Backup, restore, and merge
 
-## Use with Claude Code
+Never copy a live SQLite WAL database with plain `cp`. Always use the live-safe atomic backup
+commands (based on `VACUUM INTO` with `sqlite3_backup` fallback, created mode `600`):
 
-`tools/install.sh` runs:
-
-```
-claude plugin marketplace add ~/.local/share/xks-memory/claude-code
-claude plugin install xks-memory@xks-memory
-```
-
-Then every new session is recorded and recalled. In the session, the MCP tools are available
-as `mcp__plugin_xks-memory_xks-memory__recall` (and `search`, `remember`, `sessions`,
-`stats`). Import earlier sessions with `xksm transcripts`. Turn it off with
-`xksm pause claude-code on` or `claude plugin uninstall xks-memory@xks-memory`.
-
-Verified with Claude Code 2.1.316: a new session answered with a code word that existed only
-in an earlier session, from the recalled context; tool calls, tool results and the MCP call
-itself were stored with their times.
-
-## Use with omp and other harnesses
-
-omp: link the extension into the profile's hook directory and add the MCP server (`integrations/omp/mcp.json` to `~/.omp/agent/mcp.json` or `~/.omp/profiles/NAME/agent/mcp.json`; it runs `xksm mcp --harness omp`), for example
-`ln -s ~/.local/share/xks-memory/omp/xks-memory.ts ~/.omp/agent/hooks/pre/`. Verified with
-omp 18.17.0: the injected recall message reached a new session.
-
-Any harness can use two commands:
-
-```
-echo "$text"   | xksm turn --harness NAME --session ID --role user|assistant|tool_use|tool_result|thinking|note
-echo "$prompt" | xksm context --harness NAME --session ID      # prints recalled turns
+```sh
+xksm backup                                   # atomic snapshot to ~/XKS-memories/.backups/
+xksm backup /path/to/snapshot.xksm            # atomic snapshot to an explicit path
+xksm backup --verify /path/to/snapshot.xksm   # recompute every SHA-256 inside a snapshot
+xksm backup --github                          # enforced-private GitHub backup repo (via gh CLI)
+xksm restore /path/to/snapshot.xksm           # restore a verified snapshot and rebuild mirrors
+xksm merge /path/to/other.xksm                # idempotently merge another store (dedup by ns + SHA-256)
 ```
 
-Session management:
-
-```
-xksm sessions [HARNESS]        # most recent first: turns, time range, working directory
-xksm forget HARNESS SESSION    # delete every memory of a session (secure delete)
-xksm pause HARNESS on|off      # stop or resume logging
-xksm mcp --harness NAME        # MCP server over stdio
-```
-
-Details: [docs/AGENTS_INTEGRATION.md](docs/AGENTS_INTEGRATION.md).
+Details and full recovery walkthrough: [docs/INSTALL.md](docs/INSTALL.md).
 
 ## The terminal interface
 
-`xksm-tui [STORE]` (default: the agent store). Five views; `?` shows every key. It opens on the
-newest session with its turns listed newest first, no key needed. Live: every
-200 ms the interface asks the store whether anything was committed (`xksm_change_counter`,
-one `PRAGMA data_version`), and on a change reloads what is on screen: the session list, an
-open turn list (the selection follows the newest turn), the shown memory page, the search
-results (re-run) and the statistics; rows that arrived are marked `+`, the header shows the
-time and size of the last change, and an open memory deleted elsewhere is flagged. Measured
-(Ryzen 7 5800X, a 4,141-turn session open, tmux 200x50): a turn written by another process
-is on screen 185 ms after the write; idle CPU 0 ticks in 10 s, 10 writes in 10 s cost 1 tick
-(10 ms). `a` turns live updates off, `r` reloads at once.
+`xksm-tui [STORE]` (default: `$XKSM_STORE`, else `~/XKS-memories/.index/agents.xksm`;
+`xksm-tui --version` prints binary, library, and active SIMD tier). Six views; `?` shows every
+key. Opens directly on the newest session with live 200 ms change polling (`xksm_change_counter`).
+Slow actions (`b` rebuild, `V` verify, `B` backup) run on a background worker thread so the UI
+never freezes and displays live elapsed time.
 
 | View | Keys |
 |---|---|
-| 1 Sessions | `h` harness filter, Enter: turns of a session (newest first; live turns arrive on top), Enter: full text with the SHA-256 of the memory, its source and its session file (each recomputed and checked), `x` forget the session, `e` export it to `~/xksm-export-HARNESS-SESSION.md` (mode 600) |
-| 2 Search | `/` query, `m` recall (words + meaning) or words (BM25), `o` newest first or best first, `s` scope (dialogue, + tool calls and results, every harness), `d` delete a memory |
-| 3 Memories | every namespace with its embedding coverage; Enter: its memories newest first (pages of 200), Enter: full text, `d` delete, `i` import a text, Markdown, JSON, JSONL or CSV file (into the selected namespace; harness namespaces get `documents` instead, so imported files never enter an agent's recall) |
-| 4 Embedding | word-vector table and port state, embedding coverage per namespace; `b` rebuild, `u` embed missing memories, `p` set the port |
-| 5 Store | file, schema, size, mode, live counts per harness (dialogue and trace); `P` pause or resume a harness, `V` verify: recompute the SHA-256 of every memory, source and session file |
-| everywhere | `n` add a note (namespace `notes`, current time, embedded at once), `r` reload, `q` quit |
-
-On a 150,951-memory store: recall 137.5 ms on the first query, 26.0 ms warm; word search
-28.3 ms.
+| `1 Sessions` | `h` cycle harness, `Enter` turns / full detail with live SHA-256 verification, `x` forget session (shows exact turn + memory count), `e` export to `$XKSM_HOME/.exports/` (mode `600`) |
+| `2 Search` | `/` query, `m` recall (words + meaning) or words (BM25), `o` newest / best first, `s` scope (dialogue, + trace, everything), `d` delete memory |
+| `3 Memories` | Namespace browser with embedding coverage; `Enter` newest first (paged by 200), `d` delete, `i` import text/Markdown/JSON/JSONL/CSV |
+| `4 Embedding` | Word-vector table & port status, per-namespace coverage; `b` rebuild table (background), `u` embed missing memories, `p` set port |
+| `5 Store` | Store path, schema, active host-CPU SIMD tier, size, permissions, RAM cache stats, per-harness counts; `P` pause/resume logging, `V` verify every SHA-256 (background) |
+| `6 Backup` | Local live-safe backup list (`.backups/`); `B` local backup (background), `V` verify selected backup, `M` merge from backup, `X` export selected session; notes `xksm backup --github` |
+| Everywhere | `n` add note, `a` live updates on/off, `r` reload, `Tab` / `1`-`6` switch views, `q` quit |
 
 ## Recall accuracy
 
-Ground truth: 50 questions about the author's own notes (2,856 memories). Each question has
-the notes that answer it. 25 are **term** questions, which use words found in the answer;
-25 are **paraphrase** questions, which describe the answer in other words. The metrics are
-recall@k and MRR (mean reciprocal rank of the first correct hit). The set is private;
-`benchmarks/eval_retrieval.c` is the tool. One question is 0.04 of a recall value, so
-differences of one or two questions are within this set's resolution.
+Ground truth: 50 private questions over 2,856 real notes (25 term queries, 25 paraphrase
+queries; `benchmarks/eval_retrieval.c`). One question equals 0.04 recall resolution.
 
-Current engine (stop words dropped from lexical queries):
+Current engine (function words dropped from ANY lexical queries):
 
 | Configuration | Term r@1 | Term r@10 | Term MRR | Para r@1 | Para r@10 | Para MRR |
 |---|---|---|---|---|---|---|
@@ -210,7 +190,7 @@ Current engine (stop words dropped from lexical queries):
 | Hybrid, no port | 0.880 | 1.000 | 0.920 | 0.240 | 0.400 | 0.272 |
 | **Hybrid + port v2, every word (default)** | 0.800 | 1.000 | 0.860 | 0.160 | **0.520** | 0.251 |
 
-References and earlier variants (stop words kept, all measured on the same set):
+Reference comparison (stop words kept, same 50-question set):
 
 | Configuration | Model at query time | Term MRR | Para MRR | Para r@10 |
 |---|---|---|---|---|
@@ -219,80 +199,69 @@ References and earlier variants (stop words kept, all measured on the same set):
 | BM25 only | no | 0.923 | 0.224 | 0.440 |
 | Word-vector table only | no | 0.887 | 0.192 | 0.320 |
 | Hybrid + port v2, every word | no | 0.860 | 0.213 | 0.480 |
-| Static nomic token vectors, pooled | no | 0.403 | 0.044 | 0.080 |
-
-Findings:
-
-- Dropping function words from BM25 queries left term MRR unchanged in every mode. It raised
-  paraphrase MRR by 18 to 44 %: BM25 0.224 to 0.322, equal to the neural model's
-  vectors-only 0.321.
-- The default has the best paraphrase recall@10 (0.520) of the model-free configurations.
-  Plain BM25 has the best MRR on this set.
-- The int8 expansion path reproduces the f32 path exactly: 642 of 642 expansions identical
-  across the 50 questions.
 
 ## Benchmarks
 
-AMD Ryzen 7 5800X (8 cores), 32 GB, NVMe; RTX 3090 Ti for the optional GPU path. The command
-and raw results for each line are in [reports/](reports/). Single runs unless a range is
-given.
+AMD Ryzen 7 5800X (8 cores), 32 GB RAM, NVMe (RTX 3090 Ti only for opt-in GPU rSVD and
+offline port build). Raw data and commands: [reports/](reports/).
 
-| Operation | Result |
+| Operation | Measured result |
 |---|---|
-| Agent hook, UserPromptSubmit (recall + store + embed), 150,951-memory store | 0.17 to 0.18 s per prompt (3 runs), RSS 573 MB (mostly shared mappings); was 0.63 to 0.66 s and 1.54 GB before the index snapshots |
-| Agent hook, Stop (async) | 0.13 s |
-| Recall of one prompt, 150,951 memories (`xksm context`) | 0.14 s with BM25 and the vector branch running concurrently, 0.16 to 0.18 s sequential; identical output |
-| Backfill of 66 Claude Code transcripts (1.35 GB, 320,503 lines) | 35.96 s, including the table build: 96,193 turns, 150,951 memories, 150,934 embedded, 0 unparseable lines |
-| Vector index load, 150,934 vectors | 0.211 s from SQLite; 0.031 s from the mapped snapshot; warm scan 0.0006 s |
-| BM25 depth 50, 150,951 memories | 0.212 s; 0.039 s with function words dropped |
-| Word-vector table build, 150,973 memories (18.7 M tokens, vocabulary 152,574) | 11.02 s on 4 embedding threads (was 17.18 s on 8 before the parallel co-occurrence, PPMI and counting-sort CSR; 22.31 s on 1 thread); pairs and non-zeros identical |
-| Word-vector table build, 2,856 memories (vocabulary 16,972) | 0.773 s on 4 embedding threads (1.008 s before; SVD 7.39x faster than the first version); 0.882 s with the OpenCL GPU |
-| Lattice vector scan + exact rerank | 2.90 to 3.09x faster than an exact f32 scan at recall@10 1.0 |
-| BM25 search, 24,088 real memories | 1.82 to 1.85 ms median |
-| RAM cache hit | 0.12 to 0.20 us, vs 3.6 to 3.7 us from SQLite |
-| Insert | 14,000 to 15,700 memories/s batched |
-| Import of 779 text files, 22.4 MB | 2.2 to 2.3 s |
-| SHA-256 (SHA-NI) | 2.369 GB/s, 6.0x the portable kernel |
-| Semantic port build (434,204 words, F32 model on the RTX 3090 Ti) | 49.0 s, once |
+| `UserPromptSubmit` hook (recall + store + fold-in), 150,951 memories | 0.17 to 0.18 s (3 runs), RSS 573 MB (mostly shared mappings) |
+| `Stop` hook (async) | 0.13 s |
+| `xksm context`, 150,951 memories | 0.14 s concurrent (BM25 + vector), 0.16 to 0.18 s sequential |
+| Backfill 66 Claude Code transcripts (1.35 GB, 320,503 lines) | 35.96 s incl. table build (96,193 turns, 150,951 memories, 0 parse errors) |
+| Vector index load, 150,934 vectors | 0.031 s from mmap snapshot (vs 0.211 s SQLite); warm scan 0.0006 s |
+| BM25 depth 50, 150,951 memories | 0.039 s with stop words dropped (vs 0.212 s kept) |
+| Word-vector table build, 150,973 memories (18.7 M tokens, 152,574 vocab) | 11.02 s on 4 embedding threads (22.31 s on 1 thread) |
+| Lattice int8 scan + exact f32 rerank | 2.90 to 3.09x faster than exact f32 scan at recall@10 1.0 |
+| RAM cache hit | 0.12 to 0.20 us (vs 3.6 to 3.7 us SQLite) |
+| Batched insert | 14,000 to 15,700 memories/s |
+| SHA-256 (SHA-NI) | 2.369 GB/s (6.0x scalar) |
 
 ## Privacy and data
 
-- Local only: no network access, no telemetry, no account. The port is built offline from
-  local files; nothing is downloaded at run time.
-- The store is created mode 600 in a mode-700 directory. Index snapshots are removed as soon
-  as a memory is deleted, so deleted vectors do not survive on disk.
-- What is stored: everything a harness sends: prompts, replies, tool calls, tool results
-  (64 KiB per block by default, `XKSM_TRACE_MAX`), thinking. Use `xksm pause` and
-  `xksm forget` to control it.
-- The repository never contains memory data: stores and benchmark outputs are ignored by git.
+- Local-first: zero background telemetry, zero accounts, zero network access during normal
+  operation. The only network command is explicit `xksm backup --github`, which verifies the
+  target GitHub repository is private before pushing.
+- Store files, backups, and exports are created mode `600` inside mode-`700` directories.
+- Deleting a memory or forgetting a session uses FTS5 secure-delete and immediately unlinks
+  derived `.vidx-*` / `.ptgt` snapshots so deleted vectors do not remain on disk.
 
 ## Build and test
 
-```
+```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build && ctest --test-dir build
+cmake --build build && ctest --test-dir build --output-on-failure
 ```
 
-18 tests: 16 C test programs (including an end-to-end CLI harness test) plus, when cargo is
-present, the TUI unit tests and its golden-screen test (CMake builds the TUI against the same
-library). The C tests also pass in AddressSanitizer + UndefinedBehaviorSanitizer and
-ThreadSanitizer builds, with zero compiler warnings (`-Werror`). `tools/release-check.sh` repeats
-an install from a clean clone or a release tarball on this machine. Contributor
-rules: [CLAUDE.md](CLAUDE.md), [CONTRIBUTING.md](CONTRIBUTING.md).
+Verification suite includes:
+- C17 unit & integration tests (schema, SHA-256, memory, cache, import, structured, agents,
+  vector SIMD parity across AVX2/SSSE3/scalar, search, lexical, vecstore, hybrid, linalg,
+  semantic, backup/merge, optional OpenCL) plus `cli_harness`
+- AddressSanitizer + UndefinedBehaviorSanitizer (`build-asan`) and ThreadSanitizer (`build-tsan`),
+  zero `-Werror` warnings
+- Rust TUI unit tests (`tui_unit`), Clippy (`cargo clippy --offline --locked -- -D warnings`),
+  and headless golden + regression screen suite (`tui_golden`)
+- End-to-end isolated installer smoke test (`tests/install_smoke.sh`) and full clean-clone /
+  tarball release check (`tools/release-check.sh`)
+
+Contributor guidelines: [AGENTS.md](AGENTS.md), [CLAUDE.md](CLAUDE.md), [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Documentation
 
 | Document | Contents |
 |---|---|
-| [docs/INSTALL.md](docs/INSTALL.md) | install from source, requirements, recovering a machine (memories, port, harnesses) |
-| [docs/EMBEDDING.md](docs/EMBEDDING.md) | the embedding and recall system, every parameter and measurement |
-| [docs/AGENTS_INTEGRATION.md](docs/AGENTS_INTEGRATION.md) | Claude Code, omp, the generic CLI, sessions, data layout |
-| [docs/DESIGN_DECISIONS.md](docs/DESIGN_DECISIONS.md) | every design decision with its evidence |
-| [ARCHITECTURE.md](ARCHITECTURE.md) | modules and tests |
-| [ROADMAP.md](ROADMAP.md) | phases and state |
-| [docs/KNC_VECTOR_PLAN.md](docs/KNC_VECTOR_PLAN.md) | the Xeon Phi 7120A vector backend plan |
+| [docs/INSTALL.md](docs/INSTALL.md) | Cross-distro install, SQLite/Cargo requirements, backup/restore/merge, uninstall |
+| [docs/EMBEDDING.md](docs/EMBEDDING.md) | Count-based semantic model, offline semantic port, hybrid recall, parameters |
+| [docs/AGENTS_INTEGRATION.md](docs/AGENTS_INTEGRATION.md) | Claude Code, AGY, omp, Cursor, generic CLI, data layout, thread pools |
+| [docs/DESIGN_DECISIONS.md](docs/DESIGN_DECISIONS.md) | Architectural decisions D1-D33 with measurements |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | Module map, invariants, and test coverage |
+| [ROADMAP.md](ROADMAP.md) | Phases and verification state |
+| [CHANGELOG.md](CHANGELOG.md) | Release history through `0.4.0` |
 
 ## Scope
 
-XKS-Memory processes only what you or your agent harness hands to it. It does not watch
-files, capture traffic or read anything on its own. License: MIT.
+XKS-Memory processes only what you or your configured agent harness hands to it. It does not
+watch arbitrary files, capture network traffic, or read anything outside its explicit inputs.
+License: MIT.

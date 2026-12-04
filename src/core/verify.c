@@ -12,7 +12,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 void xksm_sha256_digest(const void *data, size_t n, uint8_t out[32])
 {
@@ -30,11 +29,19 @@ xksm_status xksm_source_sha256(xksm *x, xksm_id source, uint8_t out[32], int64_t
         return xksm__fail(x, XKSM_EIO, "source %lld: %s", (long long)source, sqlite3_errmsg(x->db));
     }
     xksm_status rc = XKSM_ENOTFOUND;
-    if (sqlite3_step(st) == SQLITE_ROW && sqlite3_column_bytes(st, 0) == 32) {
-        memcpy(out, sqlite3_column_blob(st, 0), 32);
-        if (bytes)
-            *bytes = sqlite3_column_int64(st, 1);
-        rc = XKSM_OK;
+    int step = sqlite3_step(st);
+    if (step == SQLITE_ROW) {
+        const void *b = sqlite3_column_blob(st, 0);
+        if (b && sqlite3_column_bytes(st, 0) == 32) {
+            memcpy(out, b, 32);
+            if (bytes)
+                *bytes = sqlite3_column_int64(st, 1);
+            rc = XKSM_OK;
+        } else {
+            rc = xksm__fail(x, XKSM_ECORRUPT, "source %lld: invalid sha256 blob", (long long)source);
+        }
+    } else if (step != SQLITE_DONE) {
+        rc = xksm__fail(x, XKSM_EIO, "source %lld: %s", (long long)source, sqlite3_errmsg(x->db));
     }
     sqlite3_finalize(st);
     return rc;
@@ -46,14 +53,18 @@ static int hash_file(const char *path, uint8_t out[32])
     FILE *f = fopen(path, "rb");
     if (!f)
         return 0;
-    static _Thread_local uint8_t buf[1 << 16];
+    uint8_t stack_buf[4096];
+    uint8_t *heap_buf = malloc(1u << 16);
+    uint8_t *buf = heap_buf ? heap_buf : stack_buf;
+    size_t cap = heap_buf ? (1u << 16) : sizeof stack_buf;
     xksm_sha256 c;
     xksm__sha256_init(&c);
     size_t n;
-    while ((n = fread(buf, 1, sizeof buf, f)) > 0)
+    while ((n = fread(buf, 1, cap, f)) > 0)
         xksm__sha256_update(&c, buf, n);
     int ok = !ferror(f);
     fclose(f);
+    free(heap_buf);
     xksm__sha256_final(&c, out);
     return ok;
 }
@@ -68,19 +79,12 @@ xksm_status xksm_file_matches(const char *path, const uint8_t sha[32])
     return memcmp(h, sha, 32) ? XKSM_ECORRUPT : XKSM_OK;
 }
 
-static double now_s(void)
-{
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
-}
-
 xksm_status xksm_verify(xksm *x, const char *root, xksm_verify_report *r)
 {
     if (!x || !r)
         return XKSM_EINVAL;
     memset(r, 0, sizeof *r);
-    double t0 = now_s();
+    double t0 = xksm__now_s();
     char rootbuf[4096] = {0};
     if (!root) { /* the tree the turns were mirrored into */
         size_t n = 0;
@@ -94,28 +98,37 @@ xksm_status xksm_verify(xksm *x, const char *root, xksm_verify_report *r)
     xksm_status rc = XKSM_OK;
     sqlite3_stmt *st = NULL;
     uint8_t h[32];
+    int step;
     /* memories */
     if (sqlite3_prepare_v2(x->db, "SELECT id, text, checksum FROM memory ORDER BY id", -1, &st, NULL) != SQLITE_OK) {
         rc = xksm__fail(x, XKSM_EIO, "verify: %s", sqlite3_errmsg(x->db));
         goto out;
     }
-    while (sqlite3_step(st) == SQLITE_ROW) {
+    while ((step = sqlite3_step(st)) == SQLITE_ROW) {
         const void *t = sqlite3_column_text(st, 1);
         size_t n = (size_t)sqlite3_column_bytes(st, 1);
+        const void *chk = sqlite3_column_blob(st, 2);
+        int chkn = sqlite3_column_bytes(st, 2);
         xksm__sha256(t ? t : "", n, h);
         r->memories++;
-        if (sqlite3_column_bytes(st, 2) != 32 || memcmp(h, sqlite3_column_blob(st, 2), 32)) {
+        if (!chk || chkn != 32 || memcmp(h, chk, 32)) {
             if (!r->memory_bad++)
                 r->first_bad_memory = sqlite3_column_int64(st, 0);
         }
     }
+    if (step != SQLITE_DONE) {
+        sqlite3_finalize(st);
+        rc = xksm__fail(x, XKSM_EIO, "verify memories: %s", sqlite3_errmsg(x->db));
+        goto out;
+    }
     sqlite3_finalize(st);
+    st = NULL;
     /* sources */
     if (sqlite3_prepare_v2(x->db, "SELECT id, sha256, bytes, body FROM source ORDER BY id", -1, &st, NULL) != SQLITE_OK) {
         rc = xksm__fail(x, XKSM_EIO, "verify: %s", sqlite3_errmsg(x->db));
         goto out;
     }
-    while (sqlite3_step(st) == SQLITE_ROW) {
+    while ((step = sqlite3_step(st)) == SQLITE_ROW) {
         r->sources++;
         if (sqlite3_column_type(st, 3) == SQLITE_NULL) {
             r->sources_without_body++; /* imported by path: the file itself is the source */
@@ -123,14 +136,22 @@ xksm_status xksm_verify(xksm *x, const char *root, xksm_verify_report *r)
         }
         const void *b = sqlite3_column_blob(st, 3);
         size_t n = (size_t)sqlite3_column_bytes(st, 3);
+        const void *sha = sqlite3_column_blob(st, 1);
+        int shan = sqlite3_column_bytes(st, 1);
         xksm__sha256(b ? b : "", n, h);
-        if (sqlite3_column_bytes(st, 1) != 32 || memcmp(h, sqlite3_column_blob(st, 1), 32) ||
+        if (!sha || shan != 32 || memcmp(h, sha, 32) ||
             sqlite3_column_int64(st, 2) != (int64_t)n) {
             if (!r->source_bad++)
                 r->first_bad_source = sqlite3_column_int64(st, 0);
         }
     }
+    if (step != SQLITE_DONE) {
+        sqlite3_finalize(st);
+        rc = xksm__fail(x, XKSM_EIO, "verify sources: %s", sqlite3_errmsg(x->db));
+        goto out;
+    }
     sqlite3_finalize(st);
+    st = NULL;
     /* session files */
     if (root && *root) {
         if (sqlite3_prepare_v2(x->db,
@@ -141,29 +162,40 @@ xksm_status xksm_verify(xksm *x, const char *root, xksm_verify_report *r)
             rc = xksm__fail(x, XKSM_EIO, "verify: %s", sqlite3_errmsg(x->db));
             goto out;
         }
-        while (sqlite3_step(st) == SQLITE_ROW) {
+        while ((step = sqlite3_step(st)) == SQLITE_ROW) {
             const uint8_t *s = sqlite3_column_blob(st, 1);
+            int sn = sqlite3_column_bytes(st, 1);
             const char *rel = (const char *)sqlite3_column_text(st, 2);
-            if (!s || sqlite3_column_bytes(st, 1) != 32 || !rel)
+            if (!s || sn != 32 || !rel)
                 continue;
             r->files++;
             char path[8192], tail[16];
-            snprintf(path, sizeof path, "%s/%s", root, rel);
+            int pn = snprintf(path, sizeof path, "%s/%s", root, rel);
+            if (pn < 0 || (size_t)pn >= sizeof path) {
+                if (!r->file_missing++)
+                    r->first_bad_file_source = r->first_bad_file_source ? r->first_bad_file_source
+                                                                        : sqlite3_column_int64(st, 0);
+                continue;
+            }
             snprintf(tail, sizeof tail, "_%02x%02x%02x%02x.md", s[0], s[1], s[2], s[3]);
             size_t rl = strlen(rel), tl = strlen(tail);
             int name_ok = rl >= tl && !strcmp(rel + rl - tl, tail);
             if (!hash_file(path, h)) {
                 if (!r->file_missing++)
-                    r->first_bad_file_source = r->first_bad_file_source ? r->first_bad_file_source : sqlite3_column_int64(st, 0);
+                    r->first_bad_file_source = r->first_bad_file_source ? r->first_bad_file_source
+                                                                        : sqlite3_column_int64(st, 0);
             } else if (!name_ok || memcmp(h, s, 32)) {
                 if (!r->file_bad++)
-                    r->first_bad_file_source = r->first_bad_file_source ? r->first_bad_file_source : sqlite3_column_int64(st, 0);
+                    r->first_bad_file_source = r->first_bad_file_source ? r->first_bad_file_source
+                                                                        : sqlite3_column_int64(st, 0);
             }
         }
+        if (step != SQLITE_DONE)
+            rc = xksm__fail(x, XKSM_EIO, "verify files: %s", sqlite3_errmsg(x->db));
         sqlite3_finalize(st);
     }
 out:
     sqlite3_exec(x->db, "COMMIT", NULL, NULL, NULL);
-    r->seconds = now_s() - t0;
+    r->seconds = xksm__now_s() - t0;
     return rc;
 }

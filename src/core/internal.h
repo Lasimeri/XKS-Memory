@@ -8,6 +8,7 @@
 #include <stdio.h>
 
 #define XKSM_NSTMT 8
+#define XKSM_MAX_TEXT ((size_t)16 << 20) /* 16 MiB per memory; larger input is chunked */
 
 struct xksm {
     sqlite3 *db;
@@ -32,6 +33,52 @@ xksm_status xksm__fail(xksm *x, xksm_status s, const char *fmt, ...)
 /* Current wall-clock time, unix microseconds UTC (C11 timespec_get). */
 int64_t xksm__now_us(void);
 
+/* Monotonic clock in seconds (core/xksm.c). */
+double xksm__now_s(void);
+
+/* Shared inline helpers: FNV-1a 64-bit, 64-byte alignment, UTF-8 boundary cut. */
+static inline uint64_t xksm__fnv64(const void *data, size_t n)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; ++i)
+        h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+
+static inline uint64_t xksm__fnv64_str(const char *s)
+{
+    uint64_t h = 1469598103934665603ull;
+    for (; *s; ++s)
+        h = (h ^ (uint8_t)*s) * 1099511628211ull;
+    return h;
+}
+
+static inline size_t xksm__up64(size_t n)
+{
+    return (n + 63u) & ~(size_t)63u;
+}
+
+static inline size_t xksm__utf8_cut(const char *s, size_t n, size_t max)
+{
+    if (n <= max)
+        return n;
+    size_t c = max;
+    while (c > 0 && ((unsigned char)s[c] & 0xC0u) == 0x80u)
+        --c;
+    return c;
+}
+
+/* Create directory and parents mode 0700 (core/xksm.c); returns 1 on success. */
+int xksm__mkdir_p(const char *path);
+
+/* Create a thread-unique mode-0600 temp file near base_path with O_CREAT|O_EXCL|O_CLOEXEC.
+ * Writes temp path to tmp_out and returns fd >= 0, or -1 on error (core/xksm.c). */
+int xksm__open_temp(const char *base_path, char *tmp_out, size_t tmp_cap);
+
+/* Query PRAGMA data_version on db; returns -1 on error (core/xksm.c). */
+int64_t xksm__data_version(sqlite3 *db);
+
 /* 1 if s[0..n) is valid UTF-8 per RFC 3629 (memory/memory.c). */
 int xksm__utf8_valid(const uint8_t *s, size_t n);
 
@@ -43,7 +90,7 @@ xksm_status xksm__memory_add_in_txn(xksm *x, const xksm_memory_in *in, xksm_id *
 /* Finalize the cached statements (memory/memory.c); called by xksm_close. */
 void xksm__memory_finalize(xksm *x);
 
-/* Tier-1 record cache (cache/cache.c). Capacity = ceil(records / 4). */
+/* Tier-1 record cache (cache/cache.c). Capacity = ceil(records * percent / 100). */
 xksm_status xksm__cache_init(xksm *x);
 void xksm__cache_free(xksm *x);
 void xksm__cache_records_delta(xksm *x, int64_t delta);
@@ -71,6 +118,12 @@ void xksm__vector_epoch_bump(xksm *x);
 /* Remove the readable files of a session and its folder (core/mirror.c). */
 void xksm__mirror_forget(xksm *x, const char *harness, const char *id, const xksm_id *sources, size_t n);
 
+/* Lexical search with optional snippet deferral (retrieval/lexical.c). */
+xksm_status xksm__search_internal(xksm *x, const char *query, const xksm_search_opts *opts,
+                                  int want_snippets, xksm_search_result *out);
+xksm_status xksm__search_fill_snippets(xksm *x, const char *query, xksm_match match,
+                                       xksm_hybrid_result *hr);
+
 /* Recall with its two branches concurrent (retrieval/hybrid.c): the lexical list runs in a
  * thread on x->db_ro (a read-only connection), vec_side fills the vector list on this thread
  * (vector work on the recall pool); both are fused by RRF exactly as xksm_hybrid_search.
@@ -78,7 +131,12 @@ void xksm__mirror_forget(xksm *x, const char *harness, const char *id, const xks
 typedef xksm_status (*xksm__vector_side)(xksm *x, void *ctx, const xksm_vector_opts *vo,
                                          xksm_search_result *out);
 xksm_status xksm__hybrid_concurrent(xksm *x, const char *text, const xksm_hybrid_opts *opts,
-                                    xksm__vector_side vec_side, void *ctx, xksm_hybrid_result *out);
+                                    xksm__vector_side vec_side, void *ctx, int want_snippets,
+                                    xksm_hybrid_result *out);
+
+/* Internal no-snippet semantic recall for hook/context/MCP paths (semantic/semantic.c). */
+xksm_status xksm__semantic_recall_nosnip(xksm *db, const char *text, const xksm_expand_opts *xo,
+                                         const xksm_hybrid_opts *ho, xksm_hybrid_result *out);
 
 /* Bring the open database to XKSM_SCHEMA_VERSION (storage/schema.c). */
 xksm_status xksm__migrate(xksm *x);

@@ -138,12 +138,35 @@ xksm_status xksm__migrate(xksm *x)
         return xksm__fail(x, XKSM_ESCHEMA, "store schema %d is newer than library schema %d",
                           v, XKSM_SCHEMA_VERSION);
 
-    for (; v < XKSM_SCHEMA_VERSION; ++v) {
+    while (v < XKSM_SCHEMA_VERSION) {
         char pragma[48];
         char *err = NULL;
+        if (sqlite3_exec(x->db, "BEGIN IMMEDIATE;", NULL, NULL, &err) != SQLITE_OK) {
+            xksm_status s = xksm__fail(x, XKSM_EIO, "migration begin failed: %s",
+                                       err ? err : sqlite3_errmsg(x->db));
+            sqlite3_free(err);
+            return s;
+        }
+        /* Re-read user_version inside BEGIN IMMEDIATE to close concurrent open race. */
+        int cur = user_version(x->db);
+        if (cur < 0) {
+            xksm_status s = xksm__fail(x, XKSM_EIO, "cannot read user_version: %s",
+                                       sqlite3_errmsg(x->db));
+            sqlite3_exec(x->db, "ROLLBACK;", NULL, NULL, NULL);
+            return s;
+        }
+        if (cur > XKSM_SCHEMA_VERSION) {
+            sqlite3_exec(x->db, "ROLLBACK;", NULL, NULL, NULL);
+            return xksm__fail(x, XKSM_ESCHEMA, "store schema %d is newer than library schema %d",
+                              cur, XKSM_SCHEMA_VERSION);
+        }
+        if (cur > v) {
+            sqlite3_exec(x->db, "COMMIT;", NULL, NULL, NULL);
+            v = cur;
+            continue;
+        }
         snprintf(pragma, sizeof pragma, "PRAGMA user_version = %d;", v + 1);
-        if (sqlite3_exec(x->db, "BEGIN IMMEDIATE;", NULL, NULL, &err) != SQLITE_OK ||
-            sqlite3_exec(x->db, k_migrations[v], NULL, NULL, &err) != SQLITE_OK ||
+        if (sqlite3_exec(x->db, k_migrations[v], NULL, NULL, &err) != SQLITE_OK ||
             sqlite3_exec(x->db, pragma, NULL, NULL, &err) != SQLITE_OK ||
             sqlite3_exec(x->db, "COMMIT;", NULL, NULL, &err) != SQLITE_OK) {
             xksm_status s = xksm__fail(x, XKSM_EIO, "migration %d -> %d failed: %s", v, v + 1,
@@ -152,6 +175,7 @@ xksm_status xksm__migrate(xksm *x)
             sqlite3_exec(x->db, "ROLLBACK;", NULL, NULL, NULL);
             return s;
         }
+        ++v;
     }
     x->schema = v;
     return XKSM_OK;

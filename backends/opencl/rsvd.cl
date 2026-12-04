@@ -41,7 +41,7 @@ __kernel void gram_partial(__global const float *Y, __global float *P, const uin
                            const uint l, const uint chunk)
 {
     const uint i = get_global_id(0), j = get_global_id(1), g = get_global_id(2);
-    if (i >= l || j >= l)
+    if (i >= l || j >= l || i > j)
         return;
     const uint r0 = g * chunk, r1 = min(m, r0 + chunk);
     float acc = 0.0f;

@@ -1,4 +1,4 @@
-# Installing and recovering XKS-Memory
+# Installing, backing up, and recovering XKS-Memory
 
 XKS-Memory is distributed as source only. Everything below starts from a clone of the
 repository; no pre-compiled binary is used or needed. The same steps rebuild a machine whose
@@ -10,99 +10,140 @@ Three things exist, and only the first is in the repository:
 
 | What | Where | Recoverable from |
 |---|---|---|
-| The program (C library, `xksm` CLI, `xksm-tui`, agent integrations) | this repository; installed to `~/.local` | a clone of the repository (this guide) |
-| Your memories | `~/XKS-memories/` (`$XKSM_HOME`): `.index/agents.xksm` (+ `-wal`, `-shm`) is the search index and the only authority; `HARNESS/DATE_SESSION/*.md` are readable copies of each turn; `.vidx-*` and `.ptgt` beside the index are derived caches | a copy of `~/XKS-memories` only; never in the repository |
-| The semantic port (optional) | the file recorded in the store (`xksm port`), typically outside both | a copy of the file, or rebuilt (section 5) |
-
-Keep a copy of `~/XKS-memories` (at least `.index/agents.xksm` with its `-wal` file) somewhere
-else. The session folders can be rebuilt from the index (`xksm mirror`); the caches rebuild
-themselves.
+| The program (C library, `xksm` CLI, `xksm-tui`, agent integrations) | this repository; installed to `~/.local` (or `--prefix DIR`) | a clone of the repository (this guide) |
+| Your memories | `~/XKS-memories/` (`$XKSM_HOME`): `.index/agents.xksm` (+ `-wal`, `-shm`) is the authoritative store; `HARNESS/DATE_SESSION/*.md` are readable copies of each turn; `.backups/` holds atomic local snapshots (mode `600`); `.exports/` holds exported Markdown sessions (mode `600`); `.vidx-*` and `.ptgt` beside the index are derived caches | a verified live-safe backup (`xksm backup` or `xksm backup --github`); never in the repository |
+| The semantic port (optional) | the file recorded in the store (`xksm port`), typically outside both | a copy of the file, or rebuilt (section 6) |
 
 ## 2. Requirements
 
 | Needed | Version | Why |
 |---|---|---|
-| C compiler | C17 (gcc, clang) | the library and the CLI |
+| C compiler | C17 (`gcc`, `clang`) | the library, CLI, and TUI POSIX shim (`termshim.c`) |
 | CMake | 3.20 or newer | build |
-| SQLite development files | 3.42 or newer, with FTS5 | the store (FTS5 secure-delete) |
-| `sqlite3` command | any | the tests read stores with it |
+| SQLite development files | **3.42 or newer**, with FTS5 | the store (FTS5 `secure-delete` + `VACUUM INTO`) |
+| `sqlite3` command | any | test suite store inspection (optional under `--no-test`) |
 | Ninja | optional | faster builds; otherwise the default generator |
-| Rust (cargo) | optional, stable | the terminal interface `xksm-tui` (no crates: builds offline) |
-| OpenCL | optional | GPU path of the word-vector table build |
+| Rust (`cargo`) | optional, **MSRV >= 1.75** | `xksm-tui` (zero external crates, offline build; older Cargo automatically falls back to `-DXKSM_TUI=OFF`) |
+| OpenCL | optional | opt-in GPU path of the word-vector table build |
 
-`tools/install.sh --check` tests all of them (it compiles and runs a probe against SQLite) and
-prints the package command for the distribution (only the Arch line is run;
-the others are the same packages under their Debian and Fedora names, not tested):
+`tools/install.sh --check` probes every requirement (compiling and running a real SQLite
+probe honoring `CFLAGS`, `LDFLAGS`, and `pkg-config`) and prints distro package commands:
 
+```sh
+sudo pacman -S --needed base-devel cmake ninja sqlite rust                         # Arch, CachyOS
+sudo apt install build-essential cmake ninja-build libsqlite3-dev sqlite3 cargo     # Ubuntu 24.04+, Debian 13+
+sudo dnf install gcc cmake ninja-build sqlite-devel sqlite cargo                    # Fedora
 ```
-sudo pacman -S --needed base-devel cmake ninja sqlite rust                          # Arch, CachyOS
-sudo apt install build-essential cmake ninja-build libsqlite3-dev sqlite3 cargo      # Debian, Ubuntu
-sudo dnf install gcc cmake ninja-build sqlite-devel sqlite cargo                     # Fedora
-```
 
-Platforms: Arch Linux x86_64 is built and tested (CachyOS; for v0.2.0 also once in a clean
-`archlinux:base-devel` container). Other Linux distributions need only the packages above; the code has scalar fallbacks
-for every SIMD kernel, but other architectures and other operating systems have not been run;
-Windows is not supported.
+**Debian 12 (bookworm) and Ubuntu 22.04 (jammy) note:** Debian 12 ships SQLite 3.40 and Ubuntu
+22.04 ships SQLite 3.37, which are older than the required SQLite 3.42. Build SQLite >= 3.42
+from the official amalgamation into a local prefix (for example `~/.local/opt/sqlite`) and run:
 
-## 3. Install from a fresh clone
-
-```
-git clone https://github.com/Lasimeri/XKS-Memory
-cd XKS-Memory
-git checkout v0.3.0              # a release, or stay on main
+```sh
+CFLAGS="-I$HOME/.local/opt/sqlite/include" \
+LDFLAGS="-L$HOME/.local/opt/sqlite/lib -Wl,-rpath,$HOME/.local/opt/sqlite/lib" \
+CMAKE_PREFIX_PATH="$HOME/.local/opt/sqlite" \
 tools/install.sh
 ```
 
-`tools/install.sh` checks the requirements, builds in `build-install/` (Release), runs the
-whole test suite (nothing is installed if a test fails; `--no-test` skips it), installs to
-`~/.local` (`--prefix DIR` for elsewhere), creates `~/XKS-memories` (mode 700) and registers
-the Claude Code plugin when the `claude` command exists (`--no-claude` skips it). Running it
-again upgrades in place; the memories are never touched.
+**Host-CPU portability:** `libxksm` selects `avx2+fma` -> `ssse3+sse3` -> `scalar` at runtime
+via CPUID (and SHA-NI -> `scalar` for SHA-256). No specialized accelerator hardware is
+required. Windows is not supported.
 
-Check the result:
+## 3. Install from a fresh clone
 
-```
-xksm version                     # xksm 0.3.0, schema 4
-xksm sessions                    # recorded sessions (empty on a new machine)
-xksm verify                      # every SHA-256 of the store recomputed
-xksm-tui                         # the terminal interface
+```sh
+git clone https://github.com/Lasimeri/XKS-Memory
+cd XKS-Memory
+git checkout v0.4.0              # a release tag, or stay on main
+tools/install.sh
 ```
 
-## 4. Bring back the memories
+`tools/install.sh` checks requirements, builds in `build-install/` (Release, clearing stale
+CMake caches automatically across upgrades), runs the full test suite (nothing is installed if
+any test fails; `--no-test` skips tests and builds only `xksm` + `xksm-tui`), installs to
+`~/.local` (`--prefix DIR` for custom paths), stamps `$PREFIX/bin/xksm` into wrapper scripts so
+custom prefixes work even off `PATH`, creates `~/XKS-memories` (mode `700`), and wires
+installed harnesses:
 
-Copy the saved `~/XKS-memories` back before the first agent session runs (or stop the agents
-first), keeping the modes private:
+- `--no-claude`: skip Claude Code plugin registration
+- `--no-agy`: skip atomic AGY plugin install (`~/.gemini/config/plugins/xks-memory`)
+- `--no-omp`: skip `omp` hook symlinks and non-clobbering `mcp.json` merge
+- `--no-cursor`: skip installing Cursor 3.30+ hook files to `$PREFIX/share/xks-memory/cursor/`
+- `--backfill`: import existing Claude Code and AGY transcripts after install
+- `--port FILE`: record an offline semantic port file in the store
+- `--uninstall`: cleanly remove binaries, headers, libraries, share files, and plugin links
+  while **never touching** `~/XKS-memories`
 
+Re-running `tools/install.sh` upgrades cleanly in place; your memories are never touched.
+
+Check the installation:
+
+```sh
+xksm version                     # xksm 0.4.0, schema 4
+xksm doctor                      # binary, SIMD tier, store permissions, and agent hooks
+xksm verify                      # recompute every SHA-256 of the store
+xksm-tui                         # 6-view terminal interface
 ```
-cp -a /backup/XKS-memories ~/XKS-memories
-chmod 700 ~/XKS-memories ~/XKS-memories/.index
-chmod 600 ~/XKS-memories/.index/agents.xksm*
-xksm verify                      # memories, sources and session files hash as recorded
-xksm mirror                      # rewrites the session folders if only the index was saved
+
+## 4. Live-safe backup (never use raw `cp` on a live WAL store)
+
+Because SQLite runs in WAL mode, copying `agents.xksm` with plain `cp` while agents are
+writing can capture a torn or inconsistent snapshot. Always use `xksm backup` (atomic
+`VACUUM INTO` snapshot with `sqlite3_backup` fallback, created mode `600`, WAL-free):
+
+```sh
+xksm backup                                   # local snapshot in ~/XKS-memories/.backups/
+xksm backup /backup/agents-2026-12-04.xksm    # snapshot to an explicit path
+xksm backup --verify /backup/agents-2026-12-04.xksm
+xksm backup --github                          # enforced-private GitHub backup repo (requires gh CLI)
 ```
 
-A store from an older release is migrated on first open (schema versions only move forward;
-a store newer than the program is refused, never altered). Stores from before 0.2 kept in
-`~/.local/share/xksm` are moved into `~/XKS-memories/.index` by `tools/install.sh`.
+You can also create, verify, and merge local backups interactively from Tab `6 Backup` inside
+`xksm-tui`.
 
-Without a saved store, a Claude Code history can be re-imported from its transcripts
-(`~/.claude/projects/*/*.jsonl`, if they still exist): `xksm transcripts`.
+## 5. Restore or merge memories
 
-## 5. The semantic port (optional)
+Restore a verified backup snapshot on a fresh machine (or merge two machines' stores without
+creating duplicates):
 
-Recall works without a port: BM25 on the typed words plus the store's own word-vector table.
-The port adds query expansion (related words) and is what the measured default
-("hybrid + port v2, every word") uses. If the port file survived, record it again:
-
+```sh
+xksm restore /backup/agents-2026-12-04.xksm   # verifies snapshot, installs mode 600, rebuilds session mirrors
+xksm verify                                   # confirm every memory, source, and session file hashes cleanly
 ```
+
+To merge memories from another snapshot into your live store (idempotent deduplication by
+`(namespace, sha256)`):
+
+```sh
+xksm merge /backup/other-machine.xksm
+```
+
+A store from an older release migrates forward automatically on first open; a store newer than
+the binary is refused without modification. Pre-0.2 stores in `~/.local/share/xksm` are moved
+into `~/XKS-memories/.index` with mode `600` automatically by `tools/install.sh`.
+
+Without a backup snapshot, earlier sessions can still be reconstructed from local agent
+transcripts:
+
+```sh
+xksm transcripts                 # Claude Code (~/.claude/projects/*/*.jsonl)
+xksm transcripts --harness agy   # AGY (~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl)
+```
+
+## 6. The semantic port (optional)
+
+Recall works out of the box without a port: BM25 on the typed words plus the store's own
+word-vector table. A semantic port adds offline word-relation expansion. If you have a saved
+port file, attach it with:
+
+```sh
 xksm port ~/XKS-memories/.index/agents.xksm /path/to/xksm-port-nomic-f32-v2.port
 ```
 
-To rebuild it (once, offline; needs llama.cpp built from source and the F32 GGUF of
-`nomic-embed-text-v2-moe`, 1,907,985,280 bytes; the v2 build took 51.6 s on an RTX 3090 Ti):
+To rebuild a port file once offline (requires a local `llama.cpp` build and an embedding GGUF):
 
-```
+```sh
 cmake -S . -B build -DXKSM_LLAMA_DIR=/path/to/llama.cpp -DXKSM_LLAMA_BUILD=/path/to/llama.cpp/build
 cmake --build build --target port_build
 tools/port_words.sh words.txt /usr/share/doc /usr/share/man
@@ -110,49 +151,44 @@ build/port_build MODEL.f32.gguf ~/XKS-memories/.index/agents.xksm OUT.port --wor
 xksm port ~/XKS-memories/.index/agents.xksm OUT.port
 ```
 
-Details and measurements: [EMBEDDING.md](EMBEDDING.md) section 5. The model runs only here,
-never at query time.
+Details: [EMBEDDING.md](EMBEDDING.md) section 5. No neural model ever runs at query time.
 
-## 6. Agent harnesses
+## 7. Agent harnesses
 
-- Claude Code: `tools/install.sh` registers the plugin; by hand:
+- **Claude Code:** registered automatically by `tools/install.sh`. Manually:
   `claude plugin marketplace add ~/.local/share/xks-memory/claude-code` and
-  `claude plugin install xks-memory@xks-memory`. After an upgrade:
-  `claude plugin marketplace update xks-memory` and `claude plugin update xks-memory@xks-memory`,
-  then restart Claude Code.
-- Antigravity CLI (`agy`): `tools/install.sh` installs `integrations/agy/` into
-  `~/.gemini/config/plugins/xks-memory/` (`--no-agy` skips it) and validates it with
-  `agy plugin validate --strict`. Backfill earlier sessions with `xksm transcripts --harness agy`.
-- omp: `ln -s ~/.local/share/xks-memory/omp/xks-memory.ts ~/.omp/agent/hooks/pre/` and copy
-  `~/.local/share/xks-memory/omp/mcp.json` to `~/.omp/agent/mcp.json` (or the profile's
-  `agent/` directory). Details: [AGENTS_INTEGRATION.md](AGENTS_INTEGRATION.md).
+  `claude plugin install xks-memory@xks-memory`.
+- **Antigravity CLI (`agy`):** installed atomically to `~/.gemini/config/plugins/xks-memory/`
+  by `tools/install.sh` and checked with `agy plugin validate --strict`. Uses
+  `scripts/xksm-agy-mcp` so MCP works even when `$PREFIX/bin` is not on `PATH`.
+- **omp:** auto-wired by `tools/install.sh` (`hooks/pre/xks-memory.ts` symlink +
+  non-clobbering JSON merge of `xks-memory` into `mcp.json` across `~/.omp/agent/` and any
+  existing `~/.omp/profiles/*/agent/`). Existing sibling MCP servers are never overwritten.
+- **Cursor (3.30+):** installed to `$PREFIX/share/xks-memory/cursor/`; see
+  `integrations/cursor/README.md` to add the hooks to `~/.cursor/hooks.json`.
 
-## 7. Building by hand and testing
+Details: [AGENTS_INTEGRATION.md](AGENTS_INTEGRATION.md).
 
-```
+## 8. Building by hand, testing, and release verification
+
+```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
-ctest --test-dir build            # C tests, CLI end-to-end, TUI unit and golden-screen tests
+ctest --test-dir build --output-on-failure
 ```
 
-Sanitizer builds (the terminal interface is skipped there):
+Sanitizer builds (TUI skipped automatically):
 
-```
+```sh
 cmake -S . -B build-asan -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all" && cmake --build build-asan && ctest --test-dir build-asan
 cmake -S . -B build-tsan -DCMAKE_C_FLAGS=-fsanitize=thread && cmake --build build-tsan && ctest --test-dir build-tsan
 ```
 
-The version is one number for the library, the CLI, the terminal interface and the Claude Code
-plugin; configuring fails if `include/xksm.h`, `CMakeLists.txt`, `tui/Cargo.toml` and the
-plugin manifest disagree.
+Isolated installer smoke test and full release verification (never touches your real install
+or memories):
 
-## 8. Checking a release from its source alone
-
+```sh
+tests/install_smoke.sh
+tools/release-check.sh
+tools/release-check.sh --tag v0.4.0 https://github.com/Lasimeri/XKS-Memory
 ```
-tools/release-check.sh                                                   # a clean clone of this checkout
-tools/release-check.sh --tag v0.3.0 https://github.com/Lasimeri/XKS-Memory   # the release tarball, no git
-```
-
-It installs into a scratch prefix and a scratch memory root, stores a turn, lists it, verifies
-every hash and opens the terminal interface headless. Nothing is uploaded; your real install
-and memories are not touched.

@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "hooks": {
+    "beforeSubmitPrompt": [
+      {
+        "command": "~/.local/share/xks-memory/cursor/scripts/xksm-cursor-hook",
+        "timeout": 20
+      }
+    ],
+    "postToolUse": [
+      {
+        "command": "~/.local/share/xks-memory/cursor/scripts/xksm-cursor-hook",
+        "timeout": 20
+      }
+    ],
+    "preCompact": [
+      {
+        "command": "~/.local/share/xks-memory/cursor/scripts/xksm-cursor-hook",
+        "timeout": 15
+      }
+    ],
+    "stop": [
+      {
+        "command": "~/.local/share/xks-memory/cursor/scripts/xksm-cursor-hook",
+        "timeout": 60
+      }
+    ],
+    "sessionEnd": [
+      {
+        "command": "~/.local/share/xks-memory/cursor/scripts/xksm-cursor-hook",
+        "timeout": 10
+      }
+    ]
+  }
+}

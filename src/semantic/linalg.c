@@ -2,7 +2,10 @@
  * except the tall m dimension, so double precision is affordable where it matters. */
 #include "linalg.h"
 
+#include "../vector/kernels.h"
+
 #include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -185,30 +188,11 @@ int xksm__chol_upper_inv(const double *gin, size_t l, double *rinv)
     return 1;
 }
 
-/* ---- fast paths: worker pool + AVX2/FMA (run-time dispatch), plain C fallback -------
- * Same formulation as the OpenCL backend: Gram matrices accumulated in f32 over 256-row
- * chunks and summed in double; Y R^-1 as a GEMM instead of a row-serial solve. */
-#include <stdatomic.h>
+/* ---- fast paths: worker pool + multi-tier SIMD (AVX2+FMA3 -> SSSE3+SSE3 -> scalar) -- */
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
-#define XKSM_LA_AVX2 1
+#define XKSM_LA_SIMD 1
 #endif
-
-static _Atomic int g_la_avx2 = -1;
-static int la_avx2(void)
-{
-    int v = atomic_load_explicit(&g_la_avx2, memory_order_relaxed);
-    if (v < 0) {
-#ifdef XKSM_LA_AVX2
-        __builtin_cpu_init();
-        v = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
-#else
-        v = 0;
-#endif
-        atomic_store_explicit(&g_la_avx2, v, memory_order_relaxed);
-    }
-    return v;
-}
 
 /* p[j0..n) += a * x[j0..n) */
 static void axpy_c(float *p, const float *x, float a, size_t j0, size_t n)
@@ -216,7 +200,29 @@ static void axpy_c(float *p, const float *x, float a, size_t j0, size_t n)
     for (size_t j = j0; j < n; ++j)
         p[j] += a * x[j];
 }
-#ifdef XKSM_LA_AVX2
+
+#ifdef XKSM_LA_SIMD
+__attribute__((target("ssse3,sse3"))) static void axpy_sse3(float *p, const float *x, float a,
+                                                            size_t j0, size_t n)
+{
+    __m128 va = _mm_set1_ps(a);
+    size_t j = j0;
+    for (; j + 16 <= n; j += 16) {
+        _mm_storeu_ps(p + j, _mm_add_ps(_mm_loadu_ps(p + j), _mm_mul_ps(va, _mm_loadu_ps(x + j))));
+        _mm_storeu_ps(p + j + 4,
+                      _mm_add_ps(_mm_loadu_ps(p + j + 4), _mm_mul_ps(va, _mm_loadu_ps(x + j + 4))));
+        _mm_storeu_ps(p + j + 8,
+                      _mm_add_ps(_mm_loadu_ps(p + j + 8), _mm_mul_ps(va, _mm_loadu_ps(x + j + 8))));
+        _mm_storeu_ps(
+            p + j + 12,
+            _mm_add_ps(_mm_loadu_ps(p + j + 12), _mm_mul_ps(va, _mm_loadu_ps(x + j + 12))));
+    }
+    for (; j + 4 <= n; j += 4)
+        _mm_storeu_ps(p + j, _mm_add_ps(_mm_loadu_ps(p + j), _mm_mul_ps(va, _mm_loadu_ps(x + j))));
+    for (; j < n; ++j)
+        p[j] += a * x[j];
+}
+
 __attribute__((target("avx2,fma"))) static void axpy_avx2(float *p, const float *x, float a,
                                                           size_t j0, size_t n)
 {
@@ -241,9 +247,12 @@ __attribute__((target("avx2,fma"))) static void axpy_avx2(float *p, const float 
 typedef void (*axpy_fn)(float *, const float *, float, size_t, size_t);
 static axpy_fn pick_axpy(void)
 {
-#ifdef XKSM_LA_AVX2
-    if (la_avx2())
+#ifdef XKSM_LA_SIMD
+    int t = xksm__simd_tier();
+    if (t == XKSM_SIMD_AVX2)
         return axpy_avx2;
+    if (t == XKSM_SIMD_SSSE3)
+        return axpy_sse3;
 #endif
     return axpy_c;
 }
@@ -252,6 +261,7 @@ typedef struct gram_job {
     const float *y;
     size_t m, l;
     double *part; /* nworkers x l x l */
+    _Atomic int fail;
 } gram_job;
 
 static void gram_slice(void *pv, unsigned w, unsigned nw)
@@ -261,8 +271,10 @@ static void gram_slice(void *pv, unsigned w, unsigned nw)
     double *g = j->part + (size_t)w * l * l;
     memset(g, 0, sizeof(double) * l * l);
     float *p = calloc(l * l, sizeof *p);
-    if (!p)
+    if (!p) {
+        atomic_store_explicit(&j->fail, 1, memory_order_relaxed);
         return;
+    }
     axpy_fn axpy = pick_axpy();
     for (size_t c0 = lo; c0 < hi; c0 += 256) { /* f32 over 256 rows, then into double */
         size_t c1 = c0 + 256 < hi ? c0 + 256 : hi;
@@ -287,13 +299,17 @@ static void gram_slice(void *pv, unsigned w, unsigned nw)
 int xksm__gram_fast(xksm_pool *pool, const float *y, size_t m, size_t l, double *g)
 {
     unsigned nw = pool ? xksm__pool_size(pool) : 1;
-    gram_job j = {y, m, l, malloc(sizeof(double) * nw * l * l)};
+    gram_job j = {y, m, l, malloc(sizeof(double) * nw * l * l), 0};
     if (!j.part)
         return 0;
     if (pool)
         xksm__pool_run(pool, gram_slice, &j);
     else
         gram_slice(&j, 0, 1);
+    if (atomic_load_explicit(&j.fail, memory_order_relaxed)) {
+        free(j.part);
+        return 0;
+    }
     memset(g, 0, sizeof(double) * l * l);
     for (unsigned w = 0; w < nw; ++w) /* fixed order: deterministic result */
         for (size_t i = 0; i < l; ++i)
@@ -360,10 +376,10 @@ int xksm__cholqr2_fast(xksm_pool *pool, float *y, size_t m, size_t l, float *tmp
 
 const char *xksm__linalg_kernel(void)
 {
-    return la_avx2() ? "avx2+fma" : "scalar";
+    return xksm__vector_kernel();
 }
 
 void xksm__linalg_force_scalar(int on)
 {
-    atomic_store_explicit(&g_la_avx2, on ? 0 : -1, memory_order_relaxed);
+    xksm__simd_force_tier(on ? XKSM_SIMD_SCALAR : XKSM_SIMD_AUTO);
 }

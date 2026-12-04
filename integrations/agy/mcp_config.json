@@ -1,7 +1,7 @@
 {
   "mcpServers": {
     "xks-memory": {
-      "command": "xksm",
+      "command": "./scripts/xksm-agy-mcp",
       "args": ["mcp", "--harness", "agy"]
     }
   }

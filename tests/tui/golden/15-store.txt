@@ -1,9 +1,9 @@
 ┌ XKS-Memory  [all harnesses]  12 memories  live, last change ##:##:## +1  fixture.xksm ───────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ 1 Sessions | 2 Search | 3 Memories | 4 Embedding | 5 Store |                                                                                                                                         │
+│ 1 Sessions | 2 Search | 3 Memories | 4 Embedding | 5 Store | 6 Backup                                                                                                                                │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ┌ Store ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
 │store fixture.xksm   session files root                                                                                                                                                               │
-│library 0.3.0, schema 4, file 0.1 MB                                                                                                                                                                  │
+│library 0.4.0, schema 4, SIMD avx2+fma, file 0.1 MB                                                                                                                                                   │
 │12 memories now, 4 sessions in view                                                                                                                                                                   │
 │RAM cache of this process: 25 % of records, capacity 3, resident 3, 0.0 MB, hits 18, misses 52                                                                                                        │
 │everything stays on this machine; store file mode 600: private to this user                                                                                                                           │

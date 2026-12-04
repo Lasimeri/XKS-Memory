@@ -175,5 +175,101 @@ check "other harness files kept" 1 "$(find "$XKSM_HOME/omp" -name "*_user_*.md" 
 # unreadable hook input never fails the session
 check "garbage hook input exit 0" 0 "$(printf 'garbage' | "$X" hook 2>/dev/null; echo $?)"
 
+# v0.4.0 checks: --version, --help, xksm info /nonexistent must not create a file
+ver_out=$("$X" --version)
+check "--version exit 0" 0 $?
+check "--version format" 1 "$(printf '%s' "$ver_out" | grep -c 'xksm 0\.4\.0, schema 4, simd ')"
+check "--help exit 0" 0 "$("$X" --help > /dev/null; echo $?)"
+NONEX="$D/does_not_exist.xksm"
+rm -f "$NONEX"
+"$X" info "$NONEX" > /dev/null 2>&1
+check "info nonexistent exits nonzero" 1 "$( [ $? -ne 0 ] && echo 1 || echo 0 )"
+check "info nonexistent creates no file" 0 "$( [ -e "$NONEX" ] && echo 1 || echo 0 )"
+
+# Cursor hooks: beforeSubmitPrompt emits no stdout, stores in cursor namespace isolated from claude-code
+cur_out=$(printf '{"cursor_version":"3.30.0","hook_event_name":"beforeSubmitPrompt","session_id":"cur-s1","cwd":"/tmp/c","prompt":"cursor isolated quantum flux question"}' | "$X" hook)
+check "cursor beforeSubmitPrompt empty stdout" "" "$cur_out"
+check "cursor memory stored in cursor ns" 1 "$(q "SELECT count(*) FROM memory WHERE namespace = 'cursor' AND text LIKE '%quantum flux%'")"
+check "claude-code context isolated from cursor" 0 "$(printf 'quantum flux' | "$X" context --harness claude-code | grep -c 'quantum flux')"
+
+# MCP edge cases: empty-string id "" and stats tool
+mcp2=$(printf '%s\n' \
+    '{"jsonrpc":"2.0","id":"","method":"ping"}' \
+    '{"jsonrpc":"2.0","id":"st","method":"tools/call","params":{"name":"stats","arguments":{}}}' | "$X" mcp)
+check "mcp empty-string id reply" 1 "$(printf '%s\n' "$mcp2" | grep -c '"id":"","result":{}')"
+check "mcp stats reply" 1 "$(printf '%s\n' "$mcp2" | grep -c '"id":"st".*simd ')"
+
+# Non-Z ISO-8601 offset parsing (-06:00 == UTC + 6h) + AGY explicit transcript fallback session ID
+EXPLICIT_AGY="$D/brain/explicit-conv-42/.system_generated/logs"
+mkdir -p "$EXPLICIT_AGY"
+cat > "$EXPLICIT_AGY/transcript.jsonl" <<'EOE'
+{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-05T08:02:09.750-06:00","content":"<USER_REQUEST>\nExplicit AGY offset test token zircon-99\n</USER_REQUEST>"}
+EOE
+"$X" transcripts --harness agy "$EXPLICIT_AGY/transcript.jsonl" > /dev/null
+check "agy explicit file fallback session id" 1 "$(q "SELECT count(*) FROM session WHERE harness = 'agy' AND id = 'explicit-conv-42'")"
+check "non-Z ISO offset UTC conversion" 1793887329750000 "$(q "SELECT event_us FROM memory WHERE text LIKE '%zircon-99%'")"
+
+# xksm backup (local + --verify + --split-mb), xksm export + restore --from-jsonl, xksm doctor
+BK1="$D/bk_local"
+"$X" backup --to "$BK1" > /dev/null
+check "local backup exit" 0 $?
+check "local backup verify passes" 0 "$("$X" backup --verify "$BK1" > /dev/null; echo $?)"
+BK2="$D/bk_split"
+"$X" backup --to "$BK2" --split-mb 1 > /dev/null
+check "split backup exit" 0 $?
+check "split backup verify passes" 0 "$("$X" backup --verify "$BK2" > /dev/null; echo $?)"
+# Tamper one byte in backup -> --verify MUST fail!
+printf 'X' >> "$BK1/manifest.txt"
+"$X" backup --verify "$BK1" > /dev/null 2>&1
+check "tampered backup verify fails" 1 "$( [ $? -ne 0 ] && echo 1 || echo 0 )"
+
+EXP="$D/export.jsonl"
+"$X" export --format jsonl --to "$EXP" > /dev/null
+check "export jsonl exit" 0 $?
+check "export jsonl non-empty" 1 "$( [ -s "$EXP" ] && echo 1 || echo 0 )"
+OLD_STORE="$XKSM_STORE"
+XKSM_STORE="$D/restored_jsonl.xksm" "$X" restore --from-jsonl "$EXP" --merge > /dev/null
+check "restore from jsonl exit" 0 $?
+check "restore from jsonl populated" 1 "$( [ "$(sqlite3 "$D/restored_jsonl.xksm" "SELECT count(*) FROM memory")" -gt 0 ] && echo 1 || echo 0 )"
+XKSM_STORE="$OLD_STORE"
+
+# Mock-gh test: xksm backup --github MUST REFUSE public repo (isPrivate: false) and SUCCEED on private repo (isPrivate: true)
+MOCKBIN="$D/mockbin"
+mkdir -p "$MOCKBIN"
+BARE_PRIV="$D/priv_remote.git"
+rm -rf "$BARE_PRIV"
+git init -q --bare "$BARE_PRIV"
+cat > "$MOCKBIN/gh" <<EOGH
+#!/bin/sh
+if [ "\$1" = "repo" ] && [ "\$2" = "view" ]; then
+    case "\$3" in
+    *public-repo*)
+        printf '{"isPrivate":false,"url":"file://%s"}\n' "$BARE_PRIV"
+        exit 0
+        ;;
+    *private-repo*)
+        printf '{"isPrivate":true,"url":"file://%s"}\n' "$BARE_PRIV"
+        exit 0
+        ;;
+    *)
+        exit 1
+        ;;
+    esac
+fi
+exit 1
+EOGH
+chmod 755 "$MOCKBIN/gh"
+PUB_ERR=$(PATH="$MOCKBIN:$PATH" "$X" backup --github owner/public-repo 2>&1)
+PUB_RC=$?
+check "github backup refuses public repo rc" 1 "$( [ "$PUB_RC" -ne 0 ] && echo 1 || echo 0 )"
+check "github backup refuses public repo msg" 1 "$(printf '%s' "$PUB_ERR" | grep -c 'refusing to push memories to non-private GitHub repo')"
+PATH="$MOCKBIN:$PATH" "$X" backup --github owner/private-repo > /dev/null
+check "github backup succeeds on private repo" 0 $?
+check "github backup pushed commit to bare private repo" 1 "$(git --git-dir="$BARE_PRIV" rev-list --count main 2>/dev/null | grep -c '^1$')"
+
+# xksm doctor on clean store exits 0
+"$X" doctor > /dev/null
+check "doctor passes on healthy store" 0 $?
+
 echo "cli_harness: $((checks - fails))/$checks checks passed"
 [ "$fails" -eq 0 ]

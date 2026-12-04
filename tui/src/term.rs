@@ -1,55 +1,59 @@
-//! term.rs: the whole terminal layer, std + libc only (no terminal crates).
-//! Raw mode through termios, size through TIOCGWINSZ, input through poll + read with an own
-//! key decoder, output through a double-buffered cell grid that emits only the cells that
-//! changed since the last frame (one write per frame). A headless screen (fixed size, no
-//! terminal) renders the same frames for the script runner and the golden tests.
+//! term.rs: the whole terminal layer, std + portable C17 shim (src/termshim.c) only (no terminal
+//! crates). Raw mode through termshim (termios + SIGTERM/SIGHUP restore), size through
+//! TIOCGWINSZ, input through poll + read with an own key decoder (handling split escape and
+//! multi-byte UTF-8 sequences and clean EOF/POLLHUP shutdown), output through a double-buffered
+//! cell grid that emits only the cells that changed since the last frame (one write per frame).
+//! A headless screen (fixed size, no terminal) renders the same frames for the script runner
+//! and the golden tests.
+use std::ffi::CString;
 use std::io::Write;
 use std::os::raw::{c_char, c_int};
 
-// ---- libc --------------------------------------------------------------------------------------
+// ---- portable C17 POSIX shim (src/termshim.c) --------------------------------------------------
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct Termios {
-    c_iflag: u32,
-    c_oflag: u32,
-    c_cflag: u32,
-    c_lflag: u32,
-    c_line: u8,
-    c_cc: [u8; 32],
-    c_ispeed: u32,
-    c_ospeed: u32,
-}
-
-#[repr(C)]
-struct Winsize {
-    ws_row: u16,
-    ws_col: u16,
-    ws_xpixel: u16,
-    ws_ypixel: u16,
-}
-
-#[repr(C)]
-struct PollFd {
-    fd: c_int,
-    events: i16,
-    revents: i16,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TmFields {
+    pub year: i32,
+    pub mon: i32,
+    pub mday: i32,
+    pub hour: i32,
+    pub min: i32,
+    pub sec: i32,
+    pub gmtoff_min: i32,
 }
 
 extern "C" {
-    fn tcgetattr(fd: c_int, t: *mut Termios) -> c_int;
-    fn tcsetattr(fd: c_int, act: c_int, t: *const Termios) -> c_int;
-    fn cfmakeraw(t: *mut Termios);
-    fn ioctl(fd: c_int, req: u64, ...) -> c_int;
-    fn poll(fds: *mut PollFd, n: u64, timeout: c_int) -> c_int;
-    fn read(fd: c_int, buf: *mut std::ffi::c_void, n: usize) -> isize;
-    fn setlocale(cat: c_int, loc: *const c_char) -> *mut c_char;
-    fn wcwidth(c: i32) -> c_int;
+    fn xksm_term_init_locale();
+    fn xksm_term_wcwidth(cp: u32) -> c_int;
+    fn xksm_term_isatty_stdio() -> c_int;
+    fn xksm_term_enter_raw() -> c_int;
+    fn xksm_term_leave_raw();
+    fn xksm_term_winsize(cols: *mut u16, rows: *mut u16) -> c_int;
+    fn xksm_term_poll_stdin(timeout_ms: c_int) -> c_int;
+    fn xksm_term_read_stdin(buf: *mut u8, cap: usize) -> i64;
+    fn xksm_term_localtime(epoch_sec: i64, out: *mut TmFields) -> c_int;
+    fn xksm_term_chmod(path: *const c_char, mode: u32) -> c_int;
 }
 
-const TCSANOW: c_int = 0;
-const TIOCGWINSZ: u64 = 0x5413;
-const POLLIN: i16 = 1;
-const LC_ALL: c_int = 6;
+pub fn localtime(epoch_sec: i64) -> Option<TmFields> {
+    let mut out = TmFields { year: 0, mon: 0, mday: 0, hour: 0, min: 0, sec: 0, gmtoff_min: 0 };
+    if unsafe { xksm_term_localtime(epoch_sec, &mut out) } == 0 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+pub fn isatty_stdio() -> bool {
+    unsafe { xksm_term_isatty_stdio() == 1 }
+}
+
+pub fn chmod_file(path: &str, mode: u32) -> bool {
+    let Ok(cp) = CString::new(path) else {
+        return false;
+    };
+    unsafe { xksm_term_chmod(cp.as_ptr(), mode) == 0 }
+}
 
 /// East Asian Wide / Fullwidth blocks (and emoji): two cells. Used when the C library cannot
 /// tell (a locale that is not UTF-8 makes wcwidth return -1 for every non-ASCII character).
@@ -75,16 +79,25 @@ fn fallback_width(c: u32) -> usize {
     if (0x80..0xa0).contains(&c) {
         return 0; /* C1 controls */
     }
-    if WIDE.iter().any(|&(lo, hi)| c >= lo && c <= hi) || (0xffe0..=0xffe6).contains(&c) { 2 } else { 1 }
+    if WIDE.iter().any(|&(lo, hi)| c >= lo && c <= hi) || (0xffe0..=0xffe6).contains(&c) {
+        2
+    } else {
+        1
+    }
 }
 
 /// display width of a character in cells (0 for combining / control characters)
 pub fn char_width(c: char) -> usize {
-    if (c as u32) < 0x7f {
-        return if (c as u32) < 0x20 { 0 } else { 1 }; /* ASCII fast path */
+    let u = c as u32;
+    if u < 0x7f {
+        return usize::from(u >= 0x20); /* branchless ASCII fast path */
     }
-    let w = unsafe { wcwidth(c as i32) };
-    if w < 0 { fallback_width(c as u32) } else { w as usize }
+    let w = unsafe { xksm_term_wcwidth(u) };
+    if w < 0 {
+        fallback_width(u)
+    } else {
+        w as usize
+    }
 }
 
 pub fn str_width(s: &str) -> usize {
@@ -165,8 +178,8 @@ pub struct Screen {
     back: Vec<Cell>,
     front: Vec<Cell>, /* what the terminal shows; empty = repaint everything */
     out: Vec<u8>,
-    saved: Option<Termios>, /* None: headless (no terminal behind it) */
-    no_color: bool,         /* NO_COLOR set: bold and reverse video only */
+    interactive: bool, /* false: headless (no terminal behind it) */
+    no_color: bool,    /* NO_COLOR set: bold and reverse video only */
     pub bytes_written: u64,
     pub frames: u64,
 }
@@ -178,19 +191,11 @@ fn no_color_env() -> bool {
 
 impl Screen {
     pub fn open() -> std::io::Result<Screen> {
-        unsafe { setlocale(LC_ALL, b"\0".as_ptr() as *const c_char) }; /* wcwidth needs the locale */
-        let mut t: Termios = unsafe { std::mem::zeroed() };
-        if unsafe { tcgetattr(0, &mut t) } != 0 {
+        unsafe { xksm_term_init_locale() };
+        if unsafe { xksm_term_enter_raw() } != 0 {
             return Err(std::io::Error::last_os_error());
         }
-        let saved = t;
-        unsafe { cfmakeraw(&mut t) };
-        t.c_oflag |= 0o4 | 0o1; /* keep ONLCR | OPOST: \n still moves to the line start */
-        if unsafe { tcsetattr(0, TCSANOW, &t) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        SAVED.with(|s| *s.borrow_mut() = Some(saved));
-        let mut s = Screen::blank(Some(saved));
+        let mut s = Screen::blank(true);
         s.raw_write(b"\x1b[?1049h\x1b[?25l\x1b[2J");
         s.resize();
         Ok(s)
@@ -198,19 +203,29 @@ impl Screen {
 
     /// a screen of a fixed size that renders into memory only (script runner, tests)
     pub fn headless(w: u16, h: u16) -> Screen {
-        unsafe { setlocale(LC_ALL, b"\0".as_ptr() as *const c_char) };
-        let mut s = Screen::blank(None);
+        unsafe { xksm_term_init_locale() };
+        let mut s = Screen::blank(false);
         s.set_size(w, h);
         s
     }
 
-    fn blank(saved: Option<Termios>) -> Screen {
-        Screen { w: 0, h: 0, back: vec![], front: vec![], out: Vec::with_capacity(1 << 16), saved, no_color: no_color_env(), bytes_written: 0, frames: 0 }
+    fn blank(interactive: bool) -> Screen {
+        Screen {
+            w: 0,
+            h: 0,
+            back: vec![],
+            front: vec![],
+            out: Vec::with_capacity(1 << 16),
+            interactive,
+            no_color: no_color_env(),
+            bytes_written: 0,
+            frames: 0,
+        }
     }
 
     fn raw_write(&mut self, b: &[u8]) {
         self.bytes_written += b.len() as u64;
-        if self.saved.is_none() {
+        if !self.interactive {
             return;
         }
         let mut o = std::io::stdout().lock();
@@ -231,12 +246,12 @@ impl Screen {
 
     /// pick up a terminal resize; returns true when the size changed
     pub fn resize(&mut self) -> bool {
-        if self.saved.is_none() {
+        if !self.interactive {
             return false;
         }
-        let mut ws = Winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 };
-        unsafe { ioctl(1, TIOCGWINSZ, &mut ws as *mut Winsize) };
-        self.set_size(ws.ws_col.max(20), ws.ws_row.max(6))
+        let (mut cols, mut rows) = (80u16, 24u16);
+        let _ = unsafe { xksm_term_winsize(&mut cols, &mut rows) };
+        self.set_size(cols.max(20), rows.max(6))
     }
 
     pub fn area(&self) -> Rect {
@@ -257,7 +272,7 @@ impl Screen {
 
     /// text at (x, y), at most `max` cells wide; returns the cells used
     pub fn text(&mut self, x: u16, y: u16, s: &str, max: u16, st: Style) -> u16 {
-        if y >= self.h {
+        if y >= self.h || max == 0 {
             return 0;
         }
         let limit = (x as u32 + max as u32).min(self.w as u32) as u16;
@@ -340,6 +355,9 @@ impl Screen {
     pub fn flush(&mut self) {
         let full = self.front.len() != self.back.len();
         let w = self.w as usize;
+        if w == 0 {
+            return;
+        }
         self.out.clear();
         let mut cur_st: Option<Style> = None;
         let mut at: Option<usize> = None; /* index where the terminal cursor is */
@@ -358,7 +376,9 @@ impl Screen {
             let mut b = [0u8; 4];
             self.out.extend_from_slice(c.ch.encode_utf8(&mut b).as_bytes());
             let cw = char_width(c.ch).max(1);
-            at = Some(i + cw);
+            /* VT100/xterm right-edge pending-wrap: writing the last column leaves cursor
+             * in deferred-wrap state, NOT at col 0 of the next row; force explicit CUP next. */
+            at = if (i % w) + cw >= w { None } else { Some(i + cw) };
             if cw == 2 && i + 1 < self.back.len() && !full {
                 self.front[i + 1] = self.back[i + 1];
             }
@@ -414,29 +434,18 @@ impl Screen {
 
 impl Drop for Screen {
     fn drop(&mut self) {
-        if let Some(t) = self.saved {
-            self.raw_write(b"\x1b[0m\x1b[?25h\x1b[?1049l");
-            unsafe { tcsetattr(0, TCSANOW, &t) };
-            SAVED.with(|s| *s.borrow_mut() = None);
+        if self.interactive {
+            unsafe { xksm_term_leave_raw() };
+            self.interactive = false;
         }
     }
-}
-
-thread_local! {
-    static SAVED: std::cell::RefCell<Option<Termios>> = const { std::cell::RefCell::new(None) };
 }
 
 /// restore the terminal if the program panics while in raw mode
 pub fn install_panic_restore() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        SAVED.with(|s| {
-            if let Some(t) = *s.borrow() {
-                let _ = std::io::stdout().write_all(b"\x1b[0m\x1b[?25h\x1b[?1049l");
-                let _ = std::io::stdout().flush();
-                unsafe { tcsetattr(0, TCSANOW, &t) };
-            }
-        });
+        unsafe { xksm_term_leave_raw() };
         prev(info);
     }));
 }
@@ -464,41 +473,112 @@ pub enum Key {
     CtrlW,
 }
 
-/// keys available within `timeout_ms` (empty on timeout). A read that ends inside an escape
-/// sequence (the terminal split it) waits up to 30 ms for the rest before decoding.
-pub fn read_keys(timeout_ms: i32) -> Vec<Key> {
-    let mut p = PollFd { fd: 0, events: POLLIN, revents: 0 };
-    if unsafe { poll(&mut p, 1, timeout_ms) } <= 0 {
-        return vec![];
+/// expected UTF-8 sequence length from a lead byte (0 if continuation/invalid)
+#[inline]
+fn utf8_lead_len(c: u8) -> usize {
+    if c < 0x80 {
+        1
+    } else if (c & 0xE0) == 0xC0 {
+        2
+    } else if (c & 0xF0) == 0xE0 {
+        3
+    } else if (c & 0xF8) == 0xF0 {
+        4
+    } else {
+        0
     }
-    let mut buf = [0u8; 1024];
-    let mut n = 0usize;
-    loop {
-        let r = unsafe { read(0, buf[n..].as_mut_ptr() as *mut std::ffi::c_void, buf.len() - n) };
-        if r <= 0 {
-            break;
-        }
-        n += r as usize;
-        if n == buf.len() || !incomplete(&buf[..n]) {
-            break;
-        }
-        let mut p = PollFd { fd: 0, events: POLLIN, revents: 0 };
-        if unsafe { poll(&mut p, 1, 30) } <= 0 {
-            break;
-        }
-    }
-    decode(&buf[..n])
 }
 
-/// true when the bytes end inside an escape sequence: ESC, ESC [ or ESC O, then only
-/// parameter bytes (digits, ';')
+/// number of trailing bytes forming an incomplete multi-byte UTF-8 character (0..=3)
+fn utf8_incomplete_tail(b: &[u8]) -> usize {
+    let n = b.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut back = 0usize;
+    while back < 3 && back < n && (b[n - 1 - back] & 0xC0) == 0x80 {
+        back += 1;
+    }
+    if back == n {
+        return 0; /* orphaned continuation bytes */
+    }
+    let start = n - 1 - back;
+    let need = utf8_lead_len(b[start]);
+    if need > 1 && (n - start) < need {
+        n - start
+    } else {
+        0
+    }
+}
+
+/// true when the bytes end inside an escape sequence (ESC, ESC [ or ESC O + parameter bytes)
+/// or inside a multi-byte UTF-8 sequence split across reads
 pub fn incomplete(b: &[u8]) -> bool {
-    let Some(e) = b.iter().rposition(|&c| c == 0x1b) else { return false };
+    if utf8_incomplete_tail(b) > 0 {
+        return true;
+    }
+    let Some(e) = b.iter().rposition(|&c| c == 0x1b) else {
+        return false;
+    };
     let t = &b[e + 1..];
     match t.first() {
         None => true,
         Some(b'[') | Some(b'O') => t[1..].iter().all(|c| c.is_ascii_digit() || *c == b';'),
         Some(_) => false,
+    }
+}
+
+/// decode stream buffer in place: decodes all complete keys and preserves any trailing
+/// incomplete UTF-8 bytes (1..=3 bytes) in `buf` for the next read.
+pub fn decode_stream(buf: &mut Vec<u8>) -> Vec<Key> {
+    let tail = utf8_incomplete_tail(buf);
+    let split = buf.len() - tail;
+    let keys = decode(&buf[..split]);
+    if tail == 0 {
+        buf.clear();
+    } else {
+        buf.drain(..split);
+    }
+    keys
+}
+
+/// stateful stdin reader preserving split UTF-8 bytes across read() boundaries and detecting
+/// EOF / POLLHUP cleanly (returns None so the caller exits instead of busy-spinning).
+#[derive(Default)]
+pub struct InputReader {
+    carry: Vec<u8>,
+}
+
+impl InputReader {
+    pub fn read_keys(&mut self, timeout_ms: i32) -> Option<Vec<Key>> {
+        let p = unsafe { xksm_term_poll_stdin(timeout_ms) };
+        if p < 0 {
+            return None; /* POLLHUP / POLLERR: terminal closed */
+        }
+        if p == 0 {
+            return Some(vec![]);
+        }
+        let mut tmp = [0u8; 1024];
+        loop {
+            let r = unsafe { xksm_term_read_stdin(tmp.as_mut_ptr(), tmp.len()) };
+            if r == 0 || r == -1 {
+                if self.carry.is_empty() {
+                    return None; /* clean EOF */
+                }
+                break;
+            }
+            if r == -2 {
+                break; /* EINTR / EAGAIN */
+            }
+            self.carry.extend_from_slice(&tmp[..r as usize]);
+            if self.carry.len() >= 1024 || !incomplete(&self.carry) {
+                break;
+            }
+            if unsafe { xksm_term_poll_stdin(30) } <= 0 {
+                break;
+            }
+        }
+        Some(decode_stream(&mut self.carry))
     }
 }
 
@@ -575,8 +655,7 @@ pub fn decode(b: &[u8]) -> Vec<Key> {
             }
             _ if c < 0x20 => i += 1, /* other control bytes: ignored */
             _ => {
-                /* UTF-8: the sequence length from the lead byte */
-                let len = if c < 0x80 { 1 } else if c >> 5 == 0b110 { 2 } else if c >> 4 == 0b1110 { 3 } else if c >> 3 == 0b11110 { 4 } else { 1 };
+                let len = utf8_lead_len(c).max(1);
                 let end = (i + len).min(b.len());
                 if let Ok(s) = std::str::from_utf8(&b[i..end]) {
                     if let Some(ch) = s.chars().next() {
@@ -608,6 +687,15 @@ impl Sel {
             self.off = 0;
         }
     }
+    pub fn clamp(&mut self, len: usize) {
+        if len == 0 {
+            self.select(None);
+        } else if let Some(s) = self.sel {
+            if s >= len {
+                self.sel = Some(len - 1);
+            }
+        }
+    }
 }
 
 /// one list item: one or more lines, each a sequence of styled segments
@@ -618,6 +706,7 @@ pub fn list(scr: &mut Screen, r: Rect, items: &[Item], sel: &mut Sel, focus: boo
     if r.h == 0 || items.is_empty() {
         return;
     }
+    sel.clamp(items.len());
     let per = items[0].len().max(1); /* rows per item (uniform in each list) */
     let vis = (r.h as usize / per).max(1);
     if let Some(s) = sel.sel {
@@ -650,15 +739,32 @@ pub fn list(scr: &mut Screen, r: Rect, items: &[Item], sel: &mut Sel, focus: boo
     }
 }
 
-/// wrapped text in `r`, starting `scroll` rows down
-pub fn paragraph(scr: &mut Screen, r: Rect, text: &str, scroll: usize, st: Style) {
+/// wrap text to rows of width `max_w`, expanding tabs to 4-column stops and control chars to
+/// single spaces so wrapping width matches Screen::text cell-for-cell.
+fn wrap_rows(text: &str, max_w: usize, limit_rows: Option<usize>) -> Vec<String> {
+    if max_w == 0 {
+        return vec![];
+    }
     let mut rows: Vec<String> = vec![];
     for line in text.split('\n') {
         let mut cur = String::new();
         let mut cw = 0usize;
         for c in line.chars() {
+            if c == '\t' {
+                let spaces = 4 - (cw % 4);
+                for _ in 0..spaces {
+                    if cw + 1 > max_w && !cur.is_empty() {
+                        rows.push(std::mem::take(&mut cur));
+                        cw = 0;
+                    }
+                    cur.push(' ');
+                    cw += 1;
+                }
+                continue;
+            }
+            let c = if (c as u32) < 0x20 || c == '\u{7f}' { ' ' } else { c };
             let w = char_width(c);
-            if cw + w > r.w as usize && !cur.is_empty() {
+            if cw + w > max_w && !cur.is_empty() {
                 rows.push(std::mem::take(&mut cur));
                 cw = 0;
             }
@@ -666,10 +772,26 @@ pub fn paragraph(scr: &mut Screen, r: Rect, text: &str, scroll: usize, st: Style
             cw += w;
         }
         rows.push(cur);
-        if rows.len() > scroll + r.h as usize + 1 {
-            break; /* nothing further is visible */
+        if let Some(lim) = limit_rows {
+            if rows.len() > lim {
+                break;
+            }
         }
     }
+    rows
+}
+
+/// total wrapped row count for `text` inside width `w` (used to bound scroll offsets)
+pub fn paragraph_height(w: u16, text: &str) -> usize {
+    wrap_rows(text, w as usize, None).len()
+}
+
+/// wrapped text in `r`, starting `scroll` rows down
+pub fn paragraph(scr: &mut Screen, r: Rect, text: &str, scroll: usize, st: Style) {
+    if r.w == 0 || r.h == 0 {
+        return;
+    }
+    let rows = wrap_rows(text, r.w as usize, Some(scroll + r.h as usize + 1));
     for (i, row) in rows.iter().skip(scroll).take(r.h as usize).enumerate() {
         scr.text(r.x, r.y + i as u16, row, r.w, st);
     }
@@ -716,6 +838,30 @@ mod tests {
     }
 
     #[test]
+    fn split_utf8_across_reads() {
+        /* 2-byte 'é', 3-byte '漢', 4-byte '🙂' split byte-by-byte across read() calls */
+        let sample = "aé漢🙂z";
+        let raw = sample.as_bytes();
+        let mut buf = Vec::new();
+        let mut out = Vec::new();
+        for &byte in raw {
+            buf.push(byte);
+            let got = decode_stream(&mut buf);
+            out.extend(got);
+        }
+        assert!(buf.is_empty());
+        let expected: Vec<Key> = sample.chars().map(Key::Char).collect();
+        assert_eq!(out, expected);
+
+        /* verify incomplete() detects split 2/3/4-byte UTF-8 */
+        assert!(incomplete(&"é".as_bytes()[..1]));
+        assert!(incomplete(&"漢".as_bytes()[..1]));
+        assert!(incomplete(&"漢".as_bytes()[..2]));
+        assert!(incomplete(&"🙂".as_bytes()[..3]));
+        assert!(!incomplete("🙂".as_bytes()));
+    }
+
+    #[test]
     fn widths() {
         assert_eq!(char_width('a'), 1);
         assert_eq!(char_width('\u{7}'), 0);
@@ -743,6 +889,18 @@ mod tests {
         s.flush();
         assert_eq!(s.last_output(), b"\x1b[3;5H\x1b[0;1;36my\x1b[0m");
         assert_eq!(s.frames, 4);
+    }
+
+    #[test]
+    fn flush_resets_cursor_at_right_edge() {
+        let mut s = Screen::headless(4, 2);
+        s.flush();
+        /* write rightmost cell of row 0 and leftmost cell of row 1 */
+        s.text(3, 0, "R", 1, Style::default());
+        s.text(0, 1, "L", 1, Style::default());
+        s.flush();
+        /* must explicitly emit \x1b[2;1H after hitting column 4 (right-edge pending-wrap) */
+        assert_eq!(s.last_output(), b"\x1b[1;4H\x1b[0mR\x1b[2;1HL\x1b[0m");
     }
 
     #[test]
@@ -788,11 +946,41 @@ mod tests {
     }
 
     #[test]
+    fn tab_wrapping_matches_cell_width() {
+        let mut s = Screen::headless(6, 3);
+        let r = s.area();
+        /* "a\tbcde" -> "a   bc" (6 cells), "de" (2 cells) */
+        paragraph(&mut s, r, "a\tbcde", 0, Style::default());
+        assert_eq!(paragraph_height(6, "a\tbcde"), 2);
+        let d = s.dump();
+        let rows: Vec<&str> = d.lines().take(2).collect();
+        assert_eq!(rows, ["a   bc", "de"]);
+    }
+
+    #[test]
     fn no_color_keeps_bold_and_selection() {
         let mut s = Screen::headless(4, 1);
         s.no_color = true;
         s.text(0, 0, "a", 4, Style::fg(CYAN).on(SELBG).bold());
         s.flush();
         assert_eq!(s.last_output(), b"\x1b[1;1H\x1b[0;1;7ma\x1b[0m   \x1b[0m"); /* no colour numbers at all */
+    }
+
+    #[test]
+    fn termshim_abi_checks() {
+        let tm = localtime(0).expect("epoch 0 localtime succeeds");
+        assert!(tm.year == 1969 || tm.year == 1970);
+        assert!(localtime(i64::MIN).is_none());
+        assert!(localtime(i64::MAX).is_none());
+
+        let tmp = std::env::temp_dir().join(format!("xksm-termshim-test-{}", std::process::id()));
+        std::fs::write(&tmp, b"ok").expect("write temp file");
+        assert!(chmod_file(tmp.to_str().unwrap(), 0o600));
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&tmp).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = std::fs::remove_file(&tmp);
     }
 }
