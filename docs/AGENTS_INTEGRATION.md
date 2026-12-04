@@ -45,8 +45,8 @@ auto-registered by `tools/install.sh`.
 
 | Hook | Mode | What `xksm hook` does |
 |---|---|---|
-| `UserPromptSubmit` | sync (20 s) | Imports new transcript lines (bounded at 8 MiB, `XKSM_INGEST_BUDGET`), recalls top earlier turns (`XKSM_RECALL_K` default 4, `XKSM_CONTEXT_CHARS` default 4000, capped at 9500), records injected IDs in session cooldown, stores and embeds the prompt. |
-| `PostToolUse` | sync (20 s) | Imports transcript increment, builds a live turn query from prompt + tool call/result, recalls fresh prior turns outside cooldown (`XKSM_TURN_RECALL_K` default 3, `XKSM_INJECT_COOLDOWN` default 8, `XKSM_TURN_MIN_COS` default 0.20), emits `hookSpecificOutput.additionalContext`. |
+| `UserPromptSubmit` | sync (20 s) | Imports new transcript lines (bounded at 8 MiB, `XKSM_INGEST_BUDGET`), applies the corpus-scaled cosine+BM25 relevance gate (`XKSM_PROMPT_MIN_COS` default 0.50, `XKSM_TURN_HI_COS` default 0.78), dynamically scales recalled earlier turns across `[XKSM_RECALL_K_MIN..XKSM_RECALL_K_MAX]` (default `[1..10]`, or fixed via `XKSM_RECALL_K`) and `[1200..XKSM_CONTEXT_CHARS]` (default max 6000, capped at 9500) relative to eligible recalled memory count, stores and embeds the prompt. |
+| `PostToolUse` | sync (20 s) | Imports transcript increment, builds a live turn query from prompt + stripped tool call/result, enforces the relevance gate (`XKSM_TURN_MIN_COS` default 0.55, `XKSM_TURN_HI_COS` default 0.78, `XKSM_INJECT_COOLDOWN` default 0 opt-in), dynamically scales emitted turns across `[XKSM_TURN_K_MIN..XKSM_TURN_K_MAX]` (default `[1..8]`, or fixed via `XKSM_TURN_RECALL_K`) and `[900..XKSM_TURN_CHARS]` (default max 4800), emits `hookSpecificOutput.additionalContext`. |
 | `PreCompact` | **sync (15 s)** | Synchronously clears the session cooldown tracker in `kv` before compaction finishes (preventing a race with the next turn) and imports the transcript tail. |
 | `Stop` | async (300 s) | Imports remaining transcript tail, stores `last_assistant_message` if absent, and runs background vocab-table rebuild checks. |
 | `SessionEnd` | sync (10 s) | Imports the final transcript tail. |

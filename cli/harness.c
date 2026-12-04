@@ -1184,16 +1184,41 @@ static size_t turn_context_block(const hctx *h, const char *query, const char *s
                                  size_t k_override, size_t cap_override, int track_session,
                                  buf *out)
 {
-    size_t k = k_override ? k_override
-                          : (is_mid_turn ? env_size("XKSM_TURN_RECALL_K", 3)
-                                         : env_size("XKSM_RECALL_K", 4));
-    size_t cap = cap_override ? cap_override
-                              : (is_mid_turn ? env_size("XKSM_TURN_CHARS", 2400)
-                                             : env_size("XKSM_CONTEXT_CHARS", 4000));
-    if (cap > 9500)
-        cap = 9500;
-    if (!k || !query || !*query)
+    /* Dynamic per-turn recall range relative to eligible gate-passing recalled memory count:
+     * mid-turn defaults [1..8] hits / [900..4800] chars; prompt-turn [1..10] / [1200..6000].
+     * Explicit --k N or XKSM_TURN_RECALL_K / XKSM_RECALL_K pins k_min == k_max. */
+    size_t k_min, k_max;
+    if (k_override) {
+        k_min = k_max = k_override;
+    } else {
+        const char *fixed_env = is_mid_turn ? getenv("XKSM_TURN_RECALL_K")
+                                            : getenv("XKSM_RECALL_K");
+        if (fixed_env && *fixed_env) {
+            size_t fk = env_size(is_mid_turn ? "XKSM_TURN_RECALL_K" : "XKSM_RECALL_K",
+                                 is_mid_turn ? 3 : 4);
+            k_min = k_max = fk;
+        } else {
+            k_min = env_size(is_mid_turn ? "XKSM_TURN_K_MIN" : "XKSM_RECALL_K_MIN", 1);
+            k_max = env_size(is_mid_turn ? "XKSM_TURN_K_MAX" : "XKSM_RECALL_K_MAX",
+                             is_mid_turn ? 8 : 10);
+        }
+    }
+    if (!k_max || !query || !*query)
         return 0;
+    if (k_max > 32)
+        k_max = 32;
+    if (k_min > k_max)
+        k_min = k_max;
+
+    size_t cap_min = is_mid_turn ? 900 : 1200;
+    size_t cap_max = cap_override ? cap_override
+                                  : (is_mid_turn ? env_size("XKSM_TURN_CHARS", 4800)
+                                                 : env_size("XKSM_CONTEXT_CHARS", 6000));
+    if (cap_max > 9500)
+        cap_max = 9500;
+    if (cap_min > cap_max)
+        cap_min = cap_max;
+
     /* Cooldown is disabled by default (0); set XKSM_INJECT_COOLDOWN=N (>0) to opt in. */
     uint64_t cooldown = (uint64_t)env_size("XKSM_INJECT_COOLDOWN", 0);
     double min_cos = is_mid_turn ? env_double("XKSM_TURN_MIN_COS", 0.55)
@@ -1209,8 +1234,8 @@ static size_t turn_context_block(const hctx *h, const char *query, const char *s
 
     xksm_hybrid_opts ho = {0};
     ho.ns = h->ns;
-    ho.limit = k * 6 + 24;
-    ho.depth = ho.limit > 50 ? ho.limit : 50;
+    ho.limit = k_max * 4 + 24;
+    ho.depth = ho.limit > 64 ? ho.limit : 64;
     xksm_hybrid_result r;
     if (xksm__semantic_recall_nosnip(h->x, query, NULL, &ho, &r) != XKSM_OK)
         return 0;
@@ -1223,15 +1248,28 @@ static size_t turn_context_block(const hctx *h, const char *query, const char *s
 
     ranked_cand *rc = malloc(sizeof *rc * (r.count ? r.count : 1));
     xksm_id *cand = malloc(sizeof *cand * (r.count ? r.count : 1));
-    xksm_id *emitted = malloc(sizeof *emitted * k);
+    xksm_id *emitted = malloc(sizeof *emitted * k_max);
     size_t ncand = 0, shown = 0;
     if (rc && cand && emitted) {
         for (size_t i = 0; i < r.count; ++i) {
             const xksm_hybrid_hit *hh = &r.hits[i];
             if (track_session && cooldown > 0 && inj_suppressed(inj, ninj, hh->id, turn, cooldown))
                 continue;
+            /* Fast pre-check before touching SQLite memory_get / session lookup. */
+            if (have_vec) {
+                double max_cos = hh->vector_score + (use_proj ? 0.06 : 0.0);
+                int can_dual = hh->vector_rank > 0 && max_cos >= min_cos &&
+                               hh->lexical_rank > 0 && hh->lexical_score >= min_bm25;
+                int can_vec = hh->vector_rank > 0 && max_cos >= hi_cos;
+                if (!can_dual && !can_vec)
+                    continue;
+            } else if (is_mid_turn &&
+                       !(hh->lexical_rank > 0 &&
+                         hh->lexical_rank <= (k_max * 2 > 8 ? k_max * 2 : 8))) {
+                continue;
+            }
             int same_proj = 0;
-            if (use_proj && slist) {
+            if ((session && *session) || (use_proj && slist)) {
                 xksm_memory m;
                 if (xksm_memory_get(h->x, hh->id, &m) == XKSM_OK) {
                     char uri[700] = {0}, har[64], msid[128], role[32];
@@ -1242,7 +1280,8 @@ static size_t turn_context_block(const hctx *h, const char *query, const char *s
                         xksm_memory_free(&m);
                         continue;
                     }
-                    same_proj = cwd_matches_project(session_cwd_of(slist, nslist, msid), cwd);
+                    if (use_proj && slist)
+                        same_proj = cwd_matches_project(session_cwd_of(slist, nslist, msid), cwd);
                     xksm_memory_free(&m);
                 }
             }
@@ -1257,8 +1296,6 @@ static size_t turn_context_block(const hctx *h, const char *query, const char *s
                     continue;
                 rc[ncand++] = (ranked_cand){hh->id, hh->score + (same_proj ? 0.005 : 0.0), same_proj};
             } else {
-                if (is_mid_turn && !(hh->lexical_rank > 0 && hh->lexical_rank <= 8))
-                    continue;
                 rc[ncand++] = (ranked_cand){hh->id, hh->score + (same_proj ? 0.005 : 0.0), same_proj};
             }
         }
@@ -1267,6 +1304,28 @@ static size_t turn_context_block(const hctx *h, const char *query, const char *s
                 qsort(rc, ncand, sizeof *rc, cmp_ranked_cand);
             for (size_t i = 0; i < ncand; ++i)
                 cand[i] = rc[i].id;
+
+            /* Scale emitted memory count and char budget dynamically within [k_min, k_max]
+             * relative to ncand (saturating smoothly at 2 * k_max eligible recalled memories). */
+            size_t k_dyn = k_min;
+            if (k_max > k_min) {
+                size_t span = k_max - k_min;
+                size_t sat = k_max * 2;
+                size_t num = ncand >= sat ? sat : ncand;
+                k_dyn = k_min + (span * num + sat / 2) / sat;
+            }
+            if (k_dyn > ncand)
+                k_dyn = ncand;
+            if (k_dyn > k_max)
+                k_dyn = k_max;
+
+            size_t cap_dyn = cap_max;
+            if (!cap_override && k_max > k_min && cap_max > cap_min) {
+                size_t span = k_max - k_min;
+                size_t step = k_dyn > k_min ? k_dyn - k_min : 0;
+                cap_dyn = cap_min + ((cap_max - cap_min) * step + span / 2) / span;
+            }
+
             if (is_mid_turn) {
                 bputs(out, "XKS-Memory (local store, vocab-vector turn recall) surfaced these "
                            "additional earlier-session turns of this harness relevant to the "
@@ -1276,7 +1335,8 @@ static size_t turn_context_block(const hctx *h, const char *query, const char *s
                            "related to the prompt; each shows when it happened:\n");
             }
             size_t base = out->n;
-            shown = format_hits_ids(h->x, cand, ncand, session, k, 600, base + cap, 0, emitted, out);
+            shown = format_hits_ids(h->x, cand, ncand, session, k_dyn, 600, base + cap_dyn, 0,
+                                    emitted, out);
             if (!shown)
                 out->n = 0;
             else if (track_session && cooldown > 0)

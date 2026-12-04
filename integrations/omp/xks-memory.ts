@@ -30,8 +30,9 @@
  *                       rebuilds happen off the interactive critical path.
  *
  * Environment: XKSM_OMP_DISABLE=1 disables this extension; XKSM_BIN, XKSM_HOME, XKSM_STORE,
- * XKSM_RECALL_K, XKSM_CONTEXT_CHARS, XKSM_TURN_RECALL_K, XKSM_TURN_CHARS, XKSM_TURN_MIN_COS,
- * XKSM_INJECT_COOLDOWN as for the CLI.
+ * XKSM_RECALL_K_MIN, XKSM_RECALL_K_MAX, XKSM_RECALL_K, XKSM_CONTEXT_CHARS, XKSM_TURN_K_MIN,
+ * XKSM_TURN_K_MAX, XKSM_TURN_RECALL_K, XKSM_TURN_CHARS, XKSM_PROMPT_MIN_COS, XKSM_TURN_MIN_COS,
+ * XKSM_TURN_HI_COS, XKSM_TURN_MIN_BM25, XKSM_INJECT_COOLDOWN as for the CLI.
  */
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";

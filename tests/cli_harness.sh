@@ -145,6 +145,24 @@ ctx_t2=$(printf 'cobalt-7120 MVEX tiles' | XKSM_INJECT_COOLDOWN=8 "$X" context -
 check "context --turn injects on first step" 1 "$(printf '%s' "$ctx_t1" | grep -c 'cobalt-7120')"
 check "context --turn suppresses repeat within opt-in cooldown" 0 "$(printf '%s' "$ctx_t2" | grep -c 'cobalt-7120')"
 
+# Dynamic per-turn recall scaling: sparse (1 match) emits 1, rich (12 matches) scales up within [1..6]
+printf 'uniquephoenix991 sparse single recall probe' | "$X" turn --harness dyn --session ds-0 --role assistant > /dev/null
+for di in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    printf 'quartzgrid774 rich multi memory entry number %d' "$di" | "$X" turn --harness dyn --session "dr-$di" --role assistant > /dev/null
+done
+dyn_sparse=$(printf 'uniquephoenix991' | XKSM_TURN_K_MIN=1 XKSM_TURN_K_MAX=6 "$X" context --harness dyn --session dcur --turn)
+dyn_rich=$(printf 'quartzgrid774' | XKSM_TURN_K_MIN=1 XKSM_TURN_K_MAX=6 "$X" context --harness dyn --session dcur --turn)
+dyn_pin=$(printf 'quartzgrid774' | XKSM_TURN_K_MIN=1 XKSM_TURN_K_MAX=6 "$X" context --harness dyn --session dcur --turn --k 2)
+dyn_zero=$(printf 'nonexistentzzyzx000' | XKSM_TURN_K_MIN=1 XKSM_TURN_K_MAX=6 "$X" context --harness dyn --session dcur --turn)
+dyn_sparse_n=$(printf '%s\n' "$dyn_sparse" | grep -c 'uniquephoenix991' || true)
+dyn_rich_n=$(printf '%s\n' "$dyn_rich" | grep -c 'quartzgrid774' || true)
+dyn_pin_n=$(printf '%s\n' "$dyn_pin" | grep -c 'quartzgrid774' || true)
+dyn_zero_n=$(printf '%s' "$dyn_zero" | wc -c | tr -d ' ')
+check "dynamic recall emits 1 hit for sparse match" 1 "$dyn_sparse_n"
+check "dynamic recall scales up (>3, <=6) for rich match" 1 "$([ "$dyn_rich_n" -gt 3 ] && [ "$dyn_rich_n" -le 6 ] && echo 1 || echo 0)"
+check "dynamic recall respects explicit --k 2 pin" 2 "$dyn_pin_n"
+check "dynamic recall stays silent on zero matches" 0 "$dyn_zero_n"
+
 # MCP over stdio
 mcp=$(printf '%s\n' \
     '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}' \
