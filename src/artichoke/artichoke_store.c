@@ -140,6 +140,63 @@ int art__pread_all(int fd, void *buf, size_t n, uint64_t off)
     return 1;
 }
 
+static int art__fdatasync(int fd)
+{
+    if (fd < 0)
+        return 1;
+    for (;;) {
+        if (fdatasync(fd) == 0)
+            return 1;
+        if (errno == EINTR)
+            continue;
+        if (errno == EINVAL || errno == EROFS)
+            return 1;
+        return 0;
+    }
+}
+
+static int art__fsync_fd(int fd)
+{
+    if (fd < 0)
+        return 1;
+    for (;;) {
+        if (fsync(fd) == 0)
+            return 1;
+        if (errno == EINTR)
+            continue;
+        if (errno == EINVAL || errno == EROFS)
+            return 1;
+        return 0;
+    }
+}
+
+static int art__fsync_dir_of(const char *path)
+{
+    char dir[4200];
+    const char *slash = strrchr(path, '/');
+    if (slash) {
+        size_t n = (size_t)(slash - path);
+        if (n == 0) {
+            dir[0] = '/';
+            dir[1] = 0;
+        } else if (n < sizeof dir) {
+            memcpy(dir, path, n);
+            dir[n] = 0;
+        } else {
+            return 1;
+        }
+    } else {
+        dir[0] = '.';
+        dir[1] = 0;
+    }
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0)
+        return 1;
+    int ok = art__fsync_fd(dfd);
+    close(dfd);
+    return ok;
+}
+
 int art__write_file_atomic(const char *path, const void *data, size_t len)
 {
     char tmp[4200];
@@ -159,12 +216,15 @@ int art__write_file_atomic(const char *path, const void *data, size_t len)
     if (fd < 0)
         return 0;
     int ok = len == 0 || art__pwrite_all(fd, data, len, 0);
+    if (ok && !art__fsync_fd(fd))
+        ok = 0;
     if (close(fd) != 0)
         ok = 0;
     if (!ok || rename(tmp, path) != 0) {
         unlink(tmp);
         return 0;
     }
+    (void)art__fsync_dir_of(path);
     return 1;
 }
 
@@ -426,7 +486,7 @@ static int open_model_slabs(art_db *db, uint32_t idx)
         ms->vecs.fd = open_slab_fd(db, vname, db->read_only);
     if (ms->vecs.fd >= 0) {
         uint64_t need = (ms->dim > 0) ? (db->sb.mem_slot_count * (uint64_t)ms->stride_u16 * 2ull) : 0ull;
-        if (!art__remap(&ms->vecs, need, !db->read_only && need > 0))
+        if (!art__remap(&ms->vecs, need, !db->read_only))
             return 0;
     }
     if (idx > 0) {
@@ -434,7 +494,7 @@ static int open_model_slabs(art_db *db, uint32_t idx)
             ms->bits.fd = open_slab_fd(db, bname, db->read_only);
         if (ms->bits.fd >= 0) {
             uint64_t bneed = (db->sb.mem_slot_count + 7ull) / 8ull;
-            if (!art__remap(&ms->bits, bneed, !db->read_only && bneed > 0))
+            if (!art__remap(&ms->bits, bneed, !db->read_only))
                 return 0;
         }
     }
@@ -462,6 +522,34 @@ static int load_models_tbl(art_db *db)
     if (fread(&n, sizeof n, 1, f) != 1 || n == 0 || n > ART_MAX_MODELS) {
         fclose(f);
         snprintf(db->models[0].name, sizeof db->models[0].name, "%s", XKSM_SEMANTIC_MODEL);
+        db->models[0].model_id = 0;
+        db->models[0].dim = 0;
+        db->models[0].stride_u16 = 0;
+        db->models[0].count = 0;
+        /* Self-heal from vocab.f16 + meta_hot.idx if models.tbl was truncated on crash */
+        if (db->vocab.ptr && db->vocab.file_len >= sizeof(art_vocab_hdr)) {
+            const art_vocab_hdr *vh = (const art_vocab_hdr *)db->vocab.ptr;
+            if (!memcmp(vh->magic, ART_VOCAB_MAGIC, 8) && vh->dim > 0 &&
+                vh->stride_u16 >= vh->dim) {
+                char vp[4200];
+                struct stat vst;
+                if (file_path(db, "vectors.f16", vp, sizeof vp) && stat(vp, &vst) == 0 &&
+                    (uint64_t)vst.st_size >= (uint64_t)vh->stride_u16 * 2ull) {
+                    uint64_t cnt = 0;
+                    if (db->meta_hot.ptr) {
+                        const art_meta_hot *mh = (const art_meta_hot *)db->meta_hot.ptr;
+                        for (uint64_t s = 0; s < db->sb.mem_slot_count; ++s)
+                            if (mh[s].id > 0 && mh[s].state == XKSM_STATE_ACTIVE && mh[s].has_vec)
+                                cnt++;
+                    }
+                    if (cnt > 0) {
+                        db->models[0].dim = vh->dim;
+                        db->models[0].stride_u16 = vh->stride_u16;
+                        db->models[0].count = cnt;
+                    }
+                }
+            }
+        }
         db->n_models = 1;
         return open_model_slabs(db, 0);
     }
@@ -909,10 +997,10 @@ static xksm_status reload_all_locked(art_db *db)
         !art__remap(&db->src_body, db->sb.src_body_slab_len, wr) ||
         !art__remap(&db->src_meta, db->sb.src_meta_slab_len, wr))
         return art__fail(db, XKSM_EIO, "artichoke: slab remap failed: %s", strerror(errno));
-    if (!load_ns_tbl(db) || !load_models_tbl(db) || !load_kv_bin(db) || !load_sessions_idx(db))
-        return art__fail(db, XKSM_EIO, "artichoke: failed to load metadata tables");
     reload_optional_mmap(db, &db->vocab, "vocab.f16");
     reload_optional_mmap(db, &db->lex, "lex.inv");
+    if (!load_ns_tbl(db) || !load_models_tbl(db) || !load_kv_bin(db) || !load_sessions_idx(db))
+        return art__fail(db, XKSM_EIO, "artichoke: failed to load metadata tables");
     invalidate_dedup(db);
     return XKSM_OK;
 }
@@ -1218,6 +1306,42 @@ void art_close(art_db *db)
 
 static xksm_status flush_commit_locked(art_db *db)
 {
+    int need_data_sync = !db->is_memory;
+    if (need_data_sync) {
+        int mem_changed = db->sb.mem_slot_count != db->txn_saved_sb.mem_slot_count ||
+                          db->sb.active_mem_count != db->txn_saved_sb.active_mem_count ||
+                          db->sb.text_slab_len != db->txn_saved_sb.text_slab_len ||
+                          db->sb.vec_epoch != db->txn_saved_sb.vec_epoch ||
+                          (!db->kv_dirty && !db->sess_dirty && !db->ns_dirty);
+        if (mem_changed) {
+            if (!art__fdatasync(db->meta_hot.fd) || !art__fdatasync(db->meta_ext.fd) ||
+                !art__fdatasync(db->hashes.fd))
+                return art__fail(db, XKSM_EIO, "cannot fsync memory index slabs");
+        }
+        if (db->sb.text_slab_len != db->txn_saved_sb.text_slab_len &&
+            !art__fdatasync(db->text.fd))
+            return art__fail(db, XKSM_EIO, "cannot fsync text.slab");
+        if (db->sb.src_slot_count != db->txn_saved_sb.src_slot_count &&
+            !art__fdatasync(db->sources.fd))
+            return art__fail(db, XKSM_EIO, "cannot fsync sources.idx");
+        if (db->sb.src_body_slab_len != db->txn_saved_sb.src_body_slab_len &&
+            !art__fdatasync(db->src_body.fd))
+            return art__fail(db, XKSM_EIO, "cannot fsync sources.slab");
+        if (db->sb.src_meta_slab_len != db->txn_saved_sb.src_meta_slab_len &&
+            !art__fdatasync(db->src_meta.fd))
+            return art__fail(db, XKSM_EIO, "cannot fsync source_meta.slab");
+        if (db->sb.event_count != db->txn_saved_sb.event_count &&
+            !art__fdatasync(db->events_fd))
+            return art__fail(db, XKSM_EIO, "cannot fsync events.log");
+        if (db->models_dirty || db->sb.vec_epoch != db->txn_saved_sb.vec_epoch) {
+            for (uint32_t i = 0; i < db->n_models; ++i) {
+                if (!art__fdatasync(db->models[i].vecs.fd) ||
+                    !art__fdatasync(db->models[i].bits.fd))
+                    return art__fail(db, XKSM_EIO, "cannot fsync vector slab %u", i);
+            }
+        }
+    }
+
     if (db->ns_dirty && !save_ns_tbl(db))
         return art__fail(db, XKSM_EIO, "cannot save ns.tbl");
     if (db->models_dirty && !save_models_tbl(db))
@@ -1237,6 +1361,8 @@ static xksm_status flush_commit_locked(art_db *db)
     int slot = (int)(db->sb.generation & 1ull);
     if (!art__pwrite_all(db->super_fd[slot], &db->sb, sizeof db->sb, 0))
         return art__fail(db, XKSM_EIO, "cannot write superblock %d: %s", slot, strerror(errno));
+    if (need_data_sync && !art__fdatasync(db->super_fd[slot]))
+        return art__fail(db, XKSM_EIO, "cannot fsync superblock %d: %s", slot, strerror(errno));
     if (!db->super_map[slot]) {
         void *p = mmap(NULL, ART_SUPER_BYTES, PROT_READ, MAP_SHARED, db->super_fd[slot], 0);
         if (p != MAP_FAILED)

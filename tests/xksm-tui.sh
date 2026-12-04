@@ -23,7 +23,8 @@ fails=0
 run() { # run NAME LOCALE SIZE SCRIPT
     w=$D/$1
     [ -d "$w" ] && find "$w" -depth -delete
-    mkdir -p "$w/snap" "$w/xdg"
+    mkdir -p "$w/snap" "$w/xdg/xks-memory"
+    printf 'recency_days = 0\n' > "$w/xdg/xks-memory/config.ini"
     (cd "$w" && sh "$G/fixture.sh" "$XKSM_CLI" fixture.xksm &&
         XDG_CONFIG_HOME="$w/xdg" XKSM_CONFIG="$w/xdg/xks-memory/config.ini" \
         LC_ALL=$2 XKSM_STORE=fixture.xksm "$T" --script "$G/$4" --snapshot snap --size "$3" fixture.xksm > /dev/null) ||

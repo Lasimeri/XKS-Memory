@@ -146,22 +146,37 @@ export default function xksMemory(pi: any) {
 
   pi.on("before_agent_start", (event: any, ctx: any) => {
     const prompt: string = typeof event?.prompt === "string" ? event.prompt : "";
-    if (!prompt.trim()) return;
+    const cwd: string = typeof ctx?.cwd === "string" ? ctx.cwd : "";
     const session = sessionId(ctx);
     compactRestore.delete(session);
-    const context = callHookSync({
-      hook_event_name: "UserPromptSubmit",
-      session_id: session,
-      cwd: typeof ctx?.cwd === "string" ? ctx.cwd : "",
-      prompt,
-    });
+    let context = "";
+    let kind = "prompt";
+    if (prompt.trim()) {
+      context = callHookSync({
+        hook_event_name: "UserPromptSubmit",
+        session_id: session,
+        cwd,
+        prompt,
+      });
+    } else if (event?.reason === "revive" && cwd) {
+      kind = "revive";
+      context = callHookSync({
+        hook_event_name: "PostToolUse",
+        session_id: session,
+        cwd,
+        tool_name: "revive",
+        tool_input: `cwd: ${cwd}`,
+        tool_response: basename(cwd) || cwd,
+      });
+    }
     if (!context) return;
     return {
       message: {
         customType: "xks-memory",
         content: context,
         display: false,
-        details: { harness: HARNESS, session, kind: "prompt" },
+        attribution: "agent",
+        details: { harness: HARNESS, session, kind },
       },
     };
   });
@@ -222,6 +237,7 @@ export default function xksMemory(pi: any) {
           customType: "xks-memory",
           content: context,
           display: false,
+          attribution: "agent",
           details: { harness: HARNESS, session, kind: "post-compact" },
           timestamp: Date.now(),
         },

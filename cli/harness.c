@@ -1746,6 +1746,27 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
 
     size_t dim = xksm_semantic_dim(h->x);
     int have_vec = dim > 0;
+    if (have_vec) {
+        int any_vec = 0;
+        for (size_t i = 0; i < r_v.count && !any_vec; ++i)
+            if (r_v.hits[i].vector_rank > 0)
+                any_vec = 1;
+        for (size_t i = 0; i < r_c.count && !any_vec; ++i)
+            if (r_c.hits[i].vector_rank > 0)
+                any_vec = 1;
+        if (!any_vec) {
+            xksm_ns_count *nc = NULL;
+            size_t nnc = 0;
+            int64_t emb = 0;
+            if (xksm_ns_counts(h->x, NULL, &nc, &nnc) == XKSM_OK) {
+                for (size_t i = 0; i < nnc; ++i)
+                    emb += nc[i].embedded;
+                xksm_ns_counts_free(nc, nnc);
+            }
+            if (emb <= 0)
+                have_vec = 0;
+        }
+    }
     int use_proj = is_project_cwd(cwd) && (r_v.count > 0 || r_c.count > 0);
     xksm_session_info *slist = NULL;
     size_t nslist = 0;
@@ -6050,7 +6071,12 @@ int xksm_cli_doctor(void)
                     emb += nc[i].embedded;
                 xksm_ns_counts_free(nc, nnc);
             }
-            if (dim > 0)
+            if (dim > 0 && emb == 0 && active > 0) {
+                printf("[FAIL] semantic model: dim=%zu, built=%zu, embedded=0/%lld "
+                       "(vectors missing; fix: run `xksm semantic`)\n",
+                       dim, built, (long long)active);
+                ++fails;
+            } else if (dim > 0)
                 printf("[PASS] semantic model: dim=%zu, built=%zu, embedded=%lld/%lld\n", dim, built,
                        (long long)emb, (long long)(active >= 0 ? active : 0));
             else if (active >= 200) {
