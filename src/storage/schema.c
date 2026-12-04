@@ -1,6 +1,9 @@
 /* schema.c: ordered migrations. Migration i takes user_version i to i + 1. A migration is
  * frozen once a store at its version may exist (v1 stores exist): append, never edit. */
+#define _POSIX_C_SOURCE 200809L
 #include "internal.h"
+
+#include <time.h>
 
 static const char *const k_migrations[] = {
     /* 0 -> 1: initial schema */
@@ -120,13 +123,39 @@ _Static_assert(sizeof k_migrations / sizeof k_migrations[0] == XKSM_SCHEMA_VERSI
 
 static int user_version(sqlite3 *db)
 {
-    sqlite3_stmt *st = NULL;
-    int v = -1;
-    if (sqlite3_prepare_v2(db, "PRAGMA user_version", -1, &st, NULL) == SQLITE_OK &&
-        sqlite3_step(st) == SQLITE_ROW)
-        v = sqlite3_column_int(st, 0);
-    sqlite3_finalize(st);
-    return v;
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        sqlite3_stmt *st = NULL;
+        int rc = sqlite3_prepare_v2(db, "PRAGMA user_version", -1, &st, NULL);
+        if (rc == SQLITE_OK) {
+            rc = sqlite3_step(st);
+            if (rc == SQLITE_ROW) {
+                int v = sqlite3_column_int(st, 0);
+                sqlite3_finalize(st);
+                return v;
+            }
+            sqlite3_finalize(st);
+        }
+        if (rc != SQLITE_BUSY && rc != SQLITE_LOCKED)
+            return -1;
+        struct timespec ts = {0, (long)(1000000 + (attempt % 8) * 1000000)};
+        nanosleep(&ts, NULL);
+    }
+    return -1;
+}
+
+static int exec_retry(sqlite3 *db, const char *sql, char **err)
+{
+    int rc = SQLITE_OK;
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        sqlite3_free(*err);
+        *err = NULL;
+        rc = sqlite3_exec(db, sql, NULL, NULL, err);
+        if (rc != SQLITE_BUSY && rc != SQLITE_LOCKED)
+            return rc;
+        struct timespec ts = {0, (long)(1000000 + (attempt % 8) * 1000000)};
+        nanosleep(&ts, NULL);
+    }
+    return rc;
 }
 
 xksm_status xksm__migrate(xksm *x)
@@ -141,7 +170,7 @@ xksm_status xksm__migrate(xksm *x)
     while (v < XKSM_SCHEMA_VERSION) {
         char pragma[48];
         char *err = NULL;
-        if (sqlite3_exec(x->db, "BEGIN IMMEDIATE;", NULL, NULL, &err) != SQLITE_OK) {
+        if (exec_retry(x->db, "BEGIN IMMEDIATE;", &err) != SQLITE_OK) {
             xksm_status s = xksm__fail(x, XKSM_EIO, "migration begin failed: %s",
                                        err ? err : sqlite3_errmsg(x->db));
             sqlite3_free(err);

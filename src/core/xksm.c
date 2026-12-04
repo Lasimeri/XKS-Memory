@@ -84,20 +84,34 @@ xksm_status xksm_open(const char *path, xksm **out)
         return xksm__fail(x, XKSM_EIO, "open %s: %s", path,
                           x->db ? sqlite3_errmsg(x->db) : sqlite3_errstr(rc));
 
-    /* Set busy_timeout BEFORE PRAGMA journal_mode = WAL to avoid SQLITE_BUSY on concurrent opens. */
+    /* Set busy_timeout BEFORE PRAGMA journal_mode = WAL. SQLite can still return
+     * SQLITE_BUSY immediately (bypassing the busy handler) when multiple connections
+     * concurrently promote a brand-new 0-byte DB to WAL mode; retry with short backoff. */
     sqlite3_busy_timeout(x->db, 10000);
 
+    static const char *const k_pragmas = "PRAGMA journal_mode = WAL;"
+                                         "PRAGMA synchronous = NORMAL;"
+                                         "PRAGMA foreign_keys = ON;"
+                                         "PRAGMA secure_delete = ON;";
     char *err = NULL;
-    if (sqlite3_exec(x->db,
-                     "PRAGMA journal_mode = WAL;"
-                     "PRAGMA synchronous = NORMAL;"
-                     "PRAGMA foreign_keys = ON;"
-                     "PRAGMA secure_delete = ON;",
-                     NULL, NULL, &err) != SQLITE_OK) {
-        xksm_status s = xksm__fail(x, XKSM_EIO, "pragmas: %s", err ? err : "unknown");
+    int prc = SQLITE_OK;
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        sqlite3_free(err);
+        err = NULL;
+        prc = sqlite3_exec(x->db, k_pragmas, NULL, NULL, &err);
+        if (prc == SQLITE_OK)
+            break;
+        if (prc != SQLITE_BUSY && prc != SQLITE_LOCKED)
+            break;
+        struct timespec ts = {0, (long)(1000000 + (attempt % 8) * 1000000)};
+        nanosleep(&ts, NULL);
+    }
+    if (prc != SQLITE_OK) {
+        xksm_status s = xksm__fail(x, XKSM_EIO, "pragmas: %s", err ? err : sqlite3_errstr(prc));
         sqlite3_free(err);
         return s;
     }
+    sqlite3_free(err);
     xksm_status s = xksm__migrate(x);
     return s == XKSM_OK ? xksm__cache_init(x) : s;
 }
