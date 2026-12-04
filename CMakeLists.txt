@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(xks_memory VERSION 0.4.1 LANGUAGES C)
+project(xks_memory VERSION 0.5.0 LANGUAGES C)
 
 # one version: the public header, this project, the TUI crate and the Claude Code plugin must
 # agree, or configuring fails (a release can never ship two version numbers)
@@ -25,13 +25,26 @@ set(CMAKE_C_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(XKSM_WERROR "Treat warnings as errors" ON)
+set(XKSM_SQLITE_AMALGAMATION "" CACHE FILEPATH "Optional path to sqlite3.c amalgamation for static builds")
 
-find_package(SQLite3 3.42 REQUIRED)
 find_package(Threads REQUIRED)
-if(TARGET SQLite3::SQLite3)
-  set(XKSM_SQLITE_TARGET SQLite3::SQLite3)
+if(XKSM_SQLITE_AMALGAMATION)
+  get_filename_component(_xksm_sq_dir "${XKSM_SQLITE_AMALGAMATION}" DIRECTORY)
+  add_library(xksm_sqlite_amalg STATIC "${XKSM_SQLITE_AMALGAMATION}")
+  target_include_directories(xksm_sqlite_amalg PUBLIC "${_xksm_sq_dir}")
+  target_compile_definitions(xksm_sqlite_amalg PUBLIC
+    SQLITE_ENABLE_FTS5=1
+    SQLITE_THREADSAFE=1
+    SQLITE_DEFAULT_MEMSTATUS=0
+    SQLITE_OMIT_LOAD_EXTENSION=1)
+  set(XKSM_SQLITE_TARGET xksm_sqlite_amalg)
 else()
-  set(XKSM_SQLITE_TARGET SQLite::SQLite3)
+  find_package(SQLite3 3.42 REQUIRED)
+  if(TARGET SQLite3::SQLite3)
+    set(XKSM_SQLITE_TARGET SQLite3::SQLite3)
+  else()
+    set(XKSM_SQLITE_TARGET SQLite::SQLite3)
+  endif()
 endif()
 
 set(XKSM_WARN -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wstrict-prototypes)
@@ -46,6 +59,7 @@ add_library(xksm
   src/core/mirror.c
   src/core/verify.c
   src/core/backup.c
+  src/core/crypto.c
   src/core/sha256.c
   src/storage/schema.c
   src/memory/memory.c
@@ -76,7 +90,7 @@ target_link_libraries(xksm_cli PRIVATE xksm)
 target_compile_options(xksm_cli PRIVATE ${XKSM_WARN})
 
 enable_testing()
-foreach(t schema sha256 memory cache import structured agents vector search lexical vecstore hybrid linalg semantic concurrency corrupt_edges backup)
+foreach(t schema sha256 crypto memory cache import structured agents vector search lexical vecstore hybrid linalg semantic concurrency corrupt_edges backup)
   add_executable(test_${t} tests/test_${t}.c)
   target_link_libraries(test_${t} PRIVATE xksm)
   target_include_directories(test_${t} PRIVATE src/core)
@@ -84,6 +98,7 @@ foreach(t schema sha256 memory cache import structured agents vector search lexi
 endforeach()
 add_test(NAME schema COMMAND test_schema ${CMAKE_CURRENT_BINARY_DIR}/test_schema.xksm)
 add_test(NAME sha256 COMMAND test_sha256)
+add_test(NAME crypto COMMAND test_crypto ${CMAKE_CURRENT_BINARY_DIR})
 add_test(NAME memory COMMAND test_memory ${CMAKE_CURRENT_BINARY_DIR}/test_memory.xksm)
 add_test(NAME cache COMMAND test_cache ${CMAKE_CURRENT_BINARY_DIR}/test_cache.xksm)
 add_test(NAME import COMMAND test_import ${CMAKE_CURRENT_BINARY_DIR}/test_import.xksm)

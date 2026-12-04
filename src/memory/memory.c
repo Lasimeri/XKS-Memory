@@ -1,4 +1,5 @@
 /* memory.c: add / get / delete of memory records. */
+#include "crypto.h"
 #include "internal.h"
 #include "sha256.h"
 
@@ -87,12 +88,12 @@ static const char *const k_sql[ST_COUNT_] = {
     [ST_DEDUP] = "SELECT id FROM memory WHERE namespace = ?1 AND checksum = ?2 LIMIT 1",
     [ST_INSERT] = "INSERT INTO memory(namespace, category, state, source_id, source_off, "
                   "source_len, text, "
-                  "created_us, modified_us, event_us, importance, checksum) "
-                  "VALUES (?1, ?2, 1, ?3, ?9, ?10, ?4, ?5, ?5, ?6, ?7, ?8)",
+                  "created_us, modified_us, event_us, importance, checksum, sha3_512) "
+                  "VALUES (?1, ?2, 1, ?3, ?9, ?10, ?4, ?5, ?5, ?6, ?7, ?8, ?11)",
     [ST_LOG] = "INSERT INTO memory_event_log(memory_id, at_us, action) VALUES (?1, ?2, ?3)",
     [ST_DELETE] = "DELETE FROM memory WHERE id = ?1",
     [ST_GET] = "SELECT namespace, category, state, text, created_us, modified_us, "
-               "event_us, importance, pinned, source_id, checksum FROM memory WHERE id = ?1",
+               "event_us, importance, pinned, source_id, checksum, sha3_512 FROM memory WHERE id = ?1",
 };
 
 static sqlite3_stmt *stmt(xksm *x, int k)
@@ -148,8 +149,9 @@ xksm_status xksm__memory_add_in_txn(xksm *x, const xksm_memory_in *in, xksm_id *
         free(text);
         return xksm__fail(x, XKSM_EINVAL, "text is empty after trimming whitespace");
     }
-    uint8_t sum[32];
+    uint8_t sum[32], sum3[64];
     xksm__sha256(text, len, sum);
+    xksm__sha3_512(text, len, sum3);
     const char *ns = in->ns ? in->ns : "default";
     xksm_status rc = XKSM_OK;
 
@@ -189,6 +191,7 @@ xksm_status xksm__memory_add_in_txn(xksm *x, const xksm_memory_in *in, xksm_id *
                             : sqlite3_bind_null(st, 9)) == SQLITE_OK &&
              (in->source_id ? sqlite3_bind_int64(st, 10, in->source_len)
                             : sqlite3_bind_null(st, 10)) == SQLITE_OK &&
+             sqlite3_bind_blob(st, 11, sum3, 64, SQLITE_STATIC) == SQLITE_OK &&
              sqlite3_step(st) == SQLITE_DONE;
     if (st)
         release(st);
@@ -304,6 +307,9 @@ xksm_status xksm_memory_get(xksm *x, xksm_id id, xksm_memory *m)
     const void *chk = sqlite3_column_blob(st, 10);
     if (chk && sqlite3_column_bytes(st, 10) == 32)
         memcpy(m->checksum, chk, 32);
+    const void *s3 = sqlite3_column_blob(st, 11);
+    if (s3 && sqlite3_column_bytes(st, 11) == 64)
+        memcpy(m->sha3_512, s3, 64);
     release(st);
     if (!m->ns || !m->text) {
         xksm_memory_free(m);

@@ -6,6 +6,7 @@
  * Everything is read inside one read transaction (a WAL snapshot), so writers running at the
  * same time neither block it nor show up half-written. */
 #define _POSIX_C_SOURCE 200809L
+#include "crypto.h"
 #include "internal.h"
 #include "sha256.h"
 
@@ -97,10 +98,11 @@ xksm_status xksm_verify(xksm *x, const char *root, xksm_verify_report *r)
         return xksm__fail(x, XKSM_EIO, "verify: %s", sqlite3_errmsg(x->db));
     xksm_status rc = XKSM_OK;
     sqlite3_stmt *st = NULL;
-    uint8_t h[32];
+    uint8_t h[32], h3[64];
     int step;
-    /* memories */
-    if (sqlite3_prepare_v2(x->db, "SELECT id, text, checksum FROM memory ORDER BY id", -1, &st, NULL) != SQLITE_OK) {
+    /* memories: verify both SHA-256 checksum and FIPS 202 SHA3-512 digest */
+    if (sqlite3_prepare_v2(x->db, "SELECT id, text, checksum, sha3_512 FROM memory ORDER BY id", -1,
+                           &st, NULL) != SQLITE_OK) {
         rc = xksm__fail(x, XKSM_EIO, "verify: %s", sqlite3_errmsg(x->db));
         goto out;
     }
@@ -109,9 +111,12 @@ xksm_status xksm_verify(xksm *x, const char *root, xksm_verify_report *r)
         size_t n = (size_t)sqlite3_column_bytes(st, 1);
         const void *chk = sqlite3_column_blob(st, 2);
         int chkn = sqlite3_column_bytes(st, 2);
+        const void *s3 = sqlite3_column_blob(st, 3);
+        int s3n = sqlite3_column_bytes(st, 3);
         xksm__sha256(t ? t : "", n, h);
+        xksm__sha3_512(t ? t : "", n, h3);
         r->memories++;
-        if (!chk || chkn != 32 || memcmp(h, chk, 32)) {
+        if (!chk || chkn != 32 || memcmp(h, chk, 32) || !s3 || s3n != 64 || memcmp(h3, s3, 64)) {
             if (!r->memory_bad++)
                 r->first_bad_memory = sqlite3_column_int64(st, 0);
         }

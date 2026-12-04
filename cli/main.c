@@ -4,6 +4,7 @@
 #include "xksm.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 
@@ -12,27 +13,34 @@ static int usage(FILE *out, int code)
     fputs("usage: xksm init [store]                create or migrate a store\n"
           "       xksm info [store]                versions, record count, cache state\n"
           "       xksm import <store> <file>...    import the named text/Markdown files\n"
-          "       xksm search [store] <words>...   best 10 active memories (any word, BM25)\n"
+          "       xksm search [store] [--since T] [--before T] <words>...   best 10 active memories\n"
           "       xksm semantic [store]            build the semantic model and memory vectors\n"
           "       xksm port [store] <file>         record the semantic port in the store\n"
-          "       xksm recall [store] <words>...   best 10: BM25 + port-expanded vector scan (RRF)\n"
-          "backup, restore, export, diagnostics:\n"
+          "       xksm recall [store] [--since T] [--before T] [--recency-days D] <words>...\n"
+          "backup, CNSA 2.0 encrypted backup/export, sync, diagnostics:\n"
           "       xksm backup [--to DIR] [--split-mb N] [--verify DIR] [--github [OWNER/REPO]]\n"
-          "       xksm restore <DIR | --github OWNER/REPO | --from-jsonl FILE> [--replace | --merge]\n"
-          "       xksm export --format jsonl|md|tree [--to PATH]\n"
+          "                   [--encrypt [--pq-pub F | --pq-key F | --key-file F | --passphrase-file F]]\n"
+          "                   [--gen-pq-key PREFIX] [--gen-key FILE] [--schedule hourly|daily|weekly|off]\n"
+          "       xksm restore <DIR | FILE | --github OWNER/REPO | --from-jsonl FILE> [--replace | --merge]\n"
+          "       xksm merge <DIR | FILE | --github OWNER/REPO> [--pq-key F | --key-file F | --passphrase-file F]\n"
+          "       xksm sync [--github OWNER/REPO] [--encrypt] [--pq-pub F | --pq-key F | --key-file F]\n"
+          "       xksm export --format jsonl|md|tree|db [--to PATH] [--encrypt ...]\n"
+          "       xksm export --decrypt --from FILE --to PATH [--pq-key F | --key-file F | --passphrase-file F]\n"
           "       xksm doctor                      check binary, store permissions, integrity, harnesses\n"
           "       xksm setup [claude|agy|omp|cursor|all]  wire installed agent harness configs\n"
           "agent harnesses (Claude Code, AGY, omp, Cursor; docs/AGENTS_INTEGRATION.md):\n"
           "       xksm hook [--harness H]          Claude Code / AGY / Cursor hook (stdin: hook JSON)\n"
           "       xksm turn --harness H --session S --role R [--cwd D] [--time-us T] < text\n"
-          "       xksm context --harness H [--session S] [--turn] [--k N] [--chars N] < prompt\n"
+          "       xksm context --harness H [--session S] [--cwd D] [--turn] [--k N] [--chars N]\n"
+          "                    [--since T] [--before T] [--recency-days D] [--cross-harness off|project|all]\n"
+          "       xksm explain [--harness H] [--session S] [--cwd D] [--turn] [--since T] [QUERY...]\n"
           "       xksm transcripts [--harness H] [FILE...]   backfill transcripts (Claude Code / AGY)\n"
           "       xksm sessions [HARNESS]          recorded sessions, most recent first\n"
           "       xksm forget HARNESS SESSION      delete every memory of a session\n"
           "       xksm pause HARNESS on|off        stop or resume logging\n"
           "       xksm mcp [--harness H]           MCP server over stdio\n"
           "       xksm mirror                      rewrite the session files under ~/XKS-memories\n"
-          "       xksm verify                      recompute every SHA-256 (memories, sources, session files)\n"
+          "       xksm verify                      recompute every SHA-256 and SHA3-512 hash\n"
           "       xksm version | --version | --help\n",
           out);
     return code;
@@ -102,7 +110,27 @@ static int cmd_search(xksm *x, int nwords, char **words, int recall)
 {
     char q[XKSM_MAX_QUERY + 1];
     size_t o = 0;
+    int64_t after_us = 0, before_us = 0;
+    double recency_days = 0.0;
     for (int i = 0; i < nwords; ++i) {
+        if (!strcmp(words[i], "--since") && i + 1 < nwords) {
+            if (!xksm_cli_parse_time_spec(words[++i], &after_us)) {
+                fprintf(stderr, "xksm: invalid --since '%s'\n", words[i]);
+                return 2;
+            }
+            continue;
+        }
+        if (!strcmp(words[i], "--before") && i + 1 < nwords) {
+            if (!xksm_cli_parse_time_spec(words[++i], &before_us)) {
+                fprintf(stderr, "xksm: invalid --before '%s'\n", words[i]);
+                return 2;
+            }
+            continue;
+        }
+        if (!strcmp(words[i], "--recency-days") && i + 1 < nwords) {
+            recency_days = strtod(words[++i], NULL);
+            continue;
+        }
         size_t l = strlen(words[i]);
         if (o + l + 2 > sizeof q) {
             fprintf(stderr, "xksm: query longer than %d bytes\n", XKSM_MAX_QUERY);
@@ -114,9 +142,21 @@ static int cmd_search(xksm *x, int nwords, char **words, int recall)
         o += l;
     }
     q[o] = 0;
-    if (recall) {
+    if (!o) {
+        fprintf(stderr, "xksm: query is required\n");
+        return 2;
+    }
+    if (recall || after_us || before_us || recency_days > 0.0) {
+        xksm_hybrid_opts ho = {0};
+        ho.after_us = after_us;
+        ho.before_us = before_us;
+        ho.recency_half_life_days = recency_days;
+        if (!recall)
+            ho.w_lexical = 1.0;
         xksm_hybrid_result h;
-        if (xksm_semantic_recall(x, q, NULL, NULL, &h) != XKSM_OK) {
+        xksm_status st = recall ? xksm_semantic_recall(x, q, NULL, &ho, &h)
+                                : xksm_hybrid_search(x, q, NULL, NULL, 0, &ho, &h);
+        if (st != XKSM_OK) {
             fprintf(stderr, "xksm: %s\n", xksm_errmsg(x));
             return 1;
         }
@@ -208,6 +248,8 @@ int main(int argc, char **argv)
             return xksm_cli_turn(argc - 2, argv + 2);
         if (!strcmp(cmd, "context"))
             return xksm_cli_context(argc - 2, argv + 2);
+        if (!strcmp(cmd, "explain"))
+            return xksm_cli_explain(argc - 2, argv + 2);
         if (!strcmp(cmd, "transcripts"))
             return xksm_cli_transcripts(argc - 2, argv + 2);
         if (!strcmp(cmd, "verify") && argc == 2)
@@ -224,6 +266,10 @@ int main(int argc, char **argv)
             return xksm_cli_backup(argc - 2, argv + 2);
         if (!strcmp(cmd, "restore"))
             return xksm_cli_restore(argc - 2, argv + 2);
+        if (!strcmp(cmd, "merge"))
+            return xksm_cli_merge(argc - 2, argv + 2);
+        if (!strcmp(cmd, "sync"))
+            return xksm_cli_sync(argc - 2, argv + 2);
         if (!strcmp(cmd, "export"))
             return xksm_cli_export(argc - 2, argv + 2);
         if (!strcmp(cmd, "doctor") && argc == 2)

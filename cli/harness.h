@@ -10,9 +10,13 @@
  * ~/XKS-memories/.index/agents.xksm). If create_dirs != 0, creates parent dirs mode 0700. */
 int xksm_cli_default_store(char *out, size_t cap, int create_dirs);
 
+/* Parse relative ("30m", "24h", "7d", "2w"), ISO-8601 / "YYYY-MM-DD", or unix us/s into UTC us. */
+int xksm_cli_parse_time_spec(const char *spec, int64_t *out_us);
+
 int xksm_cli_hook(const char *harness);
 int xksm_cli_turn(int argc, char **argv);
 int xksm_cli_context(int argc, char **argv);
+int xksm_cli_explain(int argc, char **argv);
 int xksm_cli_transcripts(int argc, char **argv);
 int xksm_cli_sessions(const char *harness);
 int xksm_cli_forget(const char *harness, const char *session);
@@ -22,6 +26,8 @@ int xksm_cli_mirror(void);
 int xksm_cli_verify(void);
 int xksm_cli_backup(int argc, char **argv);
 int xksm_cli_restore(int argc, char **argv);
+int xksm_cli_merge(int argc, char **argv);
+int xksm_cli_sync(int argc, char **argv);
 int xksm_cli_export(int argc, char **argv);
 int xksm_cli_doctor(void);
 int xksm_cli_setup(int argc, char **argv);

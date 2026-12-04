@@ -36,6 +36,7 @@ pub struct xksm_memory {
     pub pinned: c_int,
     pub source_id: i64,
     pub checksum: [u8; 32],
+    pub sha3_512: [u8; 64],
 }
 
 #[repr(C)]
@@ -69,6 +70,9 @@ pub struct xksm_hybrid_opts {
     pub k: f64,
     pub w_lexical: f64,
     pub w_vector: f64,
+    pub after_us: i64,
+    pub before_us: i64,
+    pub recency_half_life_days: f64,
 }
 
 #[repr(C)]
@@ -191,6 +195,7 @@ pub struct xksm_backup_report {
     pub bytes: u64,
     pub sha256: [u8; 32],
     pub seconds: f64,
+    pub sha3_512: [u8; 64],
 }
 
 extern "C" {

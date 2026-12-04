@@ -5,6 +5,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 enum { N = 300, D = 32 };
 
@@ -148,6 +149,55 @@ int main(int argc, char **argv)
     xksm_hybrid_opts neg = {0};
     neg.w_lexical = -1.0;
     CHECK(xksm_hybrid_search(x, "w01", NULL, NULL, 0, &neg, &H) == XKSM_EINVAL);
+
+    /* temporal filtering (after_us / before_us) and recency weighting */
+    {
+        const int64_t day_us = 86400000000LL;
+        int64_t t_new = (int64_t)time(NULL) * 1000000LL;
+        int64_t t_old = t_new - 30 * day_us;
+        xksm_id old_id = 0, new_id = 0;
+        xksm_memory_in mi = {0};
+        mi.ns = "temporal";
+        mi.category = XKSM_CAT_EPISODIC;
+        mi.importance = 0.5;
+        mi.text = "chronosignal991 identical temporal probe phrase alpha";
+        mi.text_len = strlen(mi.text);
+        mi.event_us = t_old;
+        CHECK(xksm_memory_add(x, &mi, &old_id) == XKSM_OK);
+        mi.text = "chronosignal991 identical temporal probe phrase beta";
+        mi.text_len = strlen(mi.text);
+        mi.event_us = t_new;
+        CHECK(xksm_memory_add(x, &mi, &new_id) == XKSM_OK);
+
+        /* after_us filters out old_id */
+        xksm_hybrid_opts to = {0};
+        to.ns = "temporal";
+        to.after_us = t_old + day_us;
+        CHECK(xksm_hybrid_search(x, "chronosignal991", NULL, NULL, 0, &to, &H) == XKSM_OK);
+        CHECK(H.count == 1 && H.hits[0].id == new_id);
+        xksm_hybrid_free(&H);
+
+        /* before_us filters out new_id */
+        memset(&to, 0, sizeof to);
+        to.ns = "temporal";
+        to.before_us = t_old + day_us;
+        CHECK(xksm_hybrid_search(x, "chronosignal991", NULL, NULL, 0, &to, &H) == XKSM_OK);
+        CHECK(H.count == 1 && H.hits[0].id == old_id);
+        xksm_hybrid_free(&H);
+
+        /* invalid window rejected */
+        to.after_us = t_new;
+        to.before_us = t_old;
+        CHECK(xksm_hybrid_search(x, "chronosignal991", NULL, NULL, 0, &to, &H) == XKSM_EINVAL);
+
+        /* recency_half_life_days lifts newer equal-text hit strictly above older hit */
+        memset(&to, 0, sizeof to);
+        to.ns = "temporal";
+        to.recency_half_life_days = 14.0;
+        CHECK(xksm_hybrid_search(x, "chronosignal991", NULL, NULL, 0, &to, &H) == XKSM_OK);
+        CHECK(H.count == 2 && H.hits[0].id == new_id && H.hits[0].score > H.hits[1].score);
+        xksm_hybrid_free(&H);
+    }
 
     xksm_close(x);
     remove_db(argv[1]);

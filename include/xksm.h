@@ -11,11 +11,11 @@ extern "C" {
 #endif
 
 #define XKSM_VERSION_MAJOR 0
-#define XKSM_VERSION_MINOR 4
-#define XKSM_VERSION_PATCH 1
+#define XKSM_VERSION_MINOR 5
+#define XKSM_VERSION_PATCH 0
 
 /* Schema version written to PRAGMA user_version by the newest migration. */
-#define XKSM_SCHEMA_VERSION 4
+#define XKSM_SCHEMA_VERSION 5
 
 typedef struct xksm xksm;
 
@@ -51,7 +51,7 @@ typedef enum xksm_state {
     /* Deleted memories are removed, not stored with a state. */
 } xksm_state;
 
-/* Library version string, e.g. "0.4.1". */
+/* Library version string, e.g. "0.5.0". */
 const char *xksm_version(void);
 
 /* Active host-CPU SIMD kernel tier selected at runtime via CPUID:
@@ -118,6 +118,7 @@ typedef struct xksm_memory {
     int pinned;
     xksm_id source_id;
     uint8_t checksum[32];   /* SHA-256 of text */
+    uint8_t sha3_512[64];   /* SHA3-512 (FIPS 202) of text */
 } xksm_memory;
 
 /* Store a memory. Text is validated (UTF-8), normalized (CRLF -> LF, outer whitespace
@@ -294,6 +295,7 @@ typedef struct xksm_backup_report {
     uint64_t bytes;        /* bytes written to the snapshot database */
     uint8_t sha256[32];    /* SHA-256 of the snapshot database */
     double seconds;
+    uint8_t sha3_512[64];  /* SHA3-512 (FIPS 202) of the snapshot database */
 } xksm_backup_report;
 
 /* Write a live-safe, atomic, WAL-free snapshot of db to dest_path (via VACUUM INTO,
@@ -461,6 +463,9 @@ typedef struct xksm_hybrid_opts {
     size_t depth;            /* hits taken from each list; 0 = 50 */
     double k;                /* RRF constant; 0 = 60 */
     double w_lexical, w_vector; /* list weights; both 0 = 1 and 1 */
+    int64_t after_us;        /* 0 = no lower time bound (event_us/created_us >= after_us) */
+    int64_t before_us;       /* 0 = no upper time bound (event_us/created_us <= before_us) */
+    double recency_half_life_days; /* 0 = disabled; >0 gently boosts newer memories */
 } xksm_hybrid_opts;
 
 typedef struct xksm_hybrid_hit {
@@ -520,6 +525,36 @@ int xksm_cache_set_percent(xksm *db, int percent);
 /* Optional RAM ceiling for the cache in bytes; 0 (the default) = none. With a ceiling the
  * cache holds min(percent of the records, what fits in the ceiling). */
 void xksm_cache_set_byte_limit(xksm *db, size_t bytes);
+
+/* ---- NSA CNSA 2.0 Post-Quantum Crypto & SHA3-512 (FIPS 202 / FIPS 203 / SP 800-38D) ---
+ * Zero-dependency client-side AEAD for encrypted local backups, GitHub backups, and disk
+ * exports: ML-KEM-1024 (Category 5, ek=1568 B, dk=3168 B, ct=1568 B) + AES-256-GCM
+ * (hardware AES-NI+PCLMULQDQ when available, scalar fallback) + SHA3-512 / PBKDF2-HMAC-SHA3-512. */
+#define XKSM_MLKEM1024_PK_BYTES 1568
+#define XKSM_MLKEM1024_SK_BYTES 3168
+#define XKSM_MLKEM1024_CT_BYTES 1568
+#define XKSM_MLKEM1024_SS_BYTES 32
+
+void xksm_sha3_512_digest(const void *data, size_t n, uint8_t out[64]);
+xksm_status xksm_file_sha3_512(const char *path, uint8_t out[64]);
+xksm_status xksm_file_matches_sha3_512(const char *path, const uint8_t sha3[64]);
+
+xksm_status xksm_random_bytes(uint8_t *buf, size_t len);
+xksm_status xksm_mlkem1024_keygen(uint8_t ek[1568], uint8_t dk[3168]);
+xksm_status xksm_mlkem1024_encaps(const uint8_t ek[1568], uint8_t ct[1568], uint8_t ss[32]);
+xksm_status xksm_mlkem1024_decaps(const uint8_t dk[3168], const uint8_t ct[1568], uint8_t ss[32]);
+
+xksm_status xksm_encrypt_file_pq(const char *src_path, const char *dst_path,
+                                 const uint8_t ek[1568]);
+xksm_status xksm_decrypt_file_pq(const char *src_path, const char *dst_path,
+                                 const uint8_t dk[3168]);
+xksm_status xksm_encrypt_file(const char *src_path, const char *dst_path, const uint8_t *secret,
+                              size_t secret_len, int is_raw_key);
+xksm_status xksm_decrypt_file(const char *src_path, const char *dst_path, const uint8_t *secret,
+                              size_t secret_len, int is_raw_key);
+int xksm_file_is_encrypted(const char *path);
+/* -1 = not encrypted, 0 = ML-KEM-1024+AES-256-GCM, 1 = PBKDF2-SHA3-512+AES-256-GCM, 2 = raw key */
+int xksm_file_enc_mode(const char *path);
 
 #ifdef __cplusplus
 }

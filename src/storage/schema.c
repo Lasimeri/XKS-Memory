@@ -1,8 +1,10 @@
 /* schema.c: ordered migrations. Migration i takes user_version i to i + 1. A migration is
  * frozen once a store at its version may exist (v1 stores exist): append, never edit. */
 #define _POSIX_C_SOURCE 200809L
+#include "crypto.h"
 #include "internal.h"
 
+#include <string.h>
 #include <time.h>
 
 static const char *const k_migrations[] = {
@@ -115,6 +117,10 @@ static const char *const k_migrations[] = {
     "  PRIMARY KEY (harness, id)"
     ") WITHOUT ROWID;"
     "CREATE INDEX session_last ON session(harness, last_us);",
+
+    /* 4 -> 5: NSA CNSA 2.0 per-memory SHA3-512 (FIPS 202, 64-byte) digest. Column addition
+     * and backfill run in migrate_v5() so replaying over an existing column stays idempotent. */
+    "SELECT 1;",
 };
 
 /* Compile-time self-check: one migration per schema version, no more, no fewer. */
@@ -158,6 +164,60 @@ static int exec_retry(sqlite3 *db, const char *sql, char **err)
     return rc;
 }
 
+static int memory_has_col(sqlite3 *db, const char *col)
+{
+    sqlite3_stmt *st = NULL;
+    int found = 0;
+    if (sqlite3_prepare_v2(db, "PRAGMA table_info(memory);", -1, &st, NULL) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const char *name = (const char *)sqlite3_column_text(st, 1);
+            if (name && !strcmp(name, col)) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    sqlite3_finalize(st);
+    return found;
+}
+
+static int migrate_v5_sha3_512(sqlite3 *db, char **err)
+{
+    if (!memory_has_col(db, "sha3_512")) {
+        int rc = sqlite3_exec(db, "ALTER TABLE memory ADD COLUMN sha3_512 BLOB;", NULL, NULL, err);
+        if (rc != SQLITE_OK)
+            return rc;
+    }
+    sqlite3_stmt *sel = NULL, *upd = NULL;
+    if (sqlite3_prepare_v2(
+            db, "SELECT id, text FROM memory WHERE sha3_512 IS NULL OR length(sha3_512) != 64",
+            -1, &sel, NULL) != SQLITE_OK ||
+        sqlite3_prepare_v2(db, "UPDATE memory SET sha3_512 = ?1 WHERE id = ?2", -1, &upd, NULL) !=
+            SQLITE_OK) {
+        sqlite3_finalize(sel);
+        sqlite3_finalize(upd);
+        return SQLITE_ERROR;
+    }
+    int step;
+    while ((step = sqlite3_step(sel)) == SQLITE_ROW) {
+        int64_t id = sqlite3_column_int64(sel, 0);
+        const void *t = sqlite3_column_text(sel, 1);
+        size_t n = (size_t)sqlite3_column_bytes(sel, 1);
+        uint8_t d[64];
+        xksm__sha3_512(t ? t : "", n, d);
+        sqlite3_reset(upd);
+        if (sqlite3_bind_blob(upd, 1, d, 64, SQLITE_STATIC) != SQLITE_OK ||
+            sqlite3_bind_int64(upd, 2, id) != SQLITE_OK || sqlite3_step(upd) != SQLITE_DONE) {
+            sqlite3_finalize(sel);
+            sqlite3_finalize(upd);
+            return SQLITE_ERROR;
+        }
+    }
+    sqlite3_finalize(sel);
+    sqlite3_finalize(upd);
+    return step == SQLITE_DONE ? SQLITE_OK : SQLITE_ERROR;
+}
+
 xksm_status xksm__migrate(xksm *x)
 {
     int v = user_version(x->db);
@@ -195,7 +255,9 @@ xksm_status xksm__migrate(xksm *x)
             continue;
         }
         snprintf(pragma, sizeof pragma, "PRAGMA user_version = %d;", v + 1);
-        if (sqlite3_exec(x->db, k_migrations[v], NULL, NULL, &err) != SQLITE_OK ||
+        int mrc = (v == 4) ? migrate_v5_sha3_512(x->db, &err)
+                           : sqlite3_exec(x->db, k_migrations[v], NULL, NULL, &err);
+        if (mrc != SQLITE_OK ||
             sqlite3_exec(x->db, pragma, NULL, NULL, &err) != SQLITE_OK ||
             sqlite3_exec(x->db, "COMMIT;", NULL, NULL, &err) != SQLITE_OK) {
             xksm_status s = xksm__fail(x, XKSM_EIO, "migration %d -> %d failed: %s", v, v + 1,

@@ -99,7 +99,7 @@ int main(int argc, char **argv)
     remove_db(P);
     xksm *x = NULL;
     CHECK(xksm_open(P, &x) == XKSM_OK);
-    CHECK(xksm_schema_version(x) == 4);
+    CHECK(xksm_schema_version(x) == XKSM_SCHEMA_VERSION);
 
     /* kv */
     char v[64];

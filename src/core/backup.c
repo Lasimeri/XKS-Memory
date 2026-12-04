@@ -1,6 +1,7 @@
 /* backup.c: live-safe atomic backup (VACUUM INTO with sqlite3_backup fallback) and
  * idempotent cross-store merge (xksm_merge_from). */
 #define _POSIX_C_SOURCE 200809L
+#include "crypto.h"
 #include "internal.h"
 #include "sha256.h"
 
@@ -11,7 +12,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static int hash_file_with_size(const char *path, uint8_t out[32], uint64_t *bytes_out)
+static int hash_file_with_size(const char *path, uint8_t out256[32], uint8_t out3_512[64],
+                               uint64_t *bytes_out)
 {
     FILE *f = fopen(path, "rb");
     if (!f)
@@ -21,17 +23,21 @@ static int hash_file_with_size(const char *path, uint8_t out[32], uint64_t *byte
     uint8_t *buf = heap_buf ? heap_buf : stack_buf;
     size_t cap = heap_buf ? (1u << 16) : sizeof stack_buf;
     xksm_sha256 c;
+    xksm_sha3_ctx c3;
     xksm__sha256_init(&c);
+    xksm__sha3_init(&c3, 72, 0x06u);
     uint64_t total = 0;
     size_t n;
     while ((n = fread(buf, 1, cap, f)) > 0) {
         xksm__sha256_update(&c, buf, n);
+        xksm__sha3_update(&c3, buf, n);
         total += n;
     }
     int ok = !ferror(f);
     fclose(f);
     free(heap_buf);
-    xksm__sha256_final(&c, out);
+    xksm__sha256_final(&c, out256);
+    xksm__sha3_final(&c3, out3_512, 64);
     if (bytes_out)
         *bytes_out = total;
     return ok;
@@ -99,15 +105,16 @@ xksm_status xksm_backup(xksm *x, const char *dest_path, xksm_backup_report *repo
         return xksm__fail(x, XKSM_EIO, "backup chmod 0600 %s: %s", dest_path, strerror(errno));
     }
 
-    uint8_t sha[32];
+    uint8_t sha[32], sha3[64];
     uint64_t bytes = 0;
-    if (!hash_file_with_size(dest_path, sha, &bytes)) {
+    if (!hash_file_with_size(dest_path, sha, sha3, &bytes)) {
         unlink(dest_path);
         return xksm__fail(x, XKSM_EIO, "backup hash %s failed", dest_path);
     }
     if (report) {
         report->bytes = bytes;
         memcpy(report->sha256, sha, 32);
+        memcpy(report->sha3_512, sha3, 64);
         report->seconds = xksm__now_s() - t0;
     }
     return XKSM_OK;
@@ -282,7 +289,8 @@ xksm_status xksm_merge_from(xksm *x, const char *src_path, size_t *added, size_t
         sqlite3_prepare_v2(x->db,
                            "INSERT INTO memory(namespace, category, state, source_id, source_off, "
                            "source_len, text, created_us, modified_us, event_us, importance, "
-                           "pinned, checksum) VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                           "pinned, checksum, sha3_512) "
+                           "VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                            -1, &ins_m, NULL) != SQLITE_OK ||
         sqlite3_prepare_v2(x->db,
                            "INSERT INTO memory_event_log(memory_id, at_us, action) "
@@ -312,6 +320,8 @@ xksm_status xksm_merge_from(xksm *x, const char *src_path, size_t *added, size_t
             new_id = sqlite3_column_int64(find_m, 0);
             ++n_skipped;
         } else if (fm == SQLITE_DONE) {
+            uint8_t s3[64];
+            xksm__sha3_512(text, (size_t)tlen, s3);
             sqlite3_reset(ins_m);
             int ok = sqlite3_bind_text(ins_m, 1, ns, -1, SQLITE_STATIC) == SQLITE_OK &&
                      sqlite3_bind_int(ins_m, 2, cat) == SQLITE_OK &&
@@ -333,6 +343,7 @@ xksm_status xksm_merge_from(xksm *x, const char *src_path, size_t *added, size_t
                      sqlite3_bind_double(ins_m, 10, sqlite3_column_double(q, 10)) == SQLITE_OK &&
                      sqlite3_bind_int(ins_m, 11, sqlite3_column_int(q, 11)) == SQLITE_OK &&
                      sqlite3_bind_blob(ins_m, 12, chk, 32, SQLITE_STATIC) == SQLITE_OK &&
+                     sqlite3_bind_blob(ins_m, 13, s3, 64, SQLITE_STATIC) == SQLITE_OK &&
                      sqlite3_step(ins_m) == SQLITE_DONE;
             if (!ok) {
                 rc = xksm__fail(x, XKSM_EIO, "merge memory insert: %s", sqlite3_errmsg(x->db));

@@ -97,8 +97,8 @@ post_out2_def=$(printf '{"session_id":"sess-three","transcript_path":"%s","cwd":
 check "a second PostToolUse stores nothing twice" 2 "$(q "SELECT count(*) FROM memory WHERE text LIKE '%session sess-thr%' AND (text LIKE '%kappa%' OR text LIKE '%lambda%')")"
 check "default disabled cooldown allows repeat matching injection" 1 "$(printf '%s' "$post_out2_def" | grep -c 'session sess-one')"
 # Opt-in cooldown (XKSM_INJECT_COOLDOWN=8) suppresses repeat and PreCompact resets it
-post_out_cd1=$(printf '{"session_id":"sess-three","transcript_path":"%s","cwd":"/tmp/p3","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"lattice cache eviction"}}' "$T3" | XKSM_INJECT_COOLDOWN=8 "$X" hook)
-post_out2=$(printf '{"session_id":"sess-three","transcript_path":"%s","cwd":"/tmp/p3","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"lattice cache eviction"}}' "$T3" | XKSM_INJECT_COOLDOWN=8 "$X" hook)
+post_out_cd1=$(printf '{"session_id":"sess-three","transcript_path":"%s","cwd":"/tmp/p3","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"lattice cache eviction"}}' "$T3" | XKSM_TURN_RECALL_K=4 XKSM_MAX_PER_SESSION=0 XKSM_INJECT_COOLDOWN=8 "$X" hook)
+post_out2=$(printf '{"session_id":"sess-three","transcript_path":"%s","cwd":"/tmp/p3","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"lattice cache eviction"}}' "$T3" | XKSM_TURN_RECALL_K=4 XKSM_MAX_PER_SESSION=0 XKSM_INJECT_COOLDOWN=8 "$X" hook)
 check "opt-in cooldown suppresses duplicate mid-turn injection" 0 "$(printf '%s' "$post_out2" | grep -c 'session sess-one')"
 # PreCompact resets cooldown so the next turn restores prior-session context
 printf '{"session_id":"sess-three","transcript_path":"%s","cwd":"/tmp/p3","hook_event_name":"PreCompact"}' "$T3" | XKSM_INJECT_COOLDOWN=8 "$X" hook > /dev/null
@@ -256,12 +256,14 @@ check "restore from jsonl exit" 0 $?
 check "restore from jsonl populated" 1 "$( [ "$(sqlite3 "$D/restored_jsonl.xksm" "SELECT count(*) FROM memory")" -gt 0 ] && echo 1 || echo 0 )"
 XKSM_STORE="$OLD_STORE"
 
-# Mock-gh test: xksm backup --github MUST REFUSE public repo (isPrivate: false) and SUCCEED on private repo (isPrivate: true)
+# Mock-gh test: xksm backup --github MUST REFUSE public repo (isPrivate: false) and seamlessly
+# auto-provision CNSA 2.0 ML-KEM-1024 private key escrow on private repo (zero password!)
 MOCKBIN="$D/mockbin"
 mkdir -p "$MOCKBIN"
 BARE_PRIV="$D/priv_remote.git"
-rm -rf "$BARE_PRIV"
-git init -q --bare "$BARE_PRIV"
+BARE_KEYS="$D/priv_remote_keys.git"
+rm -rf "$BARE_PRIV" "$BARE_KEYS"
+git init -q --bare -b main "$BARE_PRIV"
 cat > "$MOCKBIN/gh" <<EOGH
 #!/bin/sh
 if [ "\$1" = "repo" ] && [ "\$2" = "view" ]; then
@@ -270,12 +272,40 @@ if [ "\$1" = "repo" ] && [ "\$2" = "view" ]; then
         printf '{"isPrivate":false,"url":"file://%s"}\n' "$BARE_PRIV"
         exit 0
         ;;
+    *private-repo-keys*)
+        if [ -d "$BARE_KEYS/objects" ]; then
+            printf '{"isPrivate":true,"url":"file://%s"}\n' "$BARE_KEYS"
+            exit 0
+        fi
+        exit 1
+        ;;
     *private-repo*)
         printf '{"isPrivate":true,"url":"file://%s"}\n' "$BARE_PRIV"
         exit 0
         ;;
     *)
         exit 1
+        ;;
+    esac
+fi
+if [ "\$1" = "repo" ] && [ "\$2" = "create" ]; then
+    case "\$3" in
+    *private-repo-keys*)
+        git init -q --bare -b main "$BARE_KEYS"
+        exit 0
+        ;;
+    esac
+    exit 1
+fi
+if [ "\$1" = "repo" ] && [ "\$2" = "clone" ]; then
+    case "\$3" in
+    *private-repo-keys*)
+        git clone -q "file://$BARE_KEYS" "\$4"
+        exit \$?
+        ;;
+    *private-repo*)
+        git clone -q "file://$BARE_PRIV" "\$4"
+        exit \$?
         ;;
     esac
 fi
@@ -287,12 +317,104 @@ PUB_RC=$?
 check "github backup refuses public repo rc" 1 "$( [ "$PUB_RC" -ne 0 ] && echo 1 || echo 0 )"
 check "github backup refuses public repo msg" 1 "$(printf '%s' "$PUB_ERR" | grep -c 'refusing to push memories to non-private GitHub repo')"
 PATH="$MOCKBIN:$PATH" "$X" backup --github owner/private-repo > /dev/null
-check "github backup succeeds on private repo" 0 $?
+check "seamless CNSA 2.0 github backup succeeds (zero password)" 0 $?
 check "github backup pushed commit to bare private repo" 1 "$(git --git-dir="$BARE_PRIV" rev-list --count main 2>/dev/null | grep -c '^1$')"
+check "github backup auto-created private ML-KEM-1024 key escrow repo" 1 "$(git --git-dir="$BARE_KEYS" rev-list --count main 2>/dev/null | grep -c '^1$')"
 
-# xksm doctor on clean store exits 0
-"$X" doctor > /dev/null
+# TOTAL LOCAL DATA LOSS SIMULATION: wipe fresh home (zero store, zero local keys!) and recover seamlessly!
+LOSS_HOME="$D/loss_recovery_home"
+rm -rf "$LOSS_HOME"
+mkdir -p "$LOSS_HOME"
+env -u XKSM_STORE XKSM_HOME="$LOSS_HOME" PATH="$MOCKBIN:$PATH" "$X" restore --github owner/private-repo > /dev/null
+check "total local data loss restore via GitHub key escrow succeeds (zero password)" 0 $?
+check "recovered store has >5 decrypted memories with SHA3-512" 1 "$( [ "$(sqlite3 "$LOSS_HOME/.index/agents.xksm" "SELECT count(*) FROM memory WHERE length(sha3_512) = 64")" -gt 5 ] && echo 1 || echo 0 )"
+env -u XKSM_STORE XKSM_HOME="$LOSS_HOME" "$X" verify > /dev/null
+check "recovered store passes full SHA-256 + SHA3-512 verify" 0 $?
+
+# Seamless zero-password bi-directional xksm sync
+PATH="$MOCKBIN:$PATH" "$X" sync --github owner/private-repo > /dev/null
+check "seamless zero-password bi-directional xksm sync exit 0" 0 $?
+
+# Per-session cap (1.1), cross-harness (1.4), explain (1.5)
+for si in 1 2 3 4 5; do
+    printf 'vortexbeam881 repeated chunk number %d in one session' "$si" | "$X" turn --harness captest --session single-s --role assistant --cwd /tmp/proj-alpha > /dev/null
+done
+printf 'vortexbeam881 distinct session chunk alpha' | "$X" turn --harness captest --session other-s --role assistant --cwd /tmp/proj-alpha > /dev/null
+printf 'crossbeam552 shared project note from omp' | "$X" turn --harness omp --session omp-proj-1 --role assistant --cwd /tmp/proj-alpha > /dev/null
+printf 'crossbeam552 trace tool output should stay hidden' | "$X" turn --harness omp --session omp-proj-1 --role tool_result --cwd /tmp/proj-alpha > /dev/null
+
+cap_out=$(printf 'vortexbeam881' | XKSM_MAX_PER_SESSION=2 XKSM_TURN_K_MIN=1 XKSM_TURN_K_MAX=6 "$X" context --harness captest --session cur-s --turn)
+cap_single=$(printf '%s\n' "$cap_out" | grep -c 'session single-s' || true)
+cap_other=$(printf '%s\n' "$cap_out" | grep -c 'session other-s' || true)
+check "per-session cap limits single-s to <=2" 1 "$([ "$cap_single" -le 2 ] && [ "$cap_single" -ge 1 ] && echo 1 || echo 0)"
+check "per-session cap admits other-s" 1 "$cap_other"
+
+exp_out=$(XKSM_MAX_PER_SESSION=2 XKSM_TURN_K_MIN=1 XKSM_TURN_K_MAX=6 "$X" explain --harness captest --session cur-s --turn vortexbeam881)
+check "explain reports DROP:session_cap" 1 "$(printf '%s\n' "$exp_out" | grep -c 'DROP:session_cap' | awk '{print ($1>=1)?1:0}')"
+check "explain reports summary line" 1 "$(printf '%s\n' "$exp_out" | grep -c '^summary: ncand=')"
+
+xh_off=$(printf 'crossbeam552' | "$X" context --harness captest --session cur-s --cwd /tmp/proj-alpha --cross-harness off)
+xh_proj=$(printf 'crossbeam552' | "$X" context --harness captest --session cur-s --cwd /tmp/proj-alpha --cross-harness project)
+check "cross-harness off isolates captest from omp" 0 "$(printf '%s\n' "$xh_off" | grep -c 'crossbeam552' || true)"
+check "cross-harness project pulls omp matching cwd" 1 "$(printf '%s\n' "$xh_proj" | grep -c 'shared project note' || true)"
+check "cross-harness project excludes trace namespace" 0 "$(printf '%s\n' "$xh_proj" | grep -c 'trace tool output' || true)"
+
+# Explicit offline CNSA 2.0 ML-KEM-1024 + AES-256-GCM local backup, SHA3-512SUMS, verify, merge, disk export
+PQ_PRE="$D/cnsa2_key"
+rm -f "${PQ_PRE}.pub" "${PQ_PRE}.key"
+"$X" backup --gen-pq-key "$PQ_PRE" > /dev/null
+check "gen-pq-key exit 0" 0 $?
+check "gen-pq-key pub size 1568" 1568 "$(wc -c < "${PQ_PRE}.pub" | tr -d ' ')"
+check "gen-pq-key secret size 3168" 3168 "$(wc -c < "${PQ_PRE}.key" | tr -d ' ')"
+
+ENC_BAK="$D/bak_cnsa2"
+rm -rf "$ENC_BAK"
+"$X" backup --to "$ENC_BAK" --encrypt --pq-pub "${PQ_PRE}.pub" > /dev/null
+check "encrypted pq backup exit 0" 0 $?
+check "encrypted backup has SHA3-512SUMS" 1 "$( [ -s "$ENC_BAK/SHA3-512SUMS" ] && echo 1 || echo 0 )"
+check "encrypted backup has agents.xksm.enc" 1 "$( [ -s "$ENC_BAK/agents.xksm.enc" ] && echo 1 || echo 0 )"
+check "encrypted backup has ZERO plaintext mirrors" 0 "$( [ -e "$ENC_BAK/mirrors" ] && echo 1 || echo 0 )"
+check "encrypted backup has ZERO plaintext agents.xksm" 0 "$( [ -e "$ENC_BAK/agents.xksm" ] && echo 1 || echo 0 )"
+"$X" backup --verify "$ENC_BAK" --pq-key "${PQ_PRE}.key" > /dev/null
+check "encrypted pq backup full decrypt+verify exit 0" 0 $?
+
+# xksm merge (top-level alias) from encrypted CNSA 2.0 backup into fresh store
+MERGE_HOME="$D/merge_home"
+rm -rf "$MERGE_HOME"
+mkdir -p "$MERGE_HOME"
+env -u XKSM_STORE XKSM_HOME="$MERGE_HOME" "$X" init > /dev/null
+env -u XKSM_STORE XKSM_HOME="$MERGE_HOME" "$X" merge "$ENC_BAK" --pq-key "${PQ_PRE}.key" > /dev/null
+check "top-level xksm merge encrypted backup exit 0" 0 $?
+check "merged store has SHA3-512 memories" 1 "$( [ "$(sqlite3 "$MERGE_HOME/.index/agents.xksm" "SELECT count(*) FROM memory WHERE length(sha3_512) = 64")" -gt 0 ] && echo 1 || echo 0 )"
+
+# Seamless zero-password encrypted disk export (auto-reuses cached GitHub ML-KEM-1024 key!) + decrypt round-trip
+EXP_ENC_JSONL="$D/export_cnsa2.jsonl.enc"
+EXP_DEC_JSONL="$D/export_cnsa2.jsonl.dec"
+EXP_ENC_DB="$D/export_cnsa2.xksm.enc"
+rm -f "$EXP_ENC_JSONL" "$EXP_DEC_JSONL" "$EXP_ENC_DB" "${EXP_ENC_JSONL}.sha3-512" "${EXP_ENC_DB}.sha3-512"
+"$X" export --format jsonl --to "$EXP_ENC_JSONL" --encrypt > /dev/null
+check "seamless encrypted jsonl disk export exit 0" 0 $?
+check "encrypted jsonl sidecar sha3-512 created" 1 "$( [ -s "${EXP_ENC_JSONL}.sha3-512" ] && echo 1 || echo 0 )"
+"$X" export --decrypt --from "$EXP_ENC_JSONL" --to "$EXP_DEC_JSONL" > /dev/null
+check "seamless encrypted jsonl decrypt exit 0" 0 $?
+check "decrypted jsonl contains sha3_512 field" 1 "$(grep -c '"sha3_512":"[0-9a-f]\{128\}"' "$EXP_DEC_JSONL" | awk '{print ($1>=1)?1:0}')"
+"$X" export --format db --to "$EXP_ENC_DB" --encrypt > /dev/null
+check "seamless encrypted db disk export exit 0" 0 $?
+
+# Schedule unit write and clean removal in scratch HOME
+SCHED_HOME="$D/sched_home"
+rm -rf "$SCHED_HOME"
+mkdir -p "$SCHED_HOME"
+HOME="$SCHED_HOME" PATH="/nonexistent" "$X" backup --schedule daily --to "$D/sched_bak" --encrypt --pq-pub "${PQ_PRE}.pub" > /dev/null
+check "backup --schedule daily writes timer" 1 "$( [ -f "$SCHED_HOME/.config/systemd/user/xksm-backup.timer" ] && echo 1 || echo 0 )"
+HOME="$SCHED_HOME" PATH="/nonexistent" "$X" backup --schedule off > /dev/null
+check "backup --schedule off removes timer" 0 "$( [ -e "$SCHED_HOME/.config/systemd/user/xksm-backup.timer" ] && echo 1 || echo 0 )"
+
+# xksm doctor on clean store exits 0 and warning summary matches printed [WARN] count
+DOC_OUT=$("$X" doctor)
 check "doctor passes on healthy store" 0 $?
+DOC_WARN_LINES=$(printf '%s\n' "$DOC_OUT" | grep -c '^\[WARN\]' || true)
+check "doctor warning summary matches printed [WARN] lines" 1 "$(printf '%s\n' "$DOC_OUT" | grep -c "doctor summary: 0 failed, ${DOC_WARN_LINES} warnings")"
 
 echo "cli_harness: $((checks - fails))/$checks checks passed"
 [ "$fails" -eq 0 ]

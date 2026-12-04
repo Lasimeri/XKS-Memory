@@ -123,11 +123,13 @@ printf '%s' "$prompt" | xksm context --harness NAME [--session ID] [--turn] [--k
 | Command | Effect |
 |---|---|
 | `xksm doctor` | checks binary, host-CPU SIMD tier, store permissions, integrity, and installed hooks |
+| `xksm explain` | traces candidate scores (`vcos`, `eff_cos`, `bm25`, `rrf`), gate PASS/DROP, per-session cap, MMR, and dynamic `k_dyn` |
 | `xksm sessions [HARNESS]` | lists sessions, newest first |
 | `xksm forget HARNESS SESSION` | secure-deletes every memory, source, session file, and derived snapshot of a session |
 | `xksm pause HARNESS on\|off` | pauses or resumes logging (`XKSM_PAUSE=1` pauses all harnesses for one process) |
-| `xksm backup [DEST]` / `--verify` / `--github` | live-safe atomic backup, verification, or enforced-private GitHub backup |
-| `xksm restore SRC [DEST]` / `xksm merge SRC` | restore a snapshot or idempotently merge another store |
+| `xksm backup` / `--github` / `--encrypt` / `--schedule` | atomic backup with `SHA3-512SUMS`, default CNSA 2.0 `ML-KEM-1024 + AES-256-GCM` GitHub backup with private `-keys` escrow, and systemd user timer scheduling |
+| `xksm restore` / `xksm merge` / `xksm sync` | restore or idempotently merge plain/encrypted backups, or run one-command bi-directional private GitHub sync |
+| `xksm export --format jsonl\|md\|tree\|db [--encrypt]` | plain or CNSA 2.0 encrypted export to disk (plus `--decrypt`) with `.sha3-512` digest sidecar |
 | `xksm-tui` | 6-view terminal interface (`1 Sessions` .. `6 Backup`) |
 
 ## 9. Embedding upkeep and threads

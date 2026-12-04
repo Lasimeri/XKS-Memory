@@ -222,6 +222,9 @@ impl Store {
             k: 0.0,
             w_lexical: 0.0,
             w_vector: 0.0,
+            after_us: 0,
+            before_us: 0,
+            recency_half_life_days: 0.0,
         };
         let mut r = xksm_hybrid_result { hits: ptr::null_mut(), count: 0 };
         self.check(unsafe { xksm_semantic_recall(self.db, cq.as_ptr(), ptr::null(), &ho, &mut r) })?;

@@ -40,6 +40,10 @@ static xksm_status validate_opts(xksm *x, const xksm_hybrid_opts *opts, xksm_hyb
         wl = wv = 1.0;
     if (wl < 0.0 || wv < 0.0)
         return xksm__fail(x, XKSM_EINVAL, "negative RRF weight");
+    if (!isfinite(o->recency_half_life_days) || o->recency_half_life_days < 0.0)
+        return xksm__fail(x, XKSM_EINVAL, "invalid recency_half_life_days");
+    if (o->after_us > 0 && o->before_us > 0 && o->after_us > o->before_us)
+        return xksm__fail(x, XKSM_EINVAL, "after_us > before_us");
     *limit_out = limit;
     *depth_out = depth;
     *k_out = k;
@@ -59,9 +63,11 @@ static xksm_hybrid_hit *find_or_add(xksm_hybrid_hit *h, size_t *n, xksm_id id)
     return e;
 }
 
-/* RRF of the two lists into out; frees and zeros both lists */
-static xksm_status fuse(xksm_search_result *lexp, xksm_search_result *vecp, double wl, double wv,
-                        double k, size_t limit, xksm_hybrid_result *out)
+/* RRF of the two lists into out with optional time-range filter and recency weighting;
+ * frees and zeros both input lists. */
+static xksm_status fuse(xksm *x, xksm_search_result *lexp, xksm_search_result *vecp, double wl,
+                        double wv, double k, size_t limit, int64_t after_us, int64_t before_us,
+                        double half_life_days, xksm_hybrid_result *out)
 {
     xksm_search_result lex = *lexp, vec = *vecp;
     memset(lexp, 0, sizeof *lexp);
@@ -89,6 +95,38 @@ static xksm_status fuse(xksm_search_result *lexp, xksm_search_result *vecp, doub
     }
     xksm_search_free(&lex);
     xksm_search_free(&vec);
+
+    if (n > 0 && (after_us > 0 || before_us > 0 || half_life_days > 0.0)) {
+        sqlite3_stmt *ts_st = NULL;
+        if (sqlite3_prepare_v2(
+                x->db, "SELECT CASE WHEN event_us > 0 THEN event_us ELSE created_us END FROM memory WHERE id = ?1",
+                -1, &ts_st, NULL) == SQLITE_OK) {
+            int64_t now_us = xksm__now_us();
+            size_t kept = 0;
+            for (size_t i = 0; i < n; ++i) {
+                sqlite3_reset(ts_st);
+                sqlite3_bind_int64(ts_st, 1, h[i].id);
+                int64_t ts = 0;
+                if (sqlite3_step(ts_st) == SQLITE_ROW)
+                    ts = sqlite3_column_int64(ts_st, 0);
+                if ((after_us > 0 && ts < after_us) || (before_us > 0 && ts > before_us)) {
+                    free(h[i].snippet);
+                    continue;
+                }
+                if (half_life_days > 0.0 && ts > 0 && ts < now_us) {
+                    double age_days = (double)(now_us - ts) / 86400000000.0;
+                    double decay = exp(-0.6931471805599453 * age_days / half_life_days);
+                    h[i].score *= (0.80 + 0.20 * decay);
+                }
+                if (kept != i)
+                    h[kept] = h[i];
+                ++kept;
+            }
+            n = kept;
+            sqlite3_finalize(ts_st);
+        }
+    }
+
     qsort(h, n, sizeof *h, by_fused);
     for (size_t i = limit; i < n; ++i) /* drop the tail */
         free(h[i].snippet);
@@ -114,21 +152,28 @@ xksm_status xksm_hybrid_search(xksm *x, const char *text, const char *model, con
     if (!use_text && !use_vec)
         return xksm__fail(x, XKSM_EINVAL, "hybrid search needs text or a query vector");
 
+    size_t fetch_depth = depth;
+    if ((o.after_us > 0 || o.before_us > 0) && fetch_depth < 2500) {
+        fetch_depth *= 4;
+        if (fetch_depth > 10000)
+            fetch_depth = 10000;
+    }
     xksm_search_result lex = {0}, vec = {0};
     if (use_text) {
-        xksm_search_opts so = {o.ns, o.categories, o.match, depth};
+        xksm_search_opts so = {o.ns, o.categories, o.match, fetch_depth};
         /* Defer snippets until after RRF truncation (avoids 40-50 wasted FTS5 snippet queries). */
         if ((rc = xksm__search_internal(x, text, &so, 0, &lex)) != XKSM_OK)
             return rc;
     }
     if (use_vec) {
-        xksm_vector_opts vo = {o.ns, o.categories, depth, 0};
+        xksm_vector_opts vo = {o.ns, o.categories, fetch_depth, 0};
         if ((rc = xksm_vector_search(x, model, q, dim, &vo, &vec)) != XKSM_OK) {
             xksm_search_free(&lex);
             return rc;
         }
     }
-    rc = fuse(&lex, &vec, wl, wv, k, limit, out);
+    rc = fuse(x, &lex, &vec, wl, wv, k, limit, o.after_us, o.before_us,
+              o.recency_half_life_days, out);
     if (rc == XKSM_OK && use_text) {
         rc = xksm__search_fill_snippets(x, text, o.match, out);
         if (rc != XKSM_OK)
@@ -205,10 +250,16 @@ xksm_status xksm__hybrid_concurrent(xksm *x, const char *text, const xksm_hybrid
     if (!use_text && !use_vec)
         return xksm__fail(x, XKSM_EINVAL, "hybrid search needs text or a vector side");
 
+    size_t fetch_depth = depth;
+    if ((o.after_us > 0 || o.before_us > 0) && fetch_depth < 2500) {
+        fetch_depth *= 4;
+        if (fetch_depth > 10000)
+            fetch_depth = 10000;
+    }
     lex_job lj;
     memset(&lj, 0, sizeof lj);
     lj.text = text;
-    lj.so = (xksm_search_opts){o.ns, o.categories, o.match, depth};
+    lj.so = (xksm_search_opts){o.ns, o.categories, o.match, fetch_depth};
     pthread_t th;
     int threaded = 0;
     if (use_text) {
@@ -219,7 +270,7 @@ xksm_status xksm__hybrid_concurrent(xksm *x, const char *text, const xksm_hybrid
             lj.rc = xksm__search_internal(x, text, &lj.so, 0, &lj.res); /* serial fallback */
     }
     xksm_search_result vec = {0};
-    xksm_vector_opts vo = {o.ns, o.categories, depth, 0};
+    xksm_vector_opts vo = {o.ns, o.categories, fetch_depth, 0};
     xksm_status vrc = use_vec ? vec_side(x, ctx, &vo, &vec) : XKSM_OK;
     if (threaded) {
         pthread_join(th, NULL);
@@ -236,7 +287,8 @@ xksm_status xksm__hybrid_concurrent(xksm *x, const char *text, const xksm_hybrid
         xksm_search_free(&vec);
         return vrc;
     }
-    rc = fuse(&lj.res, &vec, wl, wv, k, limit, out);
+    rc = fuse(x, &lj.res, &vec, wl, wv, k, limit, o.after_us, o.before_us,
+              o.recency_half_life_days, out);
     if (rc == XKSM_OK && want_snippets && use_text) {
         rc = xksm__search_fill_snippets(x, text, o.match, out);
         if (rc != XKSM_OK)
