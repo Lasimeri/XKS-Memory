@@ -1373,6 +1373,26 @@ impl App {
         });
     }
 
+    fn trigger_test_harness(&mut self, target: &str) {
+        let path = self.st.path.clone();
+        let tgt = target.to_string();
+        self.spawn_bg(&format!("testing hook {tgt}"), move || BgResult::CliOverlay {
+            title: format!("xksm setup --test {tgt}"),
+            refresh: false,
+            res: Store::cli_setup_test(&path, &tgt),
+        });
+    }
+
+    fn trigger_unwire_harness(&mut self, target: &str) {
+        let path = self.st.path.clone();
+        let tgt = target.to_string();
+        self.spawn_bg(&format!("unwiring harness {tgt}"), move || BgResult::CliOverlay {
+            title: format!("xksm setup --unwire {tgt}"),
+            refresh: true,
+            res: Store::cli_setup_unwire(&path, &tgt),
+        });
+    }
+
     fn cycle_backup_schedule(&mut self) {
         let cur = self.config.backup_schedule.as_str();
         let ix = BACKUP_SCHEDULE_VALS.iter().position(|&v| v == cur).unwrap_or(0);
@@ -1850,7 +1870,7 @@ fn draw(scr: &mut Screen, a: &mut App) {
             Tab::Engine => "B build model  U update fold-in  L rebuild lex.inv  P set port  T artichoke bench  ? help",
             Tab::Store => "V verify SHA-256+SHA3-512  W mirror rebuild  D xksm doctor  M SQLite->Artichoke migrate  ? help",
             Tab::Backup => "b enc backup  B snapshot  g GitHub  s sync  e export  k PQ keygen  c schedule  r restore  m merge  V verify",
-            Tab::Harnesses => "Enter/w wire selected  a wire all  p pause/resume  d xksm doctor  ? help",
+            Tab::Harnesses => "Enter/w wire  a wire all  t test hook  u unwire  p pause  d doctor  ? help",
             Tab::Config => "Up/Down field  Left/Right or -/+ adjust  Enter edit  a auto-threads  r defaults  s save+apply  ? help",
         }
     };
@@ -2597,7 +2617,7 @@ fn draw_harnesses(scr: &mut Screen, a: &mut App, area: Rect) {
             Style::default(),
         ),
         (
-            "Actions: Enter or w wire selected harness   a wire ALL harnesses   p toggle pause   d run xksm doctor".into(),
+            "Actions: Enter/w wire selected   a wire ALL   t test hook   u unwire   p pause   d doctor".into(),
             Style::fg(CYAN),
         ),
         (
@@ -2616,7 +2636,7 @@ fn draw_harnesses(scr: &mut Screen, a: &mut App, area: Rect) {
         scr.text(i.x, i.y + k as u16, txt, i.w, *st);
     }
 
-    scr.boxed(list_area, "Supported Harnesses (Claude Code, AGY, omp, Cursor)", BORDER);
+    scr.boxed(list_area, "Supported Harnesses (Claude Code, AGY, omp, Codex, Cursor)", BORDER);
     let items: Vec<Item> = a
         .harness_probes
         .iter()
@@ -3619,6 +3639,18 @@ fn harnesses_key(a: &mut App, k: Key) {
             }
         }
         Key::Char('a') | Key::Char('A') => a.trigger_setup_harness("all"),
+        Key::Char('t') | Key::Char('T') => {
+            if let Some(h) = a.harness_probe_state.selected().and_then(|i| a.harness_probes.get(i)) {
+                let arg = h.setup_arg;
+                a.trigger_test_harness(arg);
+            }
+        }
+        Key::Char('u') | Key::Char('U') => {
+            if let Some(h) = a.harness_probe_state.selected().and_then(|i| a.harness_probes.get(i)) {
+                let arg = h.setup_arg;
+                a.trigger_unwire_harness(arg);
+            }
+        }
         Key::Char('p') | Key::Char('P') => {
             if let Some(h) = a
                 .harness_probe_state

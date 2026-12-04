@@ -1,13 +1,13 @@
 # Agent harness integration
 
 How XKS-Memory records and recalls turns across AI coding harnesses: Claude Code, Antigravity
-CLI (`agy`), `omp`, Cursor (3.30+), and any custom tool that can run a CLI command.
+CLI (`agy`), `omp`, Codex CLI (`codex`), Cursor (3.30+), and any custom tool that can run a CLI command.
 Source: `cli/harness.c`, `src/core/session.c`, `src/core/config.c`, `integrations/`.
 
 ## 1. Model
 
 - **Harness:** a named agent program, `[a-z0-9._-]{1,48}`: `claude-code`, `agy`, `omp`,
-  `cursor`, or any custom harness name.
+  `codex`, `cursor`, or any custom harness name.
 - **Session:** one conversation of a harness, identified by the harness's own session id.
 - **Turn:** one Artichoke `sources.idx` + `sources.slab` entry with URI
   `xksm-turn://HARNESS/SESSION/ROLE/TIME_US`, plus one memory per chunk (~1 KiB, split at
@@ -36,9 +36,9 @@ Source: `cli/harness.c`, `src/core/session.c`, `src/core/config.c`, `integration
 | Application | `$PREFIX/share/xks-memory/` (installed files only, never memory data). |
 
 All wrapper scripts (`xksm-hook`, `xksm-run`, `xksm-agy-hook`, `xksm-agy-mcp`,
-`xksm-cursor-hook`, `xks-memory.ts`) resolve the binary in order: `$XKSM_BIN`, the install
-prefix stamped by `tools/install.sh`, `~/.local/bin/xksm`, and `PATH`. Custom `--prefix`
-installs work reliably even when `$PREFIX/bin` is not on `PATH`.
+`xksm-codex-hook`, `xksm-codex-mcp`, `xksm-cursor-hook`, `xks-memory.ts`) resolve the binary in
+order: `$XKSM_BIN`, the install prefix stamped by `tools/install.sh`, `~/.local/bin/xksm`, and
+`PATH`. Custom `--prefix` installs work reliably even when `$PREFIX/bin` is not on `PATH`.
 
 ## 3. Persistent configuration (`~/.config/xks-memory/config.ini`)
 
@@ -58,6 +58,7 @@ interactively inside `xksm-tui` Tab `8 Config & Tuning`:
 | `mmr_max_cos` | `XKSM_MMR_MAX_COS` | MMR cosine near-duplicate suppression threshold (default `0.90`) |
 | `recency_days` | `XKSM_RECENCY_DAYS` | Temporal recency weighting horizon in days (default `30`) |
 | `cross_harness` | `XKSM_CROSS_HARNESS` | `off` (strict isolation), `project` (same `cwd`), or `all` (dialogue across harnesses) |
+| `recall_code` | `XKSM_RECALL_CODE` | `1` (default) recalls verbal + own-harness code-bearing `-trace` memories with preserved indentation; `0` verbal only |
 | `threads` | `XKSM_THREADS` | Recall worker pool threads (`1..128`, default `4`) |
 | `embed_threads` | `XKSM_EMBED_THREADS` | Embedding worker pool threads (`1..128`, default `4`) |
 | `cache_percent` | `XKSM_CACHE_PERCENT` | Tier-1 RAM record cache share (`5..50`, default `25`) |
@@ -127,28 +128,45 @@ merge** of `xks-memory` into each directory's `mcp.json`.
 
 `XKSM_OMP_DISABLE=1` disables the extension cleanly.
 
-## 7. Cursor (3.30+)
+## 7. Codex CLI (`codex`)
+
+`integrations/codex/` (`hooks.json`, `scripts/xksm-codex-hook`, `scripts/xksm-codex-mcp`,
+`README.md`) is installed to `$PREFIX/share/xks-memory/codex/` by `tools/install.sh` (unless
+`--no-codex`) or wired via `xksm setup codex` / `xksm-tui` Tab `7 Harnesses & Setup`:
+
+- Non-clobbering JSON merge into `~/.codex/hooks.json` (`mode 0600`) wiring `UserPromptSubmit`,
+  `PostToolUse`, `PreCompact`, `Stop`, and `SessionEnd` to `xksm hook --harness codex`.
+- Captures prompts, assistant replies (`codex`), and `PostToolUse` code/tool outputs (`codex-trace`)
+  with strict harness isolation and code-preserving hook recall (`recall_code = 1`).
+- Registers stdio MCP server `xks-memory` via `codex mcp add xks-memory -- ~/.local/bin/xksm mcp --harness codex`.
+- Backfill prior Codex sessions from `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`:
+  `xksm transcripts --harness codex`.
+
+## 8. Cursor (3.30+)
 
 `integrations/cursor/` (`hooks.json`, `scripts/xksm-cursor-hook`, `README.md`) is installed to
 `$PREFIX/share/xks-memory/cursor/` by `tools/install.sh` (unless `--no-cursor`) with the
 installed `xksm` path stamped into both `scripts/xksm-cursor-hook` and `hooks.json`.
 
-Wire automatically from `xksm-tui` Tab `7 Harnesses & Setup`, or merge
-`$PREFIX/share/xks-memory/cursor/hooks.json` into `~/.cursor/hooks.json` for
-`beforeSubmitPrompt`, `postToolUse`, `preCompact`, `stop`, and `sessionEnd` (`cursor`,
-`cursor-trace`). Optionally add `xksm mcp --harness cursor` to `~/.cursor/mcp.json`.
+Wire automatically from `xksm setup cursor` or `xksm-tui` Tab `7 Harnesses & Setup` (non-clobbering
+merge into `~/.cursor/hooks.json` for `beforeSubmitPrompt`, `postToolUse`, `preCompact`, `stop`,
+and `sessionEnd` in `cursor` / `cursor-trace`). Optionally add `xksm mcp --harness cursor` to
+`~/.cursor/mcp.json`.
 
-## 8. Any other harness
+## 9. Any other harness
 
 ```sh
 printf '%s' "$text"   | xksm turn --harness NAME --session ID --role ROLE [--cwd DIR] [--time-us T]
 printf '%s' "$prompt" | xksm context --harness NAME [--session ID] [--turn] [--k N] [--chars N] [--since TS] [--before TS]
 ```
 
-## 9. Management and diagnostics
+## 10. Management and diagnostics
 
 | Command | Effect |
 |---|---|
+| `xksm setup --status` | prints live CLI, hook, MCP, pause, and memory counts across all 5 harnesses (`claude-code`, `agy`, `omp`, `codex`, `cursor`) |
+| `xksm setup --test [HARNESS\|all]` | runs a live non-polluting hook smoke test against an isolated scratch Artichoke store with millisecond timing |
+| `xksm setup [HARNESS\|all]` / `--unwire` | wires or cleanly removes hooks + MCP non-clobberingly (never touches memories) |
 | `xksm doctor` | checks binary, 4-tier F16 SIMD tier, Artichoke store permissions, `config.ini`, integrity, and installed hooks |
 | `xksm explain` | traces candidate scores (`vcos`, `eff_cos`, `bm25`, `rrf`), gate PASS/DROP, per-session cap, MMR, and dynamic `k_dyn` |
 | `xksm sessions [HARNESS]` | lists sessions, newest first |

@@ -437,6 +437,14 @@ typedef struct line {
     char agy_source[24];
     int64_t agy_ts;
     buf agy_content;
+    /* Codex rollout-*.jsonl fields: payload.{session_id,cwd,type,role,name,content,input,output} */
+    char cdx_ptype[32];
+    char cdx_role[24];
+    char cdx_cwd[512];
+    buf cdx_name;
+    buf cdx_text;
+    buf cdx_input;
+    buf cdx_output;
 } line;
 
 static block *blk(line *L, size_t i)
@@ -473,6 +481,31 @@ static int line_cb(void *ctx, const char *path, size_t pl, int kind, const char 
         L->ts = parse_iso(v, vl);
     } else if (pis(path, pl, "sessionId") && kind == XKSM_JSON_STRING) {
         snprintf(L->session, sizeof L->session, "%.*s", (int)(vl < 95 ? vl : 95), v);
+    } else if (pis(path, pl, "payload.session_id") && kind == XKSM_JSON_STRING) {
+        snprintf(L->session, sizeof L->session, "%.*s", (int)(vl < 95 ? vl : 95), v);
+    } else if (pis(path, pl, "payload.cwd") && kind == XKSM_JSON_STRING) {
+        snprintf(L->cdx_cwd, sizeof L->cdx_cwd, "%.*s", (int)(vl < 511 ? vl : 511), v);
+    } else if (pis(path, pl, "payload.type") && kind == XKSM_JSON_STRING) {
+        snprintf(L->cdx_ptype, sizeof L->cdx_ptype, "%.*s", (int)(vl < 31 ? vl : 31), v);
+    } else if (pis(path, pl, "payload.role") && kind == XKSM_JSON_STRING) {
+        snprintf(L->cdx_role, sizeof L->cdx_role, "%.*s", (int)(vl < 23 ? vl : 23), v);
+    } else if (pis(path, pl, "payload.name") && kind == XKSM_JSON_STRING) {
+        return bput(&L->cdx_name, v, vl);
+    } else if ((pis(path, pl, "payload.input") || pis(path, pl, "payload.arguments")) &&
+               kind == XKSM_JSON_STRING) {
+        return bput(&L->cdx_input, v, vl);
+    } else if (pis(path, pl, "payload.output") && kind == XKSM_JSON_STRING) {
+        return bput(&L->cdx_output, v, vl);
+    } else if (pl > 20 && !memcmp(path, "payload.output[", 15) &&
+               !memcmp(path + pl - 5, ".text", 5) && kind == XKSM_JSON_STRING) {
+        if (L->cdx_output.n && !bput(&L->cdx_output, "\n", 1))
+            return 0;
+        return bput(&L->cdx_output, v, vl);
+    } else if (pl > 21 && !memcmp(path, "payload.content[", 16) &&
+               !memcmp(path + pl - 5, ".text", 5) && kind == XKSM_JSON_STRING) {
+        if (L->cdx_text.n && !bput(&L->cdx_text, "\n", 1))
+            return 0;
+        return bput(&L->cdx_text, v, vl);
     } else if (pis(path, pl, "message.content") && kind == XKSM_JSON_STRING) {
         return bput(&L->content, v, vl);
     } else if (pl > 16 && !memcmp(path, "message.content[", 16)) {
@@ -525,6 +558,10 @@ static void line_free(line *L)
     free(L->b);
     free(L->content.p);
     free(L->agy_content.p);
+    free(L->cdx_name.p);
+    free(L->cdx_text.p);
+    free(L->cdx_input.p);
+    free(L->cdx_output.p);
 }
 
 /* Bounded strip of AGY <USER_REQUEST>...</USER_REQUEST> envelope (never reads past s[0..n)). */
@@ -558,7 +595,8 @@ static int plumbing(const char *s, size_t n)
     static const char *const pre[] = {"<system-reminder>", "<command-", "<local-command-",
                                       "Caveat: The messages below", "[Request interrupted",
                                       "The following is a <SYSTEM_MESSAGE>",
-                                      "XKS-Memory (local store"};
+                                      "XKS-Memory (local store", "<environment_context>",
+                                      "<permissions instructions>", "# AGENTS.md instructions"};
     while (n && (*s == ' ' || *s == '\n' || *s == '\t' || *s == '\r'))
         ++s, --n;
     for (size_t i = 0; i < sizeof pre / sizeof *pre; ++i)
@@ -576,6 +614,8 @@ typedef struct ingest_stats {
     size_t last_step_n;
     char last_tool[1024];
     size_t last_tool_n;
+    char cdx_sid[96];
+    char cdx_cwd[512];
 } ingest_stats;
 
 static void capture_tail(char dst[1024], size_t *dn, const char *s, size_t n)
@@ -682,6 +722,47 @@ static void ingest_line(const hctx *h, const char *s, size_t n, const char *fall
                    L.agy_content.n) {
             trace(h, sid, cwd, "tool_result", L.agy_content.p, L.agy_content.n, ts, st);
             capture_tail(st->last_tool, &st->last_tool_n, L.agy_content.p, L.agy_content.n);
+        }
+        line_free(&L);
+        return;
+    }
+    if (!strcmp(L.type, "session_meta")) { /* Codex rollout metadata */
+        if (L.session[0])
+            snprintf(st->cdx_sid, sizeof st->cdx_sid, "%s", L.session);
+        if (L.cdx_cwd[0])
+            snprintf(st->cdx_cwd, sizeof st->cdx_cwd, "%s", L.cdx_cwd);
+        line_free(&L);
+        return;
+    }
+    if (!strcmp(L.type, "compacted") || !strcmp(L.cdx_ptype, "ContextCompaction")) {
+        st->compacted = 1;
+        line_free(&L);
+        return;
+    }
+    if (!strcmp(L.type, "response_item")) { /* Codex rollout response_item */
+        int64_t ts = L.ts ? L.ts : now_us();
+        const char *esid = (sid && *sid) ? sid : st->cdx_sid;
+        const char *ecwd = (cwd && *cwd) ? cwd : (st->cdx_cwd[0] ? st->cdx_cwd : NULL);
+        if (!strcmp(L.cdx_ptype, "message") &&
+            (!strcmp(L.cdx_role, "user") || !strcmp(L.cdx_role, "assistant")) && L.cdx_text.n &&
+            !plumbing(L.cdx_text.p, L.cdx_text.n)) {
+            dialogue(h, esid, ecwd, L.cdx_role, L.cdx_text.p, L.cdx_text.n, ts, st);
+            if (!strcmp(L.cdx_role, "assistant"))
+                capture_tail(st->last_step, &st->last_step_n, L.cdx_text.p, L.cdx_text.n);
+        } else if ((!strcmp(L.cdx_ptype, "custom_tool_call") || !strcmp(L.cdx_ptype, "function_call")) &&
+                   (L.cdx_name.n || L.cdx_input.n)) {
+            buf t = {0};
+            if (bputs(&t, "tool call: ") && bput(&t, bs(&L.cdx_name), L.cdx_name.n) &&
+                bput(&t, "\n", 1) && bput(&t, bs(&L.cdx_input), L.cdx_input.n)) {
+                trace(h, esid, ecwd, "tool_use", t.p, t.n, ts, st);
+                capture_tail(st->last_tool, &st->last_tool_n, t.p, t.n);
+            }
+            free(t.p);
+        } else if ((!strcmp(L.cdx_ptype, "custom_tool_call_output") ||
+                    !strcmp(L.cdx_ptype, "function_call_output")) &&
+                   L.cdx_output.n) {
+            trace(h, esid, ecwd, "tool_result", L.cdx_output.p, L.cdx_output.n, ts, st);
+            capture_tail(st->last_tool, &st->last_tool_n, L.cdx_output.p, L.cdx_output.n);
         }
         line_free(&L);
         return;
@@ -2228,6 +2309,43 @@ static void agy_fallback_sid(const char *path, char *out, size_t cap)
     }
 }
 
+static void walk_codex_rollouts(const hctx *h, const char *dir, ingest_stats *st, size_t *nf,
+                                int depth)
+{
+    if (depth > 5)
+        return;
+    DIR *d = opendir(dir);
+    if (!d)
+        return;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.')
+            continue;
+        char p[4700];
+        int pn = snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+        if (pn < 0 || (size_t)pn >= sizeof p)
+            continue;
+        struct stat sb;
+        if (stat(p, &sb) != 0)
+            continue;
+        if (S_ISDIR(sb.st_mode)) {
+            walk_codex_rollouts(h, p, st, nf, depth + 1);
+        } else if (S_ISREG(sb.st_mode) && ends(e->d_name, ".jsonl")) {
+            st->cdx_sid[0] = 0;
+            st->cdx_cwd[0] = 0;
+            /* fallback session id from rollout filename if session_meta was already consumed */
+            char fsid[128] = {0};
+            const char *base = e->d_name;
+            size_t bl = strlen(base);
+            if (bl > 6)
+                snprintf(fsid, sizeof fsid, "%.*s", (int)(bl - 6 < 120 ? bl - 6 : 120), base);
+            ingest_transcript(h, p, fsid, NULL, 0, st);
+            (*nf)++;
+        }
+    }
+    closedir(d);
+}
+
 int xksm_cli_transcripts(int argc, char **argv)
 {
     const char *har = DEFAULT_HARNESS;
@@ -2274,6 +2392,14 @@ int xksm_cli_transcripts(int argc, char **argv)
         }
         if (d)
             closedir(d);
+    } else if (!strcmp(h.harness, "codex")) {
+        const char *home = getenv("HOME"), *ov = getenv("XKSM_CODEX_SESSIONS");
+        char root[4096];
+        if (ov && *ov)
+            snprintf(root, sizeof root, "%s", ov);
+        else
+            snprintf(root, sizeof root, "%s/.codex/sessions", home ? home : "");
+        walk_codex_rollouts(&h, root, &st, &nf, 0);
     } else {
         const char *home = getenv("HOME");
         char root[4096];
@@ -4033,6 +4159,12 @@ static int resolve_gh_repo_name(const char *repo_arg, char *out, size_t cap)
     if (repo_arg && *repo_arg) {
         snprintf(out, cap, "%s", repo_arg);
     } else {
+        xksm_config cfg;
+        xksm_config_load(&cfg);
+        if (cfg.github_repo[0] && valid_gh_repo(cfg.github_repo)) {
+            snprintf(out, cap, "%s", cfg.github_repo);
+            return 1;
+        }
         buf login = {0};
         int code = 1;
         char *const uargv[] = {"gh", "api", "user", "--jq", ".login", NULL};
@@ -4569,6 +4701,12 @@ static int install_backup_schedule(const char *spec, int do_github, const char *
             char *const d2[] = {"systemctl", "--user", "daemon-reload", NULL};
             (void)run_cmd_status(d2, NULL, 1);
         }
+        {
+            xksm_config cfg;
+            xksm_config_load(&cfg);
+            snprintf(cfg.backup_schedule, sizeof cfg.backup_schedule, "off");
+            (void)xksm_config_save(&cfg);
+        }
         printf("disabled and removed scheduled xksm-backup timer\n");
         return 0;
     }
@@ -4619,6 +4757,7 @@ static int install_backup_schedule(const char *spec, int do_github, const char *
                                                    : spec;
     buf svcb = {0}, tmrb = {0};
     bputs(&svcb, "[Unit]\nDescription=XKS-Memory scheduled backup\n\n[Service]\nType=oneshot\n"
+                 "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin\n"
                  "ExecStart=");
     bputs(&svcb, bs(&cmd));
     bputs(&svcb, "\n");
@@ -4641,6 +4780,14 @@ static int install_backup_schedule(const char *spec, int do_github, const char *
         char *const r1[] = {"systemctl", "--user", "daemon-reload", NULL};
         char *const r2[] = {"systemctl", "--user", "enable", "--now", "xksm-backup.timer", NULL};
         enabled = run_cmd_status(r1, NULL, 1) == 0 && run_cmd_status(r2, NULL, 1) == 0;
+    }
+    {
+        xksm_config cfg;
+        xksm_config_load(&cfg);
+        snprintf(cfg.backup_schedule, sizeof cfg.backup_schedule, "%s", on_cal);
+        if (do_github && gh_repo && *gh_repo)
+            snprintf(cfg.github_repo, sizeof cfg.github_repo, "%s", gh_repo);
+        (void)xksm_config_save(&cfg);
     }
     printf("scheduled backup (%s):\n  service: %s\n  timer:   %s\n  command: %s\n  systemd: %s\n",
            on_cal, svc, tmr, bs(&cmd),
@@ -5852,9 +5999,251 @@ static int merge_omp_mcp_json(const char *dst_path)
     return 0;
 }
 
+static int merge_hooks_json_jq(const char *src_hooks, const char *dst_hooks, const char *marker)
+{
+    struct stat sb;
+    if (stat(dst_hooks, &sb) != 0 || !have_bin("jq"))
+        return copy_file_mode(src_hooks, dst_hooks, 0600);
+    char filter[1024];
+    snprintf(filter, sizeof filter,
+             ".hooks = (.hooks // {}) | "
+             "reduce ($fresh[0].hooks | keys[]) as $ev (.; "
+             ".hooks[$ev] = (((.hooks[$ev] // []) | map(select((.hooks // []) | "
+             "all((.command // \"\") | contains(\"%s\") | not)))) + $fresh[0].hooks[$ev]))",
+             marker);
+    buf out = {0};
+    int code = 1;
+    char *const argv[] = {"jq", "--slurpfile", "fresh", (char *)src_hooks, filter,
+                          (char *)dst_hooks, NULL};
+    int ok = run_cmd_capture(argv, NULL, &out, &code) && code == 0 && out.n > 2 &&
+             write_exact_file(dst_hooks, bs(&out), out.n, 0600);
+    free(out.p);
+    return ok ? 1 : copy_file_mode(src_hooks, dst_hooks, 0600);
+}
+
+static int strip_hooks_json_jq(const char *dst_hooks, const char *marker)
+{
+    struct stat sb;
+    if (stat(dst_hooks, &sb) != 0)
+        return 1;
+    if (!have_bin("jq"))
+        return unlink(dst_hooks) == 0;
+    char filter[512];
+    snprintf(filter, sizeof filter,
+             "if .hooks then .hooks |= with_entries(.value |= map(select((.hooks // []) | "
+             "all((.command // \"\") | contains(\"%s\") | not))) | select(length > 0)) else . end",
+             marker);
+    buf out = {0};
+    int code = 1;
+    char *const argv[] = {"jq", filter, (char *)dst_hooks, NULL};
+    int ok = run_cmd_capture(argv, NULL, &out, &code) && code == 0 && out.n > 1 &&
+             write_exact_file(dst_hooks, bs(&out), out.n, 0600);
+    free(out.p);
+    return ok;
+}
+
+static int wire_one_omp_dir(const char *src_ext, const char *agent_dir)
+{
+    char dst_dir[4200], dst_ext[4300], dst_mcp[4300];
+    snprintf(dst_dir, sizeof dst_dir, "%s/hooks/pre", agent_dir);
+    snprintf(dst_ext, sizeof dst_ext, "%s/xks-memory.ts", dst_dir);
+    snprintf(dst_mcp, sizeof dst_mcp, "%s/mcp.json", agent_dir);
+    if (!xksm__mkdir_p(dst_dir))
+        return 0;
+    unlink(dst_ext);
+    if (symlink(src_ext, dst_ext) != 0 && !copy_file_mode(src_ext, dst_ext, 0600))
+        return 0;
+    return merge_omp_mcp_json(dst_mcp);
+}
+
+static int file_contains(const char *path, const char *needle)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return 0;
+    buf b = {0};
+    int ok = read_all(f, &b);
+    fclose(f);
+    int hit = ok && b.p && needle && find_sub(b.p, b.n, needle, strlen(needle)) != NULL;
+    free(b.p);
+    return hit;
+}
+
+static int setup_status_table(const char *home)
+{
+    xksm *x = NULL;
+    char sp[4096];
+    struct stat sb;
+    if (xksm_cli_default_store(sp, sizeof sp, 0) && stat(sp, &sb) == 0 && S_ISDIR(sb.st_mode))
+        (void)xksm_open(sp, &x);
+    char p[4200];
+    printf("%-12s %-5s %-8s %-6s %-7s %s\n", "HARNESS", "CLI", "HOOKS", "MCP", "PAUSED", "MEMORIES");
+    static const char *const hs[] = {"claude-code", "agy", "omp", "codex", "cursor"};
+    for (size_t i = 0; i < sizeof hs / sizeof *hs; ++i) {
+        const char *h = hs[i];
+        int cli = 0, hooks = 0, mcp = 0;
+        if (!strcmp(h, "claude-code")) {
+            cli = have_bin("claude");
+            snprintf(p, sizeof p, "%s/.claude/plugins/installed_plugins.json", home);
+            hooks = file_contains(p, "xks-memory@xks-memory");
+            mcp = hooks;
+        } else if (!strcmp(h, "agy")) {
+            cli = have_bin("agy");
+            snprintf(p, sizeof p, "%s/.gemini/config/plugins/xks-memory/hooks.json", home);
+            hooks = stat(p, &sb) == 0;
+            snprintf(p, sizeof p, "%s/.gemini/config/plugins/xks-memory/mcp_config.json", home);
+            mcp = stat(p, &sb) == 0;
+        } else if (!strcmp(h, "omp")) {
+            cli = have_bin("omp");
+            snprintf(p, sizeof p, "%s/.omp/agent/hooks/pre/xks-memory.ts", home);
+            hooks = stat(p, &sb) == 0;
+            snprintf(p, sizeof p, "%s/.omp/agent/mcp.json", home);
+            mcp = file_contains(p, "xks-memory");
+        } else if (!strcmp(h, "codex")) {
+            cli = have_bin("codex");
+            snprintf(p, sizeof p, "%s/.codex/hooks.json", home);
+            hooks = file_contains(p, "xksm-codex-hook");
+            snprintf(p, sizeof p, "%s/.codex/config.toml", home);
+            mcp = file_contains(p, "xks-memory");
+        } else if (!strcmp(h, "cursor")) {
+            cli = have_bin("cursor");
+            snprintf(p, sizeof p, "%s/.cursor/hooks.json", home);
+            hooks = file_contains(p, "xksm-cursor-hook");
+            mcp = 0;
+        }
+        int is_p = 0;
+        int64_t mems = 0;
+        if (x) {
+            char pk[96], pv[16] = {0};
+            size_t pl = 0;
+            snprintf(pk, sizeof pk, "pause:%s", h);
+            is_p = xksm_kv_get(x, pk, pv, sizeof pv - 1, &pl) == XKSM_OK && pl > 0 && pv[0] == '1';
+            int64_t d = xksm_memory_count(x, h);
+            char tns[80];
+            snprintf(tns, sizeof tns, "%s-trace", h);
+            int64_t t = xksm_memory_count(x, tns);
+            mems = (d > 0 ? d : 0) + (t > 0 ? t : 0);
+        }
+        printf("%-12s %-5s %-8s %-6s %-7s %lld\n", h, cli ? "yes" : "no",
+               hooks ? "wired" : "off", mcp ? "wired" : "off", is_p ? "yes" : "no",
+               (long long)mems);
+    }
+    if (x)
+        xksm_close(x);
+    return 0;
+}
+
+static int run_hook_smoke_one(const char *home, const char *share, const char *scratch,
+                              const char *harness)
+{
+    struct stat sb;
+    char hook[4300];
+    if (!strcmp(harness, "claude-code"))
+        snprintf(hook, sizeof hook, "%s/claude-code/plugin/scripts/xksm-hook", share);
+    else if (!strcmp(harness, "agy"))
+        snprintf(hook, sizeof hook, "%s/.gemini/config/plugins/xks-memory/scripts/xksm-agy-hook",
+                 home);
+    else if (!strcmp(harness, "omp"))
+        snprintf(hook, sizeof hook, "%s/.omp/agent/hooks/pre/xks-memory.ts", home);
+    else if (!strcmp(harness, "codex"))
+        snprintf(hook, sizeof hook, "%s/codex/scripts/xksm-codex-hook", share);
+    else if (!strcmp(harness, "cursor"))
+        snprintf(hook, sizeof hook, "%s/cursor/scripts/xksm-cursor-hook", share);
+    else
+        return 1;
+
+    if (stat(hook, &sb) != 0) {
+        printf("[SKIP] %-12s hook script not installed (%s)\n", harness, hook);
+        return 0;
+    }
+
+    char xbin[4096] = {0};
+    ssize_t el = readlink("/proc/self/exe", xbin, sizeof xbin - 1);
+    if (el > 0)
+        xbin[el] = 0;
+    else
+        snprintf(xbin, sizeof xbin, "%s/.local/bin/xksm", home);
+
+    char cmd[8192];
+    double t0 = xksm__now_s();
+    if (!strcmp(harness, "omp")) {
+        if (!have_bin("node")) {
+            printf("[SKIP] %-12s node not found for TypeScript hook verification\n", harness);
+            return 0;
+        }
+        snprintf(cmd, sizeof cmd,
+                 "XKSM_BIN='%s' XKSM_STORE='%s/s.art' XKSM_HOME='%s/h' "
+                 "sh -c 'printf \"omp smoke probe omicron-77\" | \"$XKSM_BIN\" turn --harness omp "
+                 "--session s1 --role assistant >/dev/null && "
+                 "node --experimental-strip-types -e \""
+                 "import m from \\\"%s\\\"; const h={}; m({on:(e,f)=>{h[e]=f;}}); "
+                 "const r=h.before_agent_start({prompt:\\\"omicron-77\\\"},"
+                 "{cwd:\\\"/tmp\\\",sessionManager:{getSessionId:()=>\\\"s2\\\"}}); "
+                 "process.exit(r&&r.message&&r.message.content&&r.message.content.includes(\\\"omicron-77\\\")?0:1);\"'",
+                 xbin, scratch, scratch, hook);
+    } else if (!strcmp(harness, "agy")) {
+        snprintf(cmd, sizeof cmd,
+                 "XKSM_BIN='%s' XKSM_STORE='%s/s.art' XKSM_HOME='%s/h' "
+                 "sh -c 'printf \"agy smoke probe omicron-77\" | \"$XKSM_BIN\" turn --harness agy "
+                 "--session s1 --role assistant >/dev/null && "
+                 "printf \"{\\\"hookEventName\\\":\\\"PreInvocation\\\",\\\"conversationId\\\":\\\"s2\\\","
+                 "\\\"cwd\\\":\\\"/tmp\\\",\\\"lastUserInput\\\":\\\"omicron-77\\\"}\" | \"%s\" | "
+                 "grep -q omicron-77'",
+                 xbin, scratch, scratch, hook);
+    } else if (!strcmp(harness, "cursor")) {
+        snprintf(cmd, sizeof cmd,
+                 "XKSM_BIN='%s' XKSM_STORE='%s/s.art' XKSM_HOME='%s/h' "
+                 "sh -c 'out=$(printf \"{\\\"cursor_version\\\":\\\"3.30.0\\\","
+                 "\\\"hook_event_name\\\":\\\"beforeSubmitPrompt\\\",\\\"session_id\\\":\\\"s1\\\","
+                 "\\\"cwd\\\":\\\"/tmp\\\",\\\"prompt\\\":\\\"cursor smoke probe omicron-77\\\"}\" | \"%s\"); "
+                 "[ -z \"$out\" ] && \"$XKSM_BIN\" export --format jsonl | grep -q omicron-77'",
+                 xbin, scratch, scratch, hook);
+    } else {
+        snprintf(cmd, sizeof cmd,
+                 "XKSM_BIN='%s' XKSM_STORE='%s/s.art' XKSM_HOME='%s/h' "
+                 "sh -c 'printf \"hook smoke probe omicron-77\" | \"$XKSM_BIN\" turn --harness %s "
+                 "--session s1 --role assistant >/dev/null && "
+                 "printf \"{\\\"hook_event_name\\\":\\\"UserPromptSubmit\\\",\\\"session_id\\\":\\\"s2\\\","
+                 "\\\"cwd\\\":\\\"/tmp\\\",\\\"prompt\\\":\\\"omicron-77\\\"}\" | \"%s\" | "
+                 "grep -q omicron-77'",
+                 xbin, scratch, scratch, harness, hook);
+    }
+    char *const shv[] = {"sh", "-c", cmd, NULL};
+    int rc = run_cmd_status(shv, NULL, 1);
+    double ms = (xksm__now_s() - t0) * 1000.0;
+    if (rc == 0) {
+        printf("[PASS] %-12s live hook recall verified (%.1f ms)\n", harness, ms);
+        return 0;
+    }
+    printf("[FAIL] %-12s live hook smoke test failed (rc=%d, %.1f ms, script=%s)\n", harness, rc, ms,
+           hook);
+    return 1;
+}
+
 int xksm_cli_setup(int argc, char **argv)
 {
-    const char *target = argc >= 1 ? argv[0] : "all";
+    const char *home = getenv("HOME");
+    if (!home || !*home) {
+        fprintf(stderr, "xksm setup: HOME is not set\n");
+        return 1;
+    }
+
+    int mode_status = 0, mode_test = 0, mode_unwire = 0;
+    const char *target = "all";
+    for (int i = 0; i < argc; ++i) {
+        if (!strcmp(argv[i], "--status"))
+            mode_status = 1;
+        else if (!strcmp(argv[i], "--test"))
+            mode_test = 1;
+        else if (!strcmp(argv[i], "--unwire") || !strcmp(argv[i], "--uninstall"))
+            mode_unwire = 1;
+        else
+            target = argv[i];
+    }
+
+    if (mode_status)
+        return setup_status_table(home);
+
     int do_claude = !strcmp(target, "all") || !strcmp(target, "claude") ||
                     !strcmp(target, "claude-code");
     int do_agy = !strcmp(target, "all") || !strcmp(target, "agy");
@@ -5862,19 +6251,88 @@ int xksm_cli_setup(int argc, char **argv)
     int do_codex = !strcmp(target, "all") || !strcmp(target, "codex");
     int do_cursor = !strcmp(target, "all") || !strcmp(target, "cursor");
     if (!do_claude && !do_agy && !do_omp && !do_codex && !do_cursor) {
-        fprintf(stderr, "usage: xksm setup [claude|agy|omp|codex|cursor|all]\n");
+        fprintf(stderr,
+                "usage: xksm setup [--status | --test | --unwire] [claude|agy|omp|codex|cursor|all]\n");
         return 2;
     }
 
-    const char *home = getenv("HOME");
-    if (!home || !*home) {
-        fprintf(stderr, "xksm setup: HOME is not set\n");
-        return 1;
-    }
     char share[4096];
-    if (!find_share_dir(share, sizeof share)) {
+    if (!mode_unwire && !find_share_dir(share, sizeof share)) {
         fprintf(stderr, "xksm setup: cannot find share/xks-memory (set XKSM_SHARE)\n");
         return 1;
+    }
+
+    if (mode_test) {
+        char scratch[] = "/tmp/xksm-hooktest-XXXXXX";
+        if (!mkdtemp(scratch)) {
+            fprintf(stderr, "xksm setup --test: mkdtemp failed\n");
+            return 1;
+        }
+        (void)chmod(scratch, 0700);
+        int fail = 0;
+        if (do_claude)
+            fail |= run_hook_smoke_one(home, share, scratch, "claude-code");
+        if (do_agy)
+            fail |= run_hook_smoke_one(home, share, scratch, "agy");
+        if (do_omp)
+            fail |= run_hook_smoke_one(home, share, scratch, "omp");
+        if (do_codex)
+            fail |= run_hook_smoke_one(home, share, scratch, "codex");
+        if (do_cursor)
+            fail |= run_hook_smoke_one(home, share, scratch, "cursor");
+        rm_tree_rf(scratch);
+        return fail ? 1 : 0;
+    }
+
+    if (mode_unwire) {
+        if (do_claude && have_bin("claude")) {
+            char *const u1[] = {"claude", "plugin", "uninstall", "xks-memory@xks-memory", NULL};
+            (void)run_cmd_status(u1, NULL, 1);
+            printf("unwire claude: uninstalled xks-memory@xks-memory\n");
+        }
+        if (do_agy) {
+            char dst[4200];
+            snprintf(dst, sizeof dst, "%s/.gemini/config/plugins/xks-memory", home);
+            rm_tree_rf(dst);
+            printf("unwire agy: removed %s\n", dst);
+        }
+        if (do_omp) {
+            char p[4600];
+            snprintf(p, sizeof p, "%s/.omp/agent/hooks/pre/xks-memory.ts", home);
+            unlink(p);
+            char pdir[4200];
+            snprintf(pdir, sizeof pdir, "%s/.omp/profiles", home);
+            DIR *d = opendir(pdir);
+            struct dirent *e;
+            while (d && (e = readdir(d)) != NULL) {
+                if (e->d_name[0] == '.')
+                    continue;
+                int pn = snprintf(p, sizeof p, "%s/%s/agent/hooks/pre/xks-memory.ts", pdir,
+                                  e->d_name);
+                if (pn > 0 && (size_t)pn < sizeof p)
+                    unlink(p);
+            }
+            if (d)
+                closedir(d);
+            printf("unwire omp: removed xks-memory.ts hooks (memories preserved)\n");
+        }
+        if (do_codex) {
+            char dst_hooks[4300];
+            snprintf(dst_hooks, sizeof dst_hooks, "%s/.codex/hooks.json", home);
+            (void)strip_hooks_json_jq(dst_hooks, "xksm-codex-hook");
+            if (have_bin("codex")) {
+                char *const rm_a[] = {"codex", "mcp", "remove", "xks-memory", NULL};
+                (void)run_cmd_status(rm_a, NULL, 1);
+            }
+            printf("unwire codex: removed xks-memory hooks and MCP\n");
+        }
+        if (do_cursor) {
+            char dst_hooks[4300];
+            snprintf(dst_hooks, sizeof dst_hooks, "%s/.cursor/hooks.json", home);
+            (void)strip_hooks_json_jq(dst_hooks, "xksm-cursor-hook");
+            printf("unwire cursor: removed xks-memory hooks\n");
+        }
+        return 0;
     }
 
     int rc = 0;
@@ -5885,13 +6343,13 @@ int xksm_cli_setup(int argc, char **argv)
         if (stat(src, &sb) == 0 && have_bin("claude")) {
             char *const a1[] = {"claude", "plugin", "marketplace", "add", src, NULL};
             char *const a2[] = {"claude", "plugin", "marketplace", "update", "xks-memory", NULL};
-            char *const a3[] = {"claude", "plugin", "install", "xks-memory@xks-memory", NULL};
-            char *const a4[] = {"claude", "plugin", "update", "xks-memory@xks-memory", NULL};
+            char *const a3[] = {"claude", "plugin", "uninstall", "xks-memory@xks-memory", NULL};
+            char *const a4[] = {"claude", "plugin", "install", "xks-memory@xks-memory", NULL};
             (void)run_cmd_status(a1, NULL, 1);
             (void)run_cmd_status(a2, NULL, 1);
             (void)run_cmd_status(a3, NULL, 1);
             (void)run_cmd_status(a4, NULL, 1);
-            printf("setup claude: registered and updated from %s\n", src);
+            printf("setup claude: registered and refreshed from %s\n", src);
         } else {
             printf("setup claude: skipped (claude CLI or %s not present)\n", src);
         }
@@ -5917,18 +6375,32 @@ int xksm_cli_setup(int argc, char **argv)
         }
     }
     if (do_omp) {
-        char src_ext[4200], dst_dir[4200], dst_ext[4300], dst_mcp[4300];
+        char src_ext[4200], agent_dir[4600], pdir[4200];
         snprintf(src_ext, sizeof src_ext, "%s/omp/xks-memory.ts", share);
-        snprintf(dst_dir, sizeof dst_dir, "%s/.omp/agent/hooks/pre", home);
-        snprintf(dst_ext, sizeof dst_ext, "%s/xks-memory.ts", dst_dir);
-        snprintf(dst_mcp, sizeof dst_mcp, "%s/.omp/agent/mcp.json", home);
         if (stat(src_ext, &sb) == 0) {
-            if (!xksm__mkdir_p(dst_dir) || !copy_file_mode(src_ext, dst_ext, 0600) ||
-                !merge_omp_mcp_json(dst_mcp)) {
-                fprintf(stderr, "setup omp: failed to install hook or merge mcp.json\n");
+            snprintf(agent_dir, sizeof agent_dir, "%s/.omp/agent", home);
+            int ok = wire_one_omp_dir(src_ext, agent_dir);
+            size_t nprof = 1;
+            snprintf(pdir, sizeof pdir, "%s/.omp/profiles", home);
+            DIR *d = opendir(pdir);
+            struct dirent *e;
+            while (d && (e = readdir(d)) != NULL) {
+                if (e->d_name[0] == '.')
+                    continue;
+                int an = snprintf(agent_dir, sizeof agent_dir, "%s/%s/agent", pdir, e->d_name);
+                if (an > 0 && (size_t)an < sizeof agent_dir && stat(agent_dir, &sb) == 0 &&
+                    S_ISDIR(sb.st_mode)) {
+                    ok = wire_one_omp_dir(src_ext, agent_dir) && ok;
+                    ++nprof;
+                }
+            }
+            if (d)
+                closedir(d);
+            if (!ok) {
+                fprintf(stderr, "setup omp: failed to wire one or more omp profile dirs\n");
                 rc = 1;
             } else {
-                printf("setup omp: installed %s and merged %s\n", dst_ext, dst_mcp);
+                printf("setup omp: wired %zu omp profile dir(s) (hooks/pre + mcp.json)\n", nprof);
             }
         } else {
             printf("setup omp: skipped (%s not found)\n", src_ext);
@@ -5940,7 +6412,8 @@ int xksm_cli_setup(int argc, char **argv)
         snprintf(dst_dir, sizeof dst_dir, "%s/.codex", home);
         snprintf(dst_hooks, sizeof dst_hooks, "%s/hooks.json", dst_dir);
         if (stat(src_hooks, &sb) == 0) {
-            if (!xksm__mkdir_p(dst_dir) || !copy_file_mode(src_hooks, dst_hooks, 0600)) {
+            if (!xksm__mkdir_p(dst_dir) ||
+                !merge_hooks_json_jq(src_hooks, dst_hooks, "xksm-codex-hook")) {
                 fprintf(stderr, "setup codex: failed to install %s\n", dst_hooks);
                 rc = 1;
             } else {
@@ -5954,7 +6427,8 @@ int xksm_cli_setup(int argc, char **argv)
                     (void)run_cmd_status(rm_a, NULL, 1);
                     (void)run_cmd_status(add_a, NULL, 1);
                 }
-                printf("setup codex: installed %s and registered MCP\n", dst_hooks);
+                printf("setup codex: merged %s and registered MCP (approve hook trust once on next Codex start)\n",
+                       dst_hooks);
             }
         } else {
             printf("setup codex: skipped (%s not found)\n", src_hooks);
@@ -5967,11 +6441,12 @@ int xksm_cli_setup(int argc, char **argv)
         snprintf(dst_dir, sizeof dst_dir, "%s/.cursor", home);
         snprintf(dst_hooks, sizeof dst_hooks, "%s/hooks.json", dst_dir);
         if (stat(src_hooks, &sb) == 0) {
-            if (!xksm__mkdir_p(dst_dir) || !copy_file_mode(src_hooks, dst_hooks, 0600)) {
+            if (!xksm__mkdir_p(dst_dir) ||
+                !merge_hooks_json_jq(src_hooks, dst_hooks, "xksm-cursor-hook")) {
                 fprintf(stderr, "setup cursor: failed to install %s\n", dst_hooks);
                 rc = 1;
             } else {
-                printf("setup cursor: installed %s\n", dst_hooks);
+                printf("setup cursor: merged %s\n", dst_hooks);
             }
         } else {
             printf("setup cursor: skipped (%s not found)\n", src_hooks);

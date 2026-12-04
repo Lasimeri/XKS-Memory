@@ -251,6 +251,22 @@ check "codex trace stored from PostToolUse" 1 "$(count_ns codex-trace)"
 cdx_rec=$(printf '{"hook_event_name":"UserPromptSubmit","session_id":"cdx-s2","cwd":"/tmp/cdx","prompt":"how does hyperion_f16_tile work"}' | "$X" hook --harness codex)
 check "codex UserPromptSubmit recalls prior session" 1 "$(printf '%s' "$cdx_rec" | grep -c '"hookEventName":"UserPromptSubmit".*hyperion_f16_tile')"
 check "claude-code context isolated from codex" 0 "$(printf 'hyperion_f16_tile' | "$X" context --harness claude-code | grep -c 'hyperion_f16_tile')"
+# Codex rollout transcript backfill (xksm transcripts --harness codex)
+CDX_SESS="$D/codex_sessions/2026/12/04"
+mkdir -p "$CDX_SESS"
+cat > "$CDX_SESS/rollout-test-codex-99.jsonl" <<'EOCX'
+{"timestamp":"2026-12-04T10:00:00.000Z","type":"session_meta","payload":{"session_id":"cdx-roll-99","cwd":"/tmp/cdxproj"}}
+{"timestamp":"2026-12-04T10:00:01.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>skip plumbing</environment_context>"}]}}
+{"timestamp":"2026-12-04T10:00:02.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Codex rollout user question obsidian-404"}]}}
+{"timestamp":"2026-12-04T10:00:03.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Codex rollout answer obsidian-404 confirmed"}]}}
+{"timestamp":"2026-12-04T10:00:04.000Z","type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"cat obsidian.c"}}
+{"timestamp":"2026-12-04T10:00:05.000Z","type":"response_item","payload":{"type":"custom_tool_call_output","output":[{"type":"input_text","text":"static int obsidian_404(void) { return 1; }"}]}}
+EOCX
+XKSM_CODEX_SESSIONS="$D/codex_sessions" "$X" transcripts --harness codex > /dev/null
+check "codex rollout backfill exit 0" 0 $?
+check "codex rollout user+assistant stored" 2 "$(count_ns_text codex 'obsidian-404')"
+check "codex rollout plumbing skipped" 0 "$(count_text 'skip plumbing')"
+check "codex rollout tool call+output stored in codex-trace" 2 "$(count_ns_text codex-trace 'obsidian')"
 
 # MCP edge cases: empty-string id "" and stats tool
 mcp2=$(printf '%s\n' \

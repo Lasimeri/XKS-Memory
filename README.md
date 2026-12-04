@@ -81,7 +81,8 @@ tools/install.sh --uninstall
 |---|---|---|---|
 | **Claude Code** | Plugin (`hooks.json`: `UserPromptSubmit`, `PostToolUse`, sync `PreCompact`, async `Stop`, `SessionEnd` + MCP server) | Auto-registered (`--no-claude` to skip) | `claude-code`, `claude-code-trace` |
 | **Antigravity CLI (`agy`)** | Native plugin (`integrations/agy/`: `PreInvocation`, `PostToolUse`, `Stop`, `xksm-agy-mcp`, `SKILL.md`) | Atomic staged install + `--strict` validate (`--no-agy` to skip) | `agy`, `agy-trace` |
-| **omp** | Extension (`xks-memory.ts`: `before_agent_start`, `tool_result`, `session_compact`, `context`, `message_end`, `agent_end` + MCP) | Auto-linked + non-clobbering `mcp.json` merge (`--no-omp` to skip) | `omp`, `omp-trace` |
+| **omp** | Extension (`xks-memory.ts`: `before_agent_start`, `tool_result`, `session_compact`, `context`, `message_end`, `agent_end` + MCP) | Auto-linked across all profiles + non-clobbering `mcp.json` merge (`--no-omp` to skip) | `omp`, `omp-trace` |
+| **Codex CLI** | Native hooks (`~/.codex/hooks.json`: `UserPromptSubmit`, `PostToolUse`, `PreCompact`, `Stop`, `SessionEnd` + `codex mcp` + `xksm transcripts --harness codex`) | Non-clobbering `~/.codex/hooks.json` merge + `codex mcp add` (`--no-codex` to skip) | `codex`, `codex-trace` |
 | **Cursor (3.30+)** | Hooks (`integrations/cursor/hooks.json` + `xksm-cursor-hook`: `beforeSubmitPrompt`, `postToolUse`, `preCompact`, `stop`, `sessionEnd`) | Installed to `$PREFIX/share/xks-memory/cursor/` (`--no-cursor` to skip) | `cursor`, `cursor-trace` |
 | **Any other harness** | Generic CLI (`xksm turn`, `xksm context --turn`, `xksm mcp --harness NAME`) | Always available via `xksm` | `NAME`, `NAME-trace` |
 

@@ -426,7 +426,15 @@ pub fn probe_harnesses(st: &Store) -> Vec<HarnessProbe> {
     let omp_wired = Path::new(&omp_ext).is_file() || Path::new(&omp_pre).is_file();
     let omp_mcp = file_contains(&omp_mcp_file, "xks-memory");
 
-    // 4. Cursor
+    // 4. Codex CLI
+    let cdx_dir = format!("{h}/.codex");
+    let cdx_hooks = format!("{h}/.codex/hooks.json");
+    let cdx_cfg = format!("{h}/.codex/config.toml");
+    let cdx_det = have_bin_on_path("codex") || Path::new(&cdx_dir).is_dir();
+    let cdx_wired = file_contains(&cdx_hooks, "xksm-codex-hook");
+    let cdx_mcp = file_contains(&cdx_cfg, "xks-memory");
+
+    // 5. Cursor
     let cur_dir = format!("{h}/.cursor");
     let cur_hooks = format!("{h}/.cursor/hooks.json");
     let cur_mcp_file = format!("{h}/.cursor/mcp.json");
@@ -434,7 +442,7 @@ pub fn probe_harnesses(st: &Store) -> Vec<HarnessProbe> {
     let cur_wired = Path::new(&cur_hooks).is_file();
     let cur_mcp = file_contains(&cur_mcp_file, "xks-memory");
 
-    let specs: [(&'static str, &'static str, bool, bool, bool, String); 4] = [
+    let specs: [(&'static str, &'static str, bool, bool, bool, String); 5] = [
         (
             "claude-code",
             "claude",
@@ -457,13 +465,21 @@ pub fn probe_harnesses(st: &Store) -> Vec<HarnessProbe> {
             omp_det,
             omp_wired,
             omp_mcp,
-            if Path::new(&omp_ext).is_file() {
-                omp_ext
-            } else if Path::new(&omp_pre).is_file() {
+            if Path::new(&omp_pre).is_file() {
                 omp_pre
+            } else if Path::new(&omp_ext).is_file() {
+                omp_ext
             } else {
-                "~/.omp/agent/extensions/xks-memory.ts".into()
+                "~/.omp/agent/hooks/pre/xks-memory.ts".into()
             },
+        ),
+        (
+            "codex",
+            "codex",
+            cdx_det,
+            cdx_wired,
+            cdx_mcp,
+            if cdx_wired { cdx_hooks } else { "~/.codex/hooks.json".into() },
         ),
         (
             "cursor",
@@ -1126,6 +1142,14 @@ impl Store {
 
     pub fn cli_setup(store_path: &str, target: &str) -> Result<String, String> {
         Self::run_xksm_for_store(store_path, &["setup", target])
+    }
+
+    pub fn cli_setup_test(store_path: &str, target: &str) -> Result<String, String> {
+        Self::run_xksm_for_store(store_path, &["setup", "--test", target])
+    }
+
+    pub fn cli_setup_unwire(store_path: &str, target: &str) -> Result<String, String> {
+        Self::run_xksm_for_store(store_path, &["setup", "--unwire", target])
     }
 
     pub fn cli_pause(store_path: &str, harness: &str, on: bool) -> Result<String, String> {
