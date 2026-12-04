@@ -100,13 +100,17 @@ Link the extension into a profile's hook directory:
 
 | Event | Action |
 |---|---|
-| `before_agent_start` | `xksm context --harness omp` for the prompt, returned as a persisted message (customType `xks-memory`); then the prompt is stored |
-| `message_end` | assistant text, thinking and tool calls of each assistant message, and each tool result, stored with the message's own timestamp |
+| `before_agent_start` | Runs `xksm hook --harness omp` (`UserPromptSubmit`): anchors the prompt, recalls prior `omp` turns through the pre-calculated vocab vectors + static port, records injected IDs in session cooldown, stores the prompt, and returns a persisted message (`customType: "xks-memory"`). |
+| `tool_result` (every tool turn) | Runs `xksm hook --harness omp` (`PostToolUse`): builds a live turn query from the anchored prompt + tool name + bounded args & output, skips cooldown IDs, gates by `XKSM_TURN_MIN_COS`, and returns `{ additionalContext }` appended at the turn tail (KV-cache prefix safe). |
+| `session_compact` | Runs `xksm hook --harness omp` (`PreCompact`): clears session cooldown in `kv` and arms a one-shot post-compaction restore. |
+| `context` | No-op on normal turns (zero copy); fires once immediately after `session_compact` if an LLM call runs before a new prompt or tool result, appending restored prior `omp` turns at the tail. |
+| `message_end` | Asynchronously stores assistant text, thinking, tool calls, and tool results with each message's own timestamp. |
+| `agent_end` | Asynchronously runs `xksm hook --harness omp` (`Stop`) for vocab-table rebuild checks off the interactive path. |
 
 The binary is found through `$XKSM_BIN`, `~/.local/bin/xksm` or `PATH`;
 `XKSM_OMP_DISABLE=1` turns the extension off.
 
-## 5. Any other harness
+## 6. Any other harness
 
 ```
 printf '%s' "$text"   | xksm turn --harness NAME --session ID --role ROLE [--cwd DIR] [--time-us T]
@@ -118,7 +122,7 @@ the store has grown 25 % since the last build. `context` prints the recalled tur
 when there are none); a session given with `--session` is excluded, because its turns are
 already in the conversation.
 
-## 6. Management
+## 7. Management
 
 | Command | Effect |
 |---|---|
@@ -127,7 +131,7 @@ already in the conversation.
 | `xksm pause HARNESS on|off` | stops or resumes logging (the hook still answers and stores nothing); `XKSM_PAUSE=1` pauses every harness for one process |
 | `xksm-tui` | interactive view of all of the above (see the README) |
 
-## 7. Embedding upkeep
+## 8. Embedding upkeep
 
 - New memories are embedded with the current word-vector table at once (fold-in). Only
   memories above a watermark are examined, so the cost does not grow with the store.
@@ -137,7 +141,7 @@ already in the conversation.
 - Words that are new since the last build carry no vector signal until the next build; BM25
   finds them at once.
 
-## 8. Measured cost
+## 9. Measured cost
 
 On a 150,951-memory store (Ryzen 7 5800X), UserPromptSubmit with recall, store and embed
 takes 0.17 to 0.18 s (3 runs). Its phases:
@@ -149,7 +153,7 @@ takes 0.17 to 0.18 s (3 runs). Its phases:
 
 Stop takes 0.13 s. `XKSM_PROFILE=1` prints the phase times of a hook call on stderr.
 
-## 9. Threads
+## 10. Threads
 
 Two pools per process, 4 workers each: recall (vector scans, port expansion) and embedding
 (table build). BM25 runs in its own thread on a read-only second connection while the vector

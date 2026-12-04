@@ -1,20 +1,37 @@
 /**
- * XKS-Memory for omp: every turn of every omp session is stored in the local XKS-Memory store
- * (harness "omp", separate from Claude Code and every other harness) with its exact time, and
- * each prompt receives the related earlier omp turns as context. The same engine and store as
- * the Claude Code plugin; nothing leaves the machine.
+ * XKS-Memory for omp (including omp-gpu): every turn of every omp session is stored in the local
+ * XKS-Memory store (harness "omp", separate from Claude Code, AGY, Cursor, and every other harness)
+ * with its exact time, and pre-calculated vocab-vector recall injects context-relevant earlier omp
+ * turns on every agentic turn (prompt start, every tool completion, and post-compaction recovery)
+ * with session cooldown deduplication and automatic compaction reset. Nothing leaves the machine.
  *
  * Install: copy (or link) this file to ~/.omp/agent/hooks/pre/xks-memory.ts (default profile)
- * or ~/.omp/profiles/<name>/agent/hooks/pre/ (named profile). Needs the xksm binary: $XKSM_BIN,
- * ~/.local/bin/xksm, or xksm on PATH.
+ * or ~/.omp/profiles/<name>/agent/hooks/pre/ (named profile, e.g. gpu for omp-gpu).
+ * Needs the xksm binary: $XKSM_BIN, ~/.local/bin/xksm, or xksm on PATH.
  *
  * Events (omp extension API):
- *   before_agent_start  recall for the prompt (xksm context), returned as a persisted message;
- *                       then the prompt is stored (xksm turn --role user)
- *   message_end         assistant text, thinking, tool calls; tool results; each stored with
- *                       the message's own timestamp
- * Environment: XKSM_OMP_DISABLE=1 turns it off; XKSM_STORE, XKSM_RECALL_K, XKSM_CONTEXT_CHARS
- * as for the CLI.
+ *   before_agent_start  runs `xksm hook --harness omp` (UserPromptSubmit): anchors the prompt,
+ *                       recalls prior omp turns via pre-calculated semantic_vocab + port, records
+ *                       injected IDs into session kv cooldown, stores the prompt, and returns a
+ *                       persisted non-displayed message.
+ *   tool_result         runs `xksm hook --harness omp` (PostToolUse) on every tool completion:
+ *                       builds a live turn query (anchored prompt + tool name + bounded args &
+ *                       result), surfaces fresh prior omp turns outside cooldown above the
+ *                       relevance gate, and returns `{ additionalContext }` (appended at turn
+ *                       tail so KV-cache prefixes stay intact).
+ *   session_compact     runs `xksm hook --harness omp` (PreCompact): clears session cooldown in
+ *                       kv and arms a one-shot post-compaction context restore.
+ *   context             no-op on normal turns (zero copy, zero KV-cache perturbation); fires once
+ *                       after `session_compact` if an LLM call runs before a new prompt or tool
+ *                       result, appending restored prior omp turns at the message tail.
+ *   message_end         asynchronously stores assistant text, thinking, tool calls, and tool
+ *                       results with each message's exact timestamp.
+ *   agent_end           asynchronously runs `xksm hook --harness omp` (Stop) so vocab-table
+ *                       rebuilds happen off the interactive critical path.
+ *
+ * Environment: XKSM_OMP_DISABLE=1 disables this extension; XKSM_BIN, XKSM_HOME, XKSM_STORE,
+ * XKSM_RECALL_K, XKSM_CONTEXT_CHARS, XKSM_TURN_RECALL_K, XKSM_TURN_CHARS, XKSM_TURN_MIN_COS,
+ * XKSM_INJECT_COOLDOWN as for the CLI.
  */
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -22,6 +39,8 @@ import { homedir } from "node:os";
 import { basename } from "node:path";
 
 const HARNESS = "omp";
+const HOOK_TIMEOUT_MS = 20000;
+const TOOL_SIGNAL_LIMIT = 1500;
 
 function xksmBinary(): string | null {
   const candidates = [process.env.XKSM_BIN, `${homedir()}/.local/bin/xksm`];
@@ -60,6 +79,35 @@ function store(role: string, session: string, cwd: string | undefined, text: str
   child.stdin.end(text);
 }
 
+/** invoke `xksm hook --harness omp` synchronously and extract hookSpecificOutput.additionalContext */
+function callHookSync(payload: Record<string, unknown>): string {
+  if (!BIN) return "";
+  const r = spawnSync(BIN, ["hook", "--harness", HARNESS], {
+    input: JSON.stringify(payload),
+    encoding: "utf8",
+    timeout: HOOK_TIMEOUT_MS,
+  });
+  if (r.status !== 0 || !r.stdout) return "";
+  const raw = r.stdout.trim();
+  if (!raw) return "";
+  try {
+    const parsed = JSON.parse(raw);
+    const ctx = parsed?.hookSpecificOutput?.additionalContext;
+    return typeof ctx === "string" ? ctx.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+/** invoke `xksm hook --harness omp` asynchronously (for Stop maintenance) */
+function callHookAsync(payload: Record<string, unknown>) {
+  if (!BIN) return;
+  const child = spawn(BIN, ["hook", "--harness", HARNESS], { stdio: ["pipe", "ignore", "ignore"] });
+  child.on("error", () => {});
+  child.stdin.on("error", () => {});
+  child.stdin.end(JSON.stringify(payload));
+}
+
 function textOf(content: any): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
@@ -69,40 +117,112 @@ function textOf(content: any): string {
     .join("\n");
 }
 
-function renderArgs(args: any, prefix = ""): string {
+function renderArgs(args: any, prefix = "", limit = Infinity): string {
   if (args === null || args === undefined) return "";
   if (typeof args !== "object") return `${prefix || "value"}: ${String(args)}\n`;
   let out = "";
   for (const [k, v] of Object.entries(args)) {
+    if (out.length >= limit) break;
     const path = prefix ? `${prefix}.${k}` : k;
-    if (v !== null && typeof v === "object") out += renderArgs(v, path);
+    if (v !== null && typeof v === "object") out += renderArgs(v, path, limit - out.length);
     else if (v !== null && v !== undefined && v !== "") out += `${path}: ${String(v)}\n`;
   }
-  return out;
+  return out.length > limit ? out.slice(0, limit) : out;
+}
+
+function boundText(s: string, limit: number): string {
+  if (!s) return "";
+  return s.length > limit ? s.slice(0, limit) : s;
 }
 
 export default function xksMemory(pi: any) {
   if (!BIN) return;
 
+  /** one-shot post-compaction restore summaries keyed by session id */
+  const compactRestore = new Map<string, string>();
+
   pi.on("before_agent_start", (event: any, ctx: any) => {
     const prompt: string = typeof event?.prompt === "string" ? event.prompt : "";
     if (!prompt.trim()) return;
     const session = sessionId(ctx);
-    const r = spawnSync(BIN, ["context", "--harness", HARNESS, "--session", session], {
-      input: prompt,
-      encoding: "utf8",
-      timeout: 20000,
+    compactRestore.delete(session);
+    const context = callHookSync({
+      hook_event_name: "UserPromptSubmit",
+      session_id: session,
+      cwd: typeof ctx?.cwd === "string" ? ctx.cwd : "",
+      prompt,
     });
-    store("user", session, ctx?.cwd, prompt, Date.now());
-    const context = r.status === 0 ? (r.stdout || "").trim() : "";
     if (!context) return;
     return {
       message: {
         customType: "xks-memory",
         content: context,
         display: false,
-        details: { harness: HARNESS, session },
+        details: { harness: HARNESS, session, kind: "prompt" },
       },
+    };
+  });
+
+  pi.on("tool_result", (event: any, ctx: any) => {
+    const session = sessionId(ctx);
+    compactRestore.delete(session);
+    const toolName = typeof event?.toolName === "string" ? event.toolName : "";
+    const toolInput = boundText(renderArgs(event?.input, "", TOOL_SIGNAL_LIMIT), TOOL_SIGNAL_LIMIT);
+    const rawResp = textOf(event?.content);
+    const toolResp = boundText((event?.isError ? "[error] " : "") + rawResp, TOOL_SIGNAL_LIMIT);
+    if (!toolName && !toolInput && !toolResp) return;
+    const context = callHookSync({
+      hook_event_name: "PostToolUse",
+      session_id: session,
+      cwd: typeof ctx?.cwd === "string" ? ctx.cwd : "",
+      tool_name: toolName,
+      tool_input: toolInput,
+      tool_response: toolResp,
+    });
+    if (!context) return;
+    return { additionalContext: context };
+  });
+
+  pi.on("session_compact", (event: any, ctx: any) => {
+    const session = sessionId(ctx);
+    callHookSync({
+      hook_event_name: "PreCompact",
+      session_id: session,
+      cwd: typeof ctx?.cwd === "string" ? ctx.cwd : "",
+    });
+    const summary =
+      typeof event?.compactionEntry?.summary === "string"
+        ? boundText(event.compactionEntry.summary, TOOL_SIGNAL_LIMIT)
+        : "";
+    compactRestore.set(session, summary);
+  });
+
+  pi.on("context", (event: any, ctx: any) => {
+    if (compactRestore.size === 0) return;
+    const session = sessionId(ctx);
+    if (!compactRestore.has(session)) return;
+    const summary = compactRestore.get(session) || "";
+    compactRestore.delete(session);
+    const context = callHookSync({
+      hook_event_name: "PostToolUse",
+      session_id: session,
+      cwd: typeof ctx?.cwd === "string" ? ctx.cwd : "",
+      tool_name: "compaction",
+      tool_response: summary,
+    });
+    if (!context || !Array.isArray(event?.messages)) return;
+    return {
+      messages: [
+        ...event.messages,
+        {
+          role: "custom",
+          customType: "xks-memory",
+          content: context,
+          display: false,
+          details: { harness: HARNESS, session, kind: "post-compact" },
+          timestamp: Date.now(),
+        },
+      ],
     };
   });
 
@@ -122,6 +242,15 @@ export default function xksMemory(pi: any) {
       const t = textOf(m.content);
       if (t) store("tool_result", session, ctx?.cwd, (m.isError ? "[error] " : "") + t, ms);
     }
-    /* user messages: stored at before_agent_start with the exact prompt */
+    /* user messages: stored at before_agent_start via `xksm hook --harness omp` */
+  });
+
+  pi.on("agent_end", (_event: any, ctx: any) => {
+    const session = sessionId(ctx);
+    callHookAsync({
+      hook_event_name: "Stop",
+      session_id: session,
+      cwd: typeof ctx?.cwd === "string" ? ctx.cwd : "",
+    });
   });
 }
