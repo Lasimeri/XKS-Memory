@@ -15,7 +15,23 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
+
+static int64_t lex_wall_now_us(void)
+{
+    struct timespec ts;
+    if (timespec_get(&ts, TIME_UTC) != TIME_UTC)
+        return 0;
+    return (int64_t)ts.tv_sec * 1000000 + (int64_t)(ts.tv_nsec / 1000);
+}
+
+static double lex_mono_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec * 1e-3;
+}
 
 #define LEX_MAX_TOK 64u
 #define LEX_BM25_K1 1.2
@@ -309,7 +325,8 @@ xksm_status art_lex_rebuild(art_db *db)
     const char *tp = (const char *)db->text.ptr;
 
     for (uint64_t s = 0; mh && tp && s < n_slots; ++s) {
-        if (mh[s].id == 0 || mh[s].state != XKSM_STATE_ACTIVE)
+        if (mh[s].id == 0 || mh[s].state >= 32u ||
+            !((ART_HISTORICAL_STATE_MASK >> mh[s].state) & 1u))
             continue;
         if (mh[s].text_off + mh[s].text_len > db->sb.text_slab_len)
             continue;
@@ -956,10 +973,12 @@ static int cmp_lex_hit(const void *a, const void *b)
     return (x->id > y->id) ? 1 : (x->id < y->id ? -1 : 0);
 }
 
-static int slot_passes_filter(const art_meta_hot *m, int filter_ns, uint32_t target_ns,
-                              uint32_t cats, int64_t after_us, int64_t before_us)
+static int slot_passes_filter(const art_meta_hot *m, const art_lineage_rec *lin,
+                              uint64_t lin_slots, uint64_t slot, int filter_ns, uint32_t target_ns,
+                              uint32_t cats, int64_t after_us, int64_t before_us, int64_t as_of_us,
+                              int64_t now_us)
 {
-    if (m->id == 0 || m->state != XKSM_STATE_ACTIVE)
+    if (!art__slot_valid_at(m, lin, lin_slots, slot, as_of_us, now_us))
         return 0;
     if (filter_ns && m->ns_id != target_ns)
         return 0;
@@ -1035,10 +1054,17 @@ static void cmap_free(cand_map *cm)
     memset(cm, 0, sizeof *cm);
 }
 
-xksm_status art_lex_search(art_db *db, const char *query, const xksm_search_opts *opts,
-                           int64_t after_us, int64_t before_us, int want_snippets,
-                           xksm_search_result *out)
+xksm_status art_lex_search_timed(art_db *db, const char *query, const xksm_search_opts *opts,
+                                 int64_t after_us, int64_t before_us, int want_snippets,
+                                 double *index_us_out, double *tail_us_out,
+                                 uint64_t *tail_slots_out, xksm_search_result *out)
 {
+    if (index_us_out)
+        *index_us_out = 0.0;
+    if (tail_us_out)
+        *tail_us_out = 0.0;
+    if (tail_slots_out)
+        *tail_slots_out = 0;
     if (!db || !query || !out)
         return XKSM_EINVAL;
     memset(out, 0, sizeof *out);
@@ -1083,6 +1109,10 @@ xksm_status art_lex_search(art_db *db, const char *query, const xksm_search_opts
     }
 
     const art_meta_hot *mh = (const art_meta_hot *)db->meta_hot.ptr;
+    const art_lineage_rec *lin = (const art_lineage_rec *)db->lineage.ptr;
+    uint64_t lin_slots = lin ? (db->lineage.map_len / sizeof(art_lineage_rec)) : 0ull;
+    int64_t now_us = lex_wall_now_us();
+    int64_t as_of_us = o.as_of_us;
     const char *tp = (const char *)db->text.ptr;
     uint64_t n_slots = db->sb.mem_slot_count;
 
@@ -1098,6 +1128,7 @@ xksm_status art_lex_search(art_db *db, const char *query, const xksm_search_opts
     uint64_t atom_df[XKSM_MAX_TERMS] = {0};
 
     /* 1. Pull candidate postings from mmap'd lex.inv for slots [0, idx_slots) */
+    double t_idx0 = index_us_out ? lex_mono_us() : 0.0;
     if (lh && idx_slots > 0 && lh->n_terms > 0) {
         const uint8_t *base = (const uint8_t *)db->lex.ptr;
         const art_lex_term *dict = (const art_lex_term *)(base + lh->dict_off);
@@ -1137,8 +1168,9 @@ xksm_status art_lex_search(art_db *db, const char *query, const xksm_search_opts
                     cur_slot = (pi == 0) ? delta : (cur_slot + delta);
                     if (cur_slot >= idx_slots)
                         continue;
-                    if (!slot_passes_filter(&mh[cur_slot], filter_ns, target_ns, o.categories,
-                                            after_us, before_us))
+                    if (!slot_passes_filter(&mh[cur_slot], lin, lin_slots, cur_slot, filter_ns,
+                                            target_ns, o.categories, after_us, before_us, as_of_us,
+                                            now_us))
                         continue;
                     uint32_t eff_tf = (uint32_t)tf;
                     if (a->n_toks > 1) {
@@ -1163,26 +1195,36 @@ xksm_status art_lex_search(art_db *db, const char *query, const xksm_search_opts
             }
         }
     }
+    if (index_us_out)
+        *index_us_out = lex_mono_us() - t_idx0;
 
     /* 2. Live delta scan over uncompacted tail slots [idx_slots, n_slots) */
+    double t_tail0 = tail_us_out ? lex_mono_us() : 0.0;
+    uint64_t tail_slots = (n_slots > idx_slots) ? (n_slots - idx_slots) : 0ull;
+    if (tail_slots_out)
+        *tail_slots_out = tail_slots;
     uint64_t tail_docs = 0, tail_toks = 0;
     for (uint64_t s = idx_slots; mh && tp && s < n_slots; ++s) {
-        if (mh[s].id == 0 || mh[s].state != XKSM_STATE_ACTIVE)
+        if (mh[s].id == 0)
+            continue;
+        if (as_of_us == 0 && mh[s].state != XKSM_STATE_ACTIVE)
             continue;
         if (mh[s].text_off + mh[s].text_len > db->sb.text_slab_len)
             continue;
         const char *txt = tp + mh[s].text_off;
         size_t tlen = mh[s].text_len;
-        int passes = slot_passes_filter(&mh[s], filter_ns, target_ns, o.categories, after_us,
-                                        before_us);
+        int passes = slot_passes_filter(&mh[s], lin, lin_slots, s, filter_ns, target_ns,
+                                        o.categories, after_us, before_us, as_of_us, now_us);
         uint32_t dl = 0;
         if (!passes) {
-            size_t pos = 0;
-            char tmp_tok[LEX_MAX_TOK];
-            while (next_tok(txt, tlen, &pos, tmp_tok, NULL, NULL) > 0)
-                dl++;
-            tail_docs++;
-            tail_toks += dl;
+            if (!lh || lh->doc_count == 0) {
+                size_t pos = 0;
+                char tmp_tok[LEX_MAX_TOK];
+                while (next_tok(txt, tlen, &pos, tmp_tok, NULL, NULL) > 0)
+                    dl++;
+                tail_docs++;
+                tail_toks += dl;
+            }
             continue;
         }
         uint32_t tfs[XKSM_MAX_TERMS];
@@ -1214,6 +1256,8 @@ xksm_status art_lex_search(art_db *db, const char *query, const xksm_search_opts
             }
         }
     }
+    if (tail_us_out)
+        *tail_us_out = lex_mono_us() - t_tail0;
 
     /* 3. Compute Okapi BM25 scores and evaluate query AST */
     double N = (double)(db->sb.active_mem_count ? db->sb.active_mem_count : 1ull);
@@ -1288,6 +1332,14 @@ xksm_status art_lex_search(art_db *db, const char *query, const xksm_search_opts
     free(hits);
     pthread_rwlock_unlock(&db->rwlock);
     return XKSM_OK;
+}
+
+xksm_status art_lex_search(art_db *db, const char *query, const xksm_search_opts *opts,
+                           int64_t after_us, int64_t before_us, int want_snippets,
+                           xksm_search_result *out)
+{
+    return art_lex_search_timed(db, query, opts, after_us, before_us, want_snippets, NULL, NULL,
+                                NULL, out);
 }
 
 xksm_status art_lex_fill_snippets(art_db *db, const char *query, xksm_match match,

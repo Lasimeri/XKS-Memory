@@ -131,7 +131,7 @@ int main(int argc, char **argv)
                 continue;
             snprintf(c[nc++].name, sizeof c[0].name, "%.15s", klass); /* truncation intended */
         }
-        xksm_search_opts o = {NULL, 0, mode, 60};
+        xksm_search_opts o = {NULL, 0, mode, 60, 0};
         xksm_search_result r = {0};
         xksm_status qs = XKSM_OK;
         if (use_vec || use_hyb) {
@@ -161,7 +161,7 @@ int main(int argc, char **argv)
                 have = xksm_semantic_embed(x, query, strlen(query), qv, dim) == XKSM_OK;
             ++qi;
             if (use_vec) {
-                xksm_vector_opts vo = {NULL, 0, 60, 0};
+                xksm_vector_opts vo = {NULL, 0, 60, 0, 0};
                 qs = have ? xksm_vector_search(x, qmodel, qv, dim, &vo, &r) : XKSM_EINVAL;
             } else {
                 xksm_hybrid_opts ho = {0};

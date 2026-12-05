@@ -21,6 +21,7 @@ struct xksm {
     unsigned threads_embed;       /* its size, default 4 */
     struct xksm_semantic *sem;    /* loaded semantic model, semantic/semantic.c */
     struct xksm_port *port;       /* semantic port (static word vectors), semantic/port.c */
+    struct xksm_sched *sched;     /* Phase 12 adaptive cost scheduler, scheduler/scheduler.c */
 };
 
 /* Record a formatted error on the handle and return status s. */

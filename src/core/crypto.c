@@ -1,9 +1,9 @@
-/* crypto.c: NSA CNSA 2.0 post-quantum cryptography in zero-dependency C17:
+/* crypto.c: Post-quantum cryptography in zero-dependency C17:
  *   - NIST FIPS 202: Keccak-f[1600] (SHA3-256, SHA3-512, SHAKE128, SHAKE256,
  *     HMAC-SHA3-512, PBKDF2-HMAC-SHA3-512)
- *   - NIST SP 800-38D: AES-256-GCM (runtime AES-NI + PCLMULQDQ fast path + scalar fallback)
+ *   - RFC 8439: ChaCha20-Poly1305 AEAD (runtime AVX2 8-block SIMD + constant-time scalar)
  *   - NIST FIPS 203: ML-KEM-1024 (Category 5) KeyGen, Encaps, Decaps (implicit rejection)
- *   - XKSMENC2 authenticated streaming file encryption container */
+ *   - XKSMENC3 authenticated streaming file encryption container */
 #define _POSIX_C_SOURCE 200809L
 #include "crypto.h"
 #include "internal.h"
@@ -17,11 +17,10 @@
 #include <unistd.h>
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-#include <wmmintrin.h>
-#include <smmintrin.h>
-#define XKSM_HAVE_X86_AESNI 1
+#include <immintrin.h>
+#define XKSM_HAVE_X86_AVX2 1
 #else
-#define XKSM_HAVE_X86_AESNI 0
+#define XKSM_HAVE_X86_AVX2 0
 #endif
 
 void xksm__memzero(void *p, size_t n)
@@ -417,395 +416,433 @@ void xksm__pbkdf2_sha3_512(const uint8_t *pass, size_t pass_len, const uint8_t *
     xksm__memzero(&op_base, sizeof op_base);
 }
 
-/* ==== 2. NIST SP 800-38D: AES-256-GCM (AES-NI + PCLMULQDQ fast path + scalar) =========== */
-static const uint8_t k_aes_sbox[256] = {
-    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
-    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
-    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
-    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
-    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
-    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
-    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
-    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
-    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
-    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
-    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
-    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
-    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
-    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
-    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
-    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16};
-
-static inline uint8_t xtime(uint8_t x)
+/* ==== 2. RFC 8439: ChaCha20-Poly1305 AEAD (AVX2 8-block SIMD + constant-time scalar) == */
+static inline uint32_t rotl32(uint32_t x, unsigned n)
 {
-    return (uint8_t)((((unsigned)x) << 1) ^ ((((unsigned)x) >> 7) * 0x1bu));
+    return (x << n) | (x >> (32u - n));
 }
 
-static void aes256_expand_scalar(const uint8_t key[32], uint8_t rk[240])
+#define CHACHA_QR(a, b, c, d)            \
+    do {                                 \
+        (a) += (b); (d) ^= (a); (d) = rotl32((d), 16u); \
+        (c) += (d); (b) ^= (c); (b) = rotl32((b), 12u); \
+        (a) += (b); (d) ^= (a); (d) = rotl32((d), 8u);  \
+        (c) += (d); (b) ^= (c); (b) = rotl32((b), 7u);  \
+    } while (0)
+
+static void chacha20_block_scalar(const uint32_t s[16], uint8_t out[64])
 {
-    memcpy(rk, key, 32);
-    uint8_t rcon = 1;
-    for (size_t i = 32; i < 240; i += 4) {
-        uint8_t t[4] = {rk[i - 4], rk[i - 3], rk[i - 2], rk[i - 1]};
-        if ((i & 31u) == 0) {
-            uint8_t tmp = t[0];
-            t[0] = (uint8_t)(k_aes_sbox[t[1]] ^ rcon);
-            t[1] = k_aes_sbox[t[2]];
-            t[2] = k_aes_sbox[t[3]];
-            t[3] = k_aes_sbox[tmp];
-            rcon = xtime(rcon);
-        } else if ((i & 31u) == 16) {
-            t[0] = k_aes_sbox[t[0]];
-            t[1] = k_aes_sbox[t[1]];
-            t[2] = k_aes_sbox[t[2]];
-            t[3] = k_aes_sbox[t[3]];
-        }
-        for (size_t j = 0; j < 4; ++j)
-            rk[i + j] = (uint8_t)(rk[i - 32 + j] ^ t[j]);
+    uint32_t x[16];
+    memcpy(x, s, sizeof x);
+    for (int r = 0; r < 10; ++r) {
+        CHACHA_QR(x[0], x[4], x[8], x[12]);
+        CHACHA_QR(x[1], x[5], x[9], x[13]);
+        CHACHA_QR(x[2], x[6], x[10], x[14]);
+        CHACHA_QR(x[3], x[7], x[11], x[15]);
+        CHACHA_QR(x[0], x[5], x[10], x[15]);
+        CHACHA_QR(x[1], x[6], x[11], x[12]);
+        CHACHA_QR(x[2], x[7], x[8], x[13]);
+        CHACHA_QR(x[3], x[4], x[9], x[14]);
     }
-}
-
-static void aes256_enc_block_scalar(const uint8_t rk[240], const uint8_t in[16], uint8_t out[16])
-{
-    uint8_t s[16];
     for (int i = 0; i < 16; ++i)
-        s[i] = (uint8_t)(in[i] ^ rk[i]);
-    for (int r = 1; r <= 14; ++r) {
-        uint8_t t[16];
-        /* SubBytes + ShiftRows */
-        t[0] = k_aes_sbox[s[0]];   t[1] = k_aes_sbox[s[5]];
-        t[2] = k_aes_sbox[s[10]];  t[3] = k_aes_sbox[s[15]];
-        t[4] = k_aes_sbox[s[4]];   t[5] = k_aes_sbox[s[9]];
-        t[6] = k_aes_sbox[s[14]];  t[7] = k_aes_sbox[s[3]];
-        t[8] = k_aes_sbox[s[8]];   t[9] = k_aes_sbox[s[13]];
-        t[10] = k_aes_sbox[s[2]];  t[11] = k_aes_sbox[s[7]];
-        t[12] = k_aes_sbox[s[12]]; t[13] = k_aes_sbox[s[1]];
-        t[14] = k_aes_sbox[s[6]];  t[15] = k_aes_sbox[s[11]];
-        if (r < 14) {
-            for (int c = 0; c < 16; c += 4) {
-                uint8_t a0 = t[c], a1 = t[c + 1], a2 = t[c + 2], a3 = t[c + 3];
-                uint8_t u = (uint8_t)(a0 ^ a1 ^ a2 ^ a3);
-                s[c + 0] = (uint8_t)(a0 ^ u ^ xtime((uint8_t)(a0 ^ a1)));
-                s[c + 1] = (uint8_t)(a1 ^ u ^ xtime((uint8_t)(a1 ^ a2)));
-                s[c + 2] = (uint8_t)(a2 ^ u ^ xtime((uint8_t)(a2 ^ a3)));
-                s[c + 3] = (uint8_t)(a3 ^ u ^ xtime((uint8_t)(a3 ^ a0)));
-            }
-        } else {
-            memcpy(s, t, 16);
-        }
-        const uint8_t *kr = rk + r * 16;
-        for (int i = 0; i < 16; ++i)
-            s[i] ^= kr[i];
-    }
-    memcpy(out, s, 16);
-    xksm__memzero(s, sizeof s);
+        store32_le(out + i * 4, x[i] + s[i]);
+    xksm__memzero(x, sizeof x);
 }
 
-/* Constant-time scalar GF(2^128) GHASH multiplication (NIST SP 800-38D Algorithm 1) */
-static void ghash_mul_scalar(uint8_t x[16], const uint8_t h[16])
+static void chacha20_init_state(uint32_t s[16], const uint8_t key[32], uint32_t ctr,
+                                const uint8_t nonce[12])
 {
-    uint64_t zh = 0, zl = 0;
-    uint64_t vh = ((uint64_t)load32_be(h) << 32) | (uint64_t)load32_be(h + 4);
-    uint64_t vl = ((uint64_t)load32_be(h + 8) << 32) | (uint64_t)load32_be(h + 12);
-    for (int i = 0; i < 16; ++i) {
-        uint8_t xb = x[i];
-        for (int b = 7; b >= 0; --b) {
-            uint64_t mask = (uint64_t)-(int64_t)((((unsigned)xb) >> b) & 1u);
-            zh ^= vh & mask;
-            zl ^= vl & mask;
-            uint64_t lsb = (uint64_t)-(int64_t)(vl & 1ull);
-            vl = (vl >> 1) | (vh << 63);
-            vh = (vh >> 1) ^ (0xe100000000000000ull & lsb);
-        }
-    }
-    store64_be(x, zh);
-    store64_be(x + 8, zl);
+    s[0] = 0x61707865u;
+    s[1] = 0x3320646eu;
+    s[2] = 0x79622d32u;
+    s[3] = 0x6b206574u;
+    for (int i = 0; i < 8; ++i)
+        s[4 + i] = load32_le(key + i * 4);
+    s[12] = ctr;
+    s[13] = load32_le(nonce + 0);
+    s[14] = load32_le(nonce + 4);
+    s[15] = load32_le(nonce + 8);
 }
 
-static void ghash_update_scalar(uint8_t y[16], const uint8_t h[16], const uint8_t *data, size_t len)
-{
-    while (len >= 16) {
-        for (int i = 0; i < 16; ++i)
-            y[i] ^= data[i];
-        ghash_mul_scalar(y, h);
-        data += 16;
-        len -= 16;
-    }
-    if (len > 0) {
-        for (size_t i = 0; i < len; ++i)
-            y[i] ^= data[i];
-        ghash_mul_scalar(y, h);
-    }
-}
-
-#if XKSM_HAVE_X86_AESNI
-static int cpu_has_aesni_pclmul(void)
+#if XKSM_HAVE_X86_AVX2
+static int cpu_has_avx2_chacha(void)
 {
     static int cached = -1;
     if (cached < 0)
-        cached = (__builtin_cpu_supports("aes") && __builtin_cpu_supports("pclmul") &&
-                  __builtin_cpu_supports("sse4.1"))
-                     ? 1
-                     : 0;
+        cached = __builtin_cpu_supports("avx2") ? 1 : 0;
     return cached;
 }
 
-__attribute__((target("aes,pclmul,sse4.1")))
-static inline __m128i aes_assist1(__m128i a, __m128i b)
+__attribute__((target("avx2")))
+static void chacha20_xor_avx2(const uint8_t key[32], uint32_t ctr, const uint8_t nonce[12],
+                              const uint8_t *in, uint8_t *out, size_t len)
 {
-    b = _mm_shuffle_epi32(b, 0xff);
-    a = _mm_xor_si128(a, _mm_slli_si128(a, 4));
-    a = _mm_xor_si128(a, _mm_slli_si128(a, 4));
-    a = _mm_xor_si128(a, _mm_slli_si128(a, 4));
-    return _mm_xor_si128(a, b);
-}
+    uint32_t st[16];
+    chacha20_init_state(st, key, ctr, nonce);
 
-__attribute__((target("aes,pclmul,sse4.1")))
-static inline __m128i aes_assist2(__m128i a, __m128i b)
-{
-    __m128i t = _mm_aeskeygenassist_si128(a, 0x00);
-    t = _mm_shuffle_epi32(t, 0xaa);
-    b = _mm_xor_si128(b, _mm_slli_si128(b, 4));
-    b = _mm_xor_si128(b, _mm_slli_si128(b, 4));
-    b = _mm_xor_si128(b, _mm_slli_si128(b, 4));
-    return _mm_xor_si128(b, t);
-}
+    const __m256i rot16 = _mm256_setr_epi8(
+        2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
+        2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13);
+    const __m256i rot8 = _mm256_setr_epi8(
+        3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14,
+        3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14);
+    const __m256i lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
 
-__attribute__((target("aes,pclmul,sse4.1")))
-static void aes256_expand_ni(const uint8_t key[32], __m128i rk[15])
-{
-    rk[0] = _mm_loadu_si128((const __m128i *)(key));
-    rk[1] = _mm_loadu_si128((const __m128i *)(key + 16));
-    rk[2] = aes_assist1(rk[0], _mm_aeskeygenassist_si128(rk[1], 0x01));
-    rk[3] = aes_assist2(rk[2], rk[1]);
-    rk[4] = aes_assist1(rk[2], _mm_aeskeygenassist_si128(rk[3], 0x02));
-    rk[5] = aes_assist2(rk[4], rk[3]);
-    rk[6] = aes_assist1(rk[4], _mm_aeskeygenassist_si128(rk[5], 0x04));
-    rk[7] = aes_assist2(rk[6], rk[5]);
-    rk[8] = aes_assist1(rk[6], _mm_aeskeygenassist_si128(rk[7], 0x08));
-    rk[9] = aes_assist2(rk[8], rk[7]);
-    rk[10] = aes_assist1(rk[8], _mm_aeskeygenassist_si128(rk[9], 0x10));
-    rk[11] = aes_assist2(rk[10], rk[9]);
-    rk[12] = aes_assist1(rk[10], _mm_aeskeygenassist_si128(rk[11], 0x20));
-    rk[13] = aes_assist2(rk[12], rk[11]);
-    rk[14] = aes_assist1(rk[12], _mm_aeskeygenassist_si128(rk[13], 0x40));
-}
+    const __m256i s0 = _mm256_set1_epi32((int)st[0]);
+    const __m256i s1 = _mm256_set1_epi32((int)st[1]);
+    const __m256i s2 = _mm256_set1_epi32((int)st[2]);
+    const __m256i s3 = _mm256_set1_epi32((int)st[3]);
+    const __m256i s4 = _mm256_set1_epi32((int)st[4]);
+    const __m256i s5 = _mm256_set1_epi32((int)st[5]);
+    const __m256i s6 = _mm256_set1_epi32((int)st[6]);
+    const __m256i s7 = _mm256_set1_epi32((int)st[7]);
+    const __m256i s8 = _mm256_set1_epi32((int)st[8]);
+    const __m256i s9 = _mm256_set1_epi32((int)st[9]);
+    const __m256i s10 = _mm256_set1_epi32((int)st[10]);
+    const __m256i s11 = _mm256_set1_epi32((int)st[11]);
+    const __m256i s13 = _mm256_set1_epi32((int)st[13]);
+    const __m256i s14 = _mm256_set1_epi32((int)st[14]);
+    const __m256i s15 = _mm256_set1_epi32((int)st[15]);
 
-__attribute__((target("aes,pclmul,sse4.1")))
-static inline __m128i aes256_enc_ni(const __m128i rk[15], __m128i m)
-{
-    m = _mm_xor_si128(m, rk[0]);
-    for (int r = 1; r < 14; ++r)
-        m = _mm_aesenc_si128(m, rk[r]);
-    return _mm_aesenclast_si128(m, rk[14]);
-}
+#define AVX2_QR(a, b, c, d)                                                             \
+    do {                                                                                \
+        (a) = _mm256_add_epi32((a), (b));                                               \
+        (d) = _mm256_shuffle_epi8(_mm256_xor_si256((d), (a)), rot16);                   \
+        (c) = _mm256_add_epi32((c), (d));                                               \
+        (b) = _mm256_xor_si256((b), (c));                                               \
+        (b) = _mm256_or_si256(_mm256_slli_epi32((b), 12), _mm256_srli_epi32((b), 20));  \
+        (a) = _mm256_add_epi32((a), (b));                                               \
+        (d) = _mm256_shuffle_epi8(_mm256_xor_si256((d), (a)), rot8);                    \
+        (c) = _mm256_add_epi32((c), (d));                                               \
+        (b) = _mm256_xor_si256((b), (c));                                               \
+        (b) = _mm256_or_si256(_mm256_slli_epi32((b), 7), _mm256_srli_epi32((b), 25));   \
+    } while (0)
 
-/* Intel carry-less GHASH multiply in reflected domain (Gueron & Kounavis) */
-__attribute__((target("aes,pclmul,sse4.1")))
-static inline __m128i ghash_mul_ni(__m128i a, __m128i b)
-{
-    __m128i t3 = _mm_clmulepi64_si128(a, b, 0x00);
-    __m128i t4 = _mm_clmulepi64_si128(a, b, 0x10);
-    __m128i t5 = _mm_clmulepi64_si128(a, b, 0x01);
-    __m128i t6 = _mm_clmulepi64_si128(a, b, 0x11);
-    t4 = _mm_xor_si128(t4, t5);
-    t5 = _mm_slli_si128(t4, 8);
-    t4 = _mm_srli_si128(t4, 8);
-    t3 = _mm_xor_si128(t3, t5);
-    t6 = _mm_xor_si128(t6, t4);
+#define AVX2_XOR_ROW(a, b, c, d, g_off)                                                 \
+    do {                                                                                \
+        __m256i t0 = _mm256_unpacklo_epi32((a), (b));                                   \
+        __m256i t1 = _mm256_unpackhi_epi32((a), (b));                                   \
+        __m256i t2 = _mm256_unpacklo_epi32((c), (d));                                   \
+        __m256i t3 = _mm256_unpackhi_epi32((c), (d));                                   \
+        __m256i r0 = _mm256_unpacklo_epi64(t0, t2);                                     \
+        __m256i r1 = _mm256_unpackhi_epi64(t0, t2);                                     \
+        __m256i r2 = _mm256_unpacklo_epi64(t1, t3);                                     \
+        __m256i r3 = _mm256_unpackhi_epi64(t1, t3);                                     \
+        _mm_storeu_si128((__m128i *)(out + off + 0 * 64 + (g_off)),                     \
+                         _mm_xor_si128(_mm_loadu_si128((const __m128i *)(in + off + 0 * 64 + (g_off))), _mm256_castsi256_si128(r0))); \
+        _mm_storeu_si128((__m128i *)(out + off + 1 * 64 + (g_off)),                     \
+                         _mm_xor_si128(_mm_loadu_si128((const __m128i *)(in + off + 1 * 64 + (g_off))), _mm256_castsi256_si128(r1))); \
+        _mm_storeu_si128((__m128i *)(out + off + 2 * 64 + (g_off)),                     \
+                         _mm_xor_si128(_mm_loadu_si128((const __m128i *)(in + off + 2 * 64 + (g_off))), _mm256_castsi256_si128(r2))); \
+        _mm_storeu_si128((__m128i *)(out + off + 3 * 64 + (g_off)),                     \
+                         _mm_xor_si128(_mm_loadu_si128((const __m128i *)(in + off + 3 * 64 + (g_off))), _mm256_castsi256_si128(r3))); \
+        _mm_storeu_si128((__m128i *)(out + off + 4 * 64 + (g_off)),                     \
+                         _mm_xor_si128(_mm_loadu_si128((const __m128i *)(in + off + 4 * 64 + (g_off))), _mm256_extracti128_si256(r0, 1))); \
+        _mm_storeu_si128((__m128i *)(out + off + 5 * 64 + (g_off)),                     \
+                         _mm_xor_si128(_mm_loadu_si128((const __m128i *)(in + off + 5 * 64 + (g_off))), _mm256_extracti128_si256(r1, 1))); \
+        _mm_storeu_si128((__m128i *)(out + off + 6 * 64 + (g_off)),                     \
+                         _mm_xor_si128(_mm_loadu_si128((const __m128i *)(in + off + 6 * 64 + (g_off))), _mm256_extracti128_si256(r2, 1))); \
+        _mm_storeu_si128((__m128i *)(out + off + 7 * 64 + (g_off)),                     \
+                         _mm_xor_si128(_mm_loadu_si128((const __m128i *)(in + off + 7 * 64 + (g_off))), _mm256_extracti128_si256(r3, 1))); \
+    } while (0)
 
-    /* Shift product left by 1 bit to compensate for GCM bit-reflection */
-    __m128i t7 = _mm_srli_epi32(t3, 31);
-    __m128i t8 = _mm_srli_epi32(t6, 31);
-    t3 = _mm_slli_epi32(t3, 1);
-    t6 = _mm_slli_epi32(t6, 1);
-    __m128i t9 = _mm_srli_si128(t7, 12);
-    t8 = _mm_slli_si128(t8, 4);
-    t7 = _mm_slli_si128(t7, 4);
-    t3 = _mm_or_si128(t3, t7);
-    t6 = _mm_or_si128(t6, t8);
-    t6 = _mm_or_si128(t6, t9);
-
-    /* Reduce modulo x^128 + x^7 + x^2 + x + 1 */
-    t7 = _mm_slli_epi32(t3, 31);
-    t8 = _mm_slli_epi32(t3, 30);
-    t9 = _mm_slli_epi32(t3, 25);
-    t7 = _mm_xor_si128(t7, t8);
-    t7 = _mm_xor_si128(t7, t9);
-    t8 = _mm_srli_si128(t7, 4);
-    t7 = _mm_slli_si128(t7, 12);
-    t3 = _mm_xor_si128(t3, t7);
-
-    __m128i t2 = _mm_srli_epi32(t3, 1);
-    t4 = _mm_srli_epi32(t3, 2);
-    t5 = _mm_srli_epi32(t3, 7);
-    t2 = _mm_xor_si128(t2, t4);
-    t2 = _mm_xor_si128(t2, t5);
-    t2 = _mm_xor_si128(t2, t8);
-    t3 = _mm_xor_si128(t3, t2);
-    return _mm_xor_si128(t6, t3);
-}
-
-__attribute__((target("aes,pclmul,sse4.1")))
-static void ghash_update_ni(__m128i *y, __m128i h, __m128i bswap, const uint8_t *data, size_t len)
-{
-    while (len >= 16) {
-        __m128i blk = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)data), bswap);
-        *y = ghash_mul_ni(_mm_xor_si128(*y, blk), h);
-        data += 16;
-        len -= 16;
-    }
-    if (len > 0) {
-        uint8_t tail[16] = {0};
-        memcpy(tail, data, len);
-        __m128i blk = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)tail), bswap);
-        *y = ghash_mul_ni(_mm_xor_si128(*y, blk), h);
-    }
-}
-
-__attribute__((target("aes,pclmul,sse4.1")))
-static void aes256_gcm_crypt_ni(const uint8_t key[32], const uint8_t nonce[12], const uint8_t *aad,
-                                size_t aad_len, const uint8_t *in, size_t len, uint8_t *out,
-                                uint8_t tag[16], int encrypt)
-{
-    __m128i rk[15];
-    aes256_expand_ni(key, rk);
-    const __m128i bswap = _mm_set_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-    __m128i h = _mm_shuffle_epi8(aes256_enc_ni(rk, _mm_setzero_si128()), bswap);
-
-    uint8_t j0[16];
-    memcpy(j0, nonce, 12);
-    store32_be(j0 + 12, 1u);
-    __m128i e_j0 = aes256_enc_ni(rk, _mm_loadu_si128((const __m128i *)j0));
-
-    __m128i y = _mm_setzero_si128();
-    if (aad_len)
-        ghash_update_ni(&y, h, bswap, aad, aad_len);
-
-    uint32_t ctr = 2u;
     size_t off = 0;
-    while (off < len) {
-        store32_be(j0 + 12, ctr++);
-        __m128i ks = aes256_enc_ni(rk, _mm_loadu_si128((const __m128i *)j0));
-        size_t take = len - off;
-        if (take >= 16) {
-            __m128i iv = _mm_loadu_si128((const __m128i *)(in + off));
-            __m128i ov = _mm_xor_si128(iv, ks);
-            _mm_storeu_si128((__m128i *)(out + off), ov);
-            __m128i ct_v = encrypt ? ov : iv;
-            y = ghash_mul_ni(_mm_xor_si128(y, _mm_shuffle_epi8(ct_v, bswap)), h);
-            off += 16;
-        } else {
-            uint8_t ksb[16], ctb[16] = {0};
-            _mm_storeu_si128((__m128i *)ksb, ks);
-            for (size_t i = 0; i < take; ++i) {
-                uint8_t ib = in[off + i];
-                uint8_t ob = (uint8_t)(ib ^ ksb[i]);
-                out[off + i] = ob;
-                ctb[i] = encrypt ? ob : ib;
-            }
-            y = ghash_mul_ni(_mm_xor_si128(y, _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)ctb), bswap)), h);
-            xksm__memzero(ksb, sizeof ksb);
-            off += take;
+    while (len - off >= 512u) {
+        __m256i s12 = _mm256_add_epi32(_mm256_set1_epi32((int)st[12]), lanes);
+        __m256i x0 = s0, x1 = s1, x2 = s2, x3 = s3;
+        __m256i x4 = s4, x5 = s5, x6 = s6, x7 = s7;
+        __m256i x8 = s8, x9 = s9, x10 = s10, x11 = s11;
+        __m256i x12 = s12, x13 = s13, x14 = s14, x15 = s15;
+        for (int r = 0; r < 10; ++r) {
+            AVX2_QR(x0, x4, x8, x12);
+            AVX2_QR(x1, x5, x9, x13);
+            AVX2_QR(x2, x6, x10, x14);
+            AVX2_QR(x3, x7, x11, x15);
+            AVX2_QR(x0, x5, x10, x15);
+            AVX2_QR(x1, x6, x11, x12);
+            AVX2_QR(x2, x7, x8, x13);
+            AVX2_QR(x3, x4, x9, x14);
         }
+        x0 = _mm256_add_epi32(x0, s0);   x1 = _mm256_add_epi32(x1, s1);
+        x2 = _mm256_add_epi32(x2, s2);   x3 = _mm256_add_epi32(x3, s3);
+        x4 = _mm256_add_epi32(x4, s4);   x5 = _mm256_add_epi32(x5, s5);
+        x6 = _mm256_add_epi32(x6, s6);   x7 = _mm256_add_epi32(x7, s7);
+        x8 = _mm256_add_epi32(x8, s8);   x9 = _mm256_add_epi32(x9, s9);
+        x10 = _mm256_add_epi32(x10, s10); x11 = _mm256_add_epi32(x11, s11);
+        x12 = _mm256_add_epi32(x12, s12); x13 = _mm256_add_epi32(x13, s13);
+        x14 = _mm256_add_epi32(x14, s14); x15 = _mm256_add_epi32(x15, s15);
+
+        AVX2_XOR_ROW(x0, x1, x2, x3, 0);
+        AVX2_XOR_ROW(x4, x5, x6, x7, 16);
+        AVX2_XOR_ROW(x8, x9, x10, x11, 32);
+        AVX2_XOR_ROW(x12, x13, x14, x15, 48);
+
+        st[12] += 8u;
+        off += 512u;
     }
+#undef AVX2_XOR_ROW
+#undef AVX2_QR
 
-    uint8_t lens[16];
-    store64_be(lens, (uint64_t)aad_len * 8ull);
-    store64_be(lens + 8, (uint64_t)len * 8ull);
-    ghash_update_ni(&y, h, bswap, lens, 16);
-    __m128i t = _mm_xor_si128(_mm_shuffle_epi8(y, bswap), e_j0);
-    _mm_storeu_si128((__m128i *)tag, t);
-    xksm__memzero(rk, sizeof rk);
-}
-#endif
-
-static void aes256_gcm_crypt_scalar(const uint8_t key[32], const uint8_t nonce[12],
-                                    const uint8_t *aad, size_t aad_len, const uint8_t *in,
-                                    size_t len, uint8_t *out, uint8_t tag[16], int encrypt)
-{
-    uint8_t rk[240];
-    aes256_expand_scalar(key, rk);
-    uint8_t zero[16] = {0}, h[16], j0[16], e_j0[16], y[16] = {0};
-    aes256_enc_block_scalar(rk, zero, h);
-    memcpy(j0, nonce, 12);
-    store32_be(j0 + 12, 1u);
-    aes256_enc_block_scalar(rk, j0, e_j0);
-
-    if (aad_len)
-        ghash_update_scalar(y, h, aad, aad_len);
-
-    uint32_t ctr = 2u;
-    size_t off = 0;
+    uint8_t ks[64];
     while (off < len) {
-        store32_be(j0 + 12, ctr++);
-        uint8_t ks[16], ctb[16] = {0};
-        aes256_enc_block_scalar(rk, j0, ks);
+        chacha20_block_scalar(st, ks);
+        st[12] += 1u;
         size_t take = len - off;
-        if (take > 16)
-            take = 16;
-        for (size_t i = 0; i < take; ++i) {
-            uint8_t ib = in[off + i];
-            uint8_t ob = (uint8_t)(ib ^ ks[i]);
-            out[off + i] = ob;
-            ctb[i] = encrypt ? ob : ib;
-        }
-        ghash_update_scalar(y, h, ctb, take);
-        xksm__memzero(ks, sizeof ks);
+        if (take > 64u)
+            take = 64u;
+        for (size_t i = 0; i < take; ++i)
+            out[off + i] = (uint8_t)(in[off + i] ^ ks[i]);
         off += take;
     }
-
-    uint8_t lens[16];
-    store64_be(lens, (uint64_t)aad_len * 8ull);
-    store64_be(lens + 8, (uint64_t)len * 8ull);
-    ghash_update_scalar(y, h, lens, 16);
-    for (int i = 0; i < 16; ++i)
-        tag[i] = (uint8_t)(y[i] ^ e_j0[i]);
-    xksm__memzero(rk, sizeof rk);
-    xksm__memzero(h, sizeof h);
-    xksm__memzero(e_j0, sizeof e_j0);
+    xksm__memzero(ks, sizeof ks);
+    xksm__memzero(st, sizeof st);
 }
-
-const char *xksm__aes_gcm_kernel(void)
-{
-#if XKSM_HAVE_X86_AESNI
-    return cpu_has_aesni_pclmul() ? "aesni+pclmul" : "scalar";
-#else
-    return "scalar";
 #endif
+
+static void chacha20_xor_scalar(const uint8_t key[32], uint32_t ctr, const uint8_t nonce[12],
+                                const uint8_t *in, uint8_t *out, size_t len)
+{
+    uint32_t st[16];
+    chacha20_init_state(st, key, ctr, nonce);
+    uint8_t ks[64];
+    size_t off = 0;
+    while (off < len) {
+        chacha20_block_scalar(st, ks);
+        st[12] += 1u;
+        size_t take = len - off;
+        if (take > 64u)
+            take = 64u;
+        for (size_t i = 0; i < take; ++i)
+            out[off + i] = (uint8_t)(in[off + i] ^ ks[i]);
+        off += take;
+    }
+    xksm__memzero(ks, sizeof ks);
+    xksm__memzero(st, sizeof st);
 }
 
-void xksm__aes256_gcm_seal(const uint8_t key[32], const uint8_t nonce[12], const uint8_t *aad,
-                           size_t aad_len, const uint8_t *pt, size_t pt_len, uint8_t *ct,
-                           uint8_t tag[16])
+static void chacha20_xor(const uint8_t key[32], uint32_t ctr, const uint8_t nonce[12],
+                         const uint8_t *in, uint8_t *out, size_t len)
 {
-#if XKSM_HAVE_X86_AESNI
-    if (cpu_has_aesni_pclmul()) {
-        aes256_gcm_crypt_ni(key, nonce, aad, aad_len, pt, pt_len, ct, tag, 1);
+    if (!len)
+        return;
+#if XKSM_HAVE_X86_AVX2
+    if (len >= 512u && cpu_has_avx2_chacha()) {
+        chacha20_xor_avx2(key, ctr, nonce, in, out, len);
         return;
     }
 #endif
-    aes256_gcm_crypt_scalar(key, nonce, aad, aad_len, pt, pt_len, ct, tag, 1);
+    chacha20_xor_scalar(key, ctr, nonce, in, out, len);
 }
 
-int xksm__aes256_gcm_open(const uint8_t key[32], const uint8_t nonce[12], const uint8_t *aad,
-                          size_t aad_len, const uint8_t *ct, size_t ct_len, const uint8_t tag[16],
-                          uint8_t *pt)
+/* Constant-time Poly1305 (radix-2^26, zero lookup tables, RFC 8439) */
+typedef struct poly1305_ctx {
+    uint32_t r[5];
+    uint32_t h[5];
+    uint32_t pad[4];
+    uint8_t buf[16];
+    size_t leftover;
+} poly1305_ctx;
+
+static void poly1305_init(poly1305_ctx *st, const uint8_t key[32])
+{
+    st->r[0] = load32_le(key + 0) & 0x3ffffffu;
+    st->r[1] = (load32_le(key + 3) >> 2) & 0x3ffff03u;
+    st->r[2] = (load32_le(key + 6) >> 4) & 0x3ffc0ffu;
+    st->r[3] = (load32_le(key + 9) >> 6) & 0x3f03fffu;
+    st->r[4] = (load32_le(key + 12) >> 8) & 0x00fffffu;
+    st->h[0] = st->h[1] = st->h[2] = st->h[3] = st->h[4] = 0u;
+    st->pad[0] = load32_le(key + 16);
+    st->pad[1] = load32_le(key + 20);
+    st->pad[2] = load32_le(key + 24);
+    st->pad[3] = load32_le(key + 28);
+    st->leftover = 0;
+}
+
+static void poly1305_blocks(poly1305_ctx *st, const uint8_t *m, size_t bytes, uint32_t hibit)
+{
+    const uint32_t r0 = st->r[0], r1 = st->r[1], r2 = st->r[2], r3 = st->r[3], r4 = st->r[4];
+    const uint32_t s1 = r1 * 5u, s2 = r2 * 5u, s3 = r3 * 5u, s4 = r4 * 5u;
+    uint32_t h0 = st->h[0], h1 = st->h[1], h2 = st->h[2], h3 = st->h[3], h4 = st->h[4];
+
+    while (bytes >= 16u) {
+        h0 += load32_le(m + 0) & 0x3ffffffu;
+        h1 += (load32_le(m + 3) >> 2) & 0x3ffffffu;
+        h2 += (load32_le(m + 6) >> 4) & 0x3ffffffu;
+        h3 += (load32_le(m + 9) >> 6) & 0x3ffffffu;
+        h4 += (load32_le(m + 12) >> 8) | hibit;
+
+        uint64_t d0 = (uint64_t)h0 * r0 + (uint64_t)h1 * s4 + (uint64_t)h2 * s3 +
+                      (uint64_t)h3 * s2 + (uint64_t)h4 * s1;
+        uint64_t d1 = (uint64_t)h0 * r1 + (uint64_t)h1 * r0 + (uint64_t)h2 * s4 +
+                      (uint64_t)h3 * s3 + (uint64_t)h4 * s2;
+        uint64_t d2 = (uint64_t)h0 * r2 + (uint64_t)h1 * r1 + (uint64_t)h2 * r0 +
+                      (uint64_t)h3 * s4 + (uint64_t)h4 * s3;
+        uint64_t d3 = (uint64_t)h0 * r3 + (uint64_t)h1 * r2 + (uint64_t)h2 * r1 +
+                      (uint64_t)h3 * r0 + (uint64_t)h4 * s4;
+        uint64_t d4 = (uint64_t)h0 * r4 + (uint64_t)h1 * r3 + (uint64_t)h2 * r2 +
+                      (uint64_t)h3 * r1 + (uint64_t)h4 * r0;
+
+        uint32_t c;
+        c = (uint32_t)(d0 >> 26); h0 = (uint32_t)d0 & 0x3ffffffu;
+        d1 += c; c = (uint32_t)(d1 >> 26); h1 = (uint32_t)d1 & 0x3ffffffu;
+        d2 += c; c = (uint32_t)(d2 >> 26); h2 = (uint32_t)d2 & 0x3ffffffu;
+        d3 += c; c = (uint32_t)(d3 >> 26); h3 = (uint32_t)d3 & 0x3ffffffu;
+        d4 += c; c = (uint32_t)(d4 >> 26); h4 = (uint32_t)d4 & 0x3ffffffu;
+        h0 += c * 5u; c = h0 >> 26; h0 &= 0x3ffffffu;
+        h1 += c;
+
+        m += 16;
+        bytes -= 16u;
+    }
+    st->h[0] = h0; st->h[1] = h1; st->h[2] = h2; st->h[3] = h3; st->h[4] = h4;
+}
+
+static void poly1305_update(poly1305_ctx *st, const uint8_t *m, size_t bytes)
+{
+    if (st->leftover) {
+        size_t want = 16u - st->leftover;
+        if (want > bytes)
+            want = bytes;
+        memcpy(st->buf + st->leftover, m, want);
+        bytes -= want;
+        m += want;
+        st->leftover += want;
+        if (st->leftover < 16u)
+            return;
+        poly1305_blocks(st, st->buf, 16u, 1u << 24);
+        st->leftover = 0;
+    }
+    if (bytes >= 16u) {
+        size_t full = bytes & ~(size_t)15u;
+        poly1305_blocks(st, m, full, 1u << 24);
+        m += full;
+        bytes -= full;
+    }
+    if (bytes) {
+        memcpy(st->buf, m, bytes);
+        st->leftover = bytes;
+    }
+}
+
+static void poly1305_pad16(poly1305_ctx *st)
+{
+    if (st->leftover) {
+        static const uint8_t zeros[16] = {0};
+        poly1305_update(st, zeros, 16u - st->leftover);
+    }
+}
+
+static void poly1305_finish(poly1305_ctx *st, uint8_t mac[16])
+{
+    if (st->leftover) {
+        st->buf[st->leftover++] = 1u;
+        while (st->leftover < 16u)
+            st->buf[st->leftover++] = 0u;
+        poly1305_blocks(st, st->buf, 16u, 0u);
+    }
+    uint32_t h0 = st->h[0], h1 = st->h[1], h2 = st->h[2], h3 = st->h[3], h4 = st->h[4];
+    uint32_t c;
+    c = h1 >> 26; h1 &= 0x3ffffffu;
+    h2 += c; c = h2 >> 26; h2 &= 0x3ffffffu;
+    h3 += c; c = h3 >> 26; h3 &= 0x3ffffffu;
+    h4 += c; c = h4 >> 26; h4 &= 0x3ffffffu;
+    h0 += c * 5u; c = h0 >> 26; h0 &= 0x3ffffffu;
+    h1 += c;
+
+    /* Constant-time conditional subtraction of p = 2^130 - 5 */
+    uint32_t g0 = h0 + 5u; c = g0 >> 26; g0 &= 0x3ffffffu;
+    uint32_t g1 = h1 + c;  c = g1 >> 26; g1 &= 0x3ffffffu;
+    uint32_t g2 = h2 + c;  c = g2 >> 26; g2 &= 0x3ffffffu;
+    uint32_t g3 = h3 + c;  c = g3 >> 26; g3 &= 0x3ffffffu;
+    uint32_t g4 = h4 + c - (1u << 26);
+    uint32_t mask = (g4 >> 31) - 1u;
+    g0 &= mask; g1 &= mask; g2 &= mask; g3 &= mask; g4 &= mask;
+    mask = ~mask;
+    h0 = (h0 & mask) | g0;
+    h1 = (h1 & mask) | g1;
+    h2 = (h2 & mask) | g2;
+    h3 = (h3 & mask) | g3;
+    h4 = (h4 & mask) | g4;
+
+    h0 = (h0 | (h1 << 26)) & 0xffffffffu;
+    h1 = ((h1 >> 6) | (h2 << 20)) & 0xffffffffu;
+    h2 = ((h2 >> 12) | (h3 << 14)) & 0xffffffffu;
+    h3 = ((h3 >> 18) | (h4 << 8)) & 0xffffffffu;
+
+    uint64_t f;
+    f = (uint64_t)h0 + st->pad[0];                h0 = (uint32_t)f;
+    f = (uint64_t)h1 + st->pad[1] + (f >> 32);    h1 = (uint32_t)f;
+    f = (uint64_t)h2 + st->pad[2] + (f >> 32);    h2 = (uint32_t)f;
+    f = (uint64_t)h3 + st->pad[3] + (f >> 32);    h3 = (uint32_t)f;
+
+    store32_le(mac + 0, h0);
+    store32_le(mac + 4, h1);
+    store32_le(mac + 8, h2);
+    store32_le(mac + 12, h3);
+    xksm__memzero(st, sizeof *st);
+}
+
+static void poly1305_aead_tag(const uint8_t key[32], const uint8_t nonce[12], const uint8_t *aad,
+                              size_t aad_len, const uint8_t *ct, size_t ct_len, uint8_t tag[16])
+{
+    uint32_t s0[16];
+    uint8_t otk[64];
+    chacha20_init_state(s0, key, 0u, nonce);
+    chacha20_block_scalar(s0, otk);
+
+    poly1305_ctx p;
+    poly1305_init(&p, otk);
+    if (aad && aad_len) {
+        poly1305_update(&p, aad, aad_len);
+        poly1305_pad16(&p);
+    }
+    if (ct && ct_len) {
+        poly1305_update(&p, ct, ct_len);
+        poly1305_pad16(&p);
+    }
+    uint8_t lens[16];
+    store64_le(lens, (uint64_t)aad_len);
+    store64_le(lens + 8, (uint64_t)ct_len);
+    poly1305_update(&p, lens, 16u);
+    poly1305_finish(&p, tag);
+    xksm__memzero(otk, sizeof otk);
+    xksm__memzero(s0, sizeof s0);
+}
+
+const char *xksm__aead_kernel(void)
+{
+#if XKSM_HAVE_X86_AVX2
+    return cpu_has_avx2_chacha() ? "chacha20-poly1305-avx2" : "chacha20-poly1305-scalar";
+#else
+    return "chacha20-poly1305-scalar";
+#endif
+}
+
+void xksm__chacha20_poly1305_seal(const uint8_t key[32], const uint8_t nonce[12],
+                                  const uint8_t *aad, size_t aad_len, const uint8_t *pt,
+                                  size_t pt_len, uint8_t *ct, uint8_t tag[16])
+{
+    if (pt && ct && pt_len)
+        chacha20_xor(key, 1u, nonce, pt, ct, pt_len);
+    poly1305_aead_tag(key, nonce, aad, aad_len, ct, pt_len, tag);
+}
+
+int xksm__chacha20_poly1305_open(const uint8_t key[32], const uint8_t nonce[12],
+                                 const uint8_t *aad, size_t aad_len, const uint8_t *ct,
+                                 size_t ct_len, const uint8_t tag[16], uint8_t *pt)
 {
     uint8_t expected[16];
-#if XKSM_HAVE_X86_AESNI
-    if (cpu_has_aesni_pclmul())
-        aes256_gcm_crypt_ni(key, nonce, aad, aad_len, ct, ct_len, pt, expected, 0);
-    else
-        aes256_gcm_crypt_scalar(key, nonce, aad, aad_len, ct, ct_len, pt, expected, 0);
-#else
-    aes256_gcm_crypt_scalar(key, nonce, aad, aad_len, ct, ct_len, pt, expected, 0);
-#endif
-    int ok = xksm__ct_eq(expected, tag, 16);
+    poly1305_aead_tag(key, nonce, aad, aad_len, ct, ct_len, expected);
+    int ok = xksm__ct_eq(expected, tag, 16u);
     xksm__memzero(expected, sizeof expected);
-    if (!ok && pt && ct_len)
-        xksm__memzero(pt, ct_len);
-    return ok;
+    if (!ok) {
+        if (pt && ct_len)
+            xksm__memzero(pt, ct_len);
+        return 0;
+    }
+    if (ct && pt && ct_len)
+        chacha20_xor(key, 1u, nonce, ct, pt, ct_len);
+    return 1;
 }
 
 /* ==== 3. NIST FIPS 203: ML-KEM-1024 (Category 5, k=4, q=3329, eta1=eta2=2, du=11, dv=5) = */
@@ -1230,7 +1267,7 @@ xksm_status xksm_mlkem1024_decaps(const uint8_t dk[3168], const uint8_t ct[1568]
     return xksm__mlkem1024_decaps_internal(dk, ct, ss) ? XKSM_OK : XKSM_EINVAL;
 }
 
-/* ==== 4. XKSMENC2 CNSA 2.0 Streaming Authenticated File Encryption ====================== */
+/* ==== 4. XKSMENC3 CNSA 2.0 Streaming Authenticated File Encryption ====================== */
 static void make_chunk_nonce(const uint8_t base[12], uint64_t idx, uint8_t out[12])
 {
     memcpy(out, base, 12);
@@ -1249,10 +1286,10 @@ static void make_chunk_aad(const uint8_t hdr_hash[64], uint64_t idx, uint32_t pt
     out[76] = is_final;
 }
 
-static void derive_pq_aes_key(const uint8_t ss[32], const uint8_t kem_ct[1568],
+static void derive_pq_aead_key(const uint8_t ss[32], const uint8_t kem_ct[1568],
                               const uint8_t salt[32], uint8_t out_key[32])
 {
-    static const char k_dom[] = "XKSM-CNSA2-MLKEM1024-AES256GCM";
+    static const char k_dom[] = "XKSM-PQC-MLKEM1024-CHACHA20POLY1305";
     uint8_t digest[64];
     xksm_sha3_ctx c;
     xksm__sha3_init(&c, 72, 0x06u);
@@ -1351,7 +1388,7 @@ static xksm_status encrypt_stream(const char *src_path, const char *dst_path, co
         uint8_t nonce[12], aad[77], tag[16], len_le[4];
         make_chunk_nonce(base_nonce, idx, nonce);
         make_chunk_aad(hdr_hash, idx, (uint32_t)n, (uint8_t)is_final, aad);
-        xksm__aes256_gcm_seal(key, nonce, aad, sizeof aad, pt, n, ct, tag);
+        xksm__chacha20_poly1305_seal(key, nonce, aad, sizeof aad, pt, n, ct, tag);
         store32_le(len_le, (uint32_t)n);
         if (fwrite(len_le, 1, 4, out) != 4 || (n && fwrite(ct, 1, n, out) != n) ||
             fwrite(tag, 1, 16, out) != 16) {
@@ -1449,7 +1486,7 @@ static xksm_status decrypt_stream(FILE *in, const char *dst_path, const uint8_t 
         uint8_t nonce[12], aad[77];
         make_chunk_nonce(base_nonce, idx, nonce);
         make_chunk_aad(hdr_hash, idx, clen, (uint8_t)is_final, aad);
-        if (!xksm__aes256_gcm_open(key, nonce, aad, sizeof aad, ct, clen, tag, pt)) {
+        if (!xksm__chacha20_poly1305_open(key, nonce, aad, sizeof aad, ct, clen, tag, pt)) {
             rc = XKSM_ECORRUPT;
             goto fail;
         }
@@ -1505,7 +1542,7 @@ xksm_status xksm_encrypt_file_pq(const char *src_path, const char *dst_path,
     xksm_status s = xksm_mlkem1024_encaps(ek, hdr + XKSM_ENC_BASE_HDR_LEN, ss);
     if (s != XKSM_OK)
         return s;
-    derive_pq_aes_key(ss, hdr + XKSM_ENC_BASE_HDR_LEN, hdr + 16, key);
+    derive_pq_aead_key(ss, hdr + XKSM_ENC_BASE_HDR_LEN, hdr + 16, key);
     xksm__memzero(ss, sizeof ss);
     s = encrypt_stream(src_path, dst_path, hdr, sizeof hdr, hdr + 48, key);
     xksm__memzero(key, sizeof key);
@@ -1535,7 +1572,7 @@ xksm_status xksm_decrypt_file_pq(const char *src_path, const char *dst_path,
         fclose(in);
         return XKSM_EINVAL;
     }
-    derive_pq_aes_key(ss, hdr + XKSM_ENC_BASE_HDR_LEN, hdr + 16, key);
+    derive_pq_aead_key(ss, hdr + XKSM_ENC_BASE_HDR_LEN, hdr + 16, key);
     xksm__memzero(ss, sizeof ss);
     xksm__sha3_512(hdr, sizeof hdr, hdr_hash);
     xksm_status s = decrypt_stream(in, dst_path, hdr_hash, hdr + 48, key);

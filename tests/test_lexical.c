@@ -24,7 +24,7 @@ static xksm_id add(xksm *x, const char *ns, xksm_category cat, const char *t)
 static int run(xksm *x, const char *q, xksm_match m, const char *ns, uint32_t cats,
                xksm_id *ids, xksm_search_result *keep)
 {
-    xksm_search_opts o = {ns, cats, m, 10};
+    xksm_search_opts o = {ns, cats, m, 10, 0};
     xksm_search_result r;
     if (xksm_search(x, q, &o, &r) != XKSM_OK)
         return -1;
@@ -118,7 +118,7 @@ int main(int argc, char **argv)
     /* RAW: syntax honoured, malformed syntax returns XKSM_EINVAL */
     n = run(x, "3090 NOT ctest", XKSM_MATCH_RAW, NULL, 0, ids, NULL);
     CHECK(n == 2 && has(ids, n, a) && has(ids, n, c));
-    xksm_search_opts raw = {NULL, 0, XKSM_MATCH_RAW, 10};
+    xksm_search_opts raw = {NULL, 0, XKSM_MATCH_RAW, 10, 0};
     CHECK(xksm_search(x, "ctest AND NOT", &raw, &r) == XKSM_EINVAL);
     CHECK(r.count == 0 && r.hits == NULL);
 
@@ -127,7 +127,7 @@ int main(int argc, char **argv)
                              "{text}: ctest", "a\"\"b", "---*", "***", "!!!*", "---* ctest"};
     int errors = 0;
     for (size_t i = 0; i < sizeof hostile / sizeof *hostile; ++i) {
-        xksm_search_opts any = {NULL, 0, XKSM_MATCH_ANY, 10};
+        xksm_search_opts any = {NULL, 0, XKSM_MATCH_ANY, 10, 0};
         xksm_status s = xksm_search(x, hostile[i], &any, &r);
         errors += s != XKSM_OK && s != XKSM_EINVAL;
         if (s == XKSM_OK)
@@ -140,7 +140,7 @@ int main(int argc, char **argv)
     CHECK(n == 0);
 
     /* limits and validation */
-    xksm_search_opts any = {NULL, 0, XKSM_MATCH_ANY, 10};
+    xksm_search_opts any = {NULL, 0, XKSM_MATCH_ANY, 10, 0};
     CHECK(xksm_search(x, "   ", &any, &r) == XKSM_EINVAL);
     CHECK(xksm_search(x, "bad \xC0\x80", &any, &r) == XKSM_EINVAL);
     char many[1024] = {0};
@@ -194,13 +194,13 @@ int main(int argc, char **argv)
         qs[t].ns = NEXT() % 2 ? nss[NEXT() % 3] : NULL;
         qs[t].cats = NEXT() % 2 ? (uint32_t)(1 + NEXT() % 63) : 0;
         qs[t].lim = 1 + (size_t)(NEXT() % 20);
-        xksm_search_opts so = {qs[t].ns, qs[t].cats, qs[t].m, qs[t].lim};
+        xksm_search_opts so = {qs[t].ns, qs[t].cats, qs[t].m, qs[t].lim, 0};
         CHECK(xksm_search(x, qs[t].q, &so, &qs[t].tail_res) == XKSM_OK);
     }
     CHECK(xksm_lex_rebuild(x) == XKSM_OK);
     int diffs = 0;
     for (int t = 0; t < 100; ++t) {
-        xksm_search_opts so = {qs[t].ns, qs[t].cats, qs[t].m, qs[t].lim};
+        xksm_search_opts so = {qs[t].ns, qs[t].cats, qs[t].m, qs[t].lim, 0};
         xksm_search_result idx_res;
         CHECK(xksm_search(x, qs[t].q, &so, &idx_res) == XKSM_OK);
         if (idx_res.count != qs[t].tail_res.count) {

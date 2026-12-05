@@ -19,9 +19,9 @@
   `tui/src/termshim.c`. Links `libxksm.a` through `include/xksm.h` (`tui/src/ffi.rs` mirrors C
   structs and status codes field for field; keep them in sync). Verify with
   `cd tui && cargo clippy --offline --locked --all-targets -- -D warnings` and `ctest -R tui_`.
-- Cryptography (`src/core/crypto.c`): pure C17 zero-dependency NSA CNSA 2.0 (`ML-KEM-1024`
-  FIPS 203 Cat-5 + `AES-256-GCM` AES-NI/PCLMULQDQ or scalar + `SHA3-512` FIPS 202) in
-  `XKSMENC2` wrapping single-file `.art` (`ARTARC01`) archives; never introduce external crypto
+- Cryptography (`src/core/crypto.c`): pure C17 zero-dependency post-quantum (`ML-KEM-1024`
+  FIPS 203 Cat-5 + `ChaCha20-Poly1305` RFC 8439 AVX2 8-block SIMD or scalar + `SHA3-512` FIPS 202) in
+  `XKSMENC3` wrapping single-file `.art` (`ARTARC01`) archives; never introduce external crypto
   library dependencies.
 - Persistent configuration (`src/core/config.c`): `~/.config/xks-memory/config.ini` is shared
   across CLI, hooks, MCP, and `xksm-tui` Tab 8; environment variables override `config.ini`.
@@ -36,7 +36,7 @@
   two pools per handle (recall and embedding), 4 workers each by default, 1..128
   (`config.ini` or `XKSM_THREADS` / `XKSM_EMBED_THREADS`).
 - Host-CPU 4-tier F16 VEX SIMD dispatch: runtime CPUID selects `avx2+fma+f16c` -> `sse3+f16c`
-  -> `sse3` -> `scalar` (reported by `xksm_simd_name()`), plus SHA-NI and AES-NI+PCLMULQDQ.
+  -> `sse3` -> `scalar` (reported by `xksm_simd_name()`), plus SHA-NI and AVX2 ChaCha20-Poly1305.
   Every SIMD kernel has a scalar reference, is parity-tested against it, and is kept only if
   measured faster.
 - Optional OpenCL GPU rSVD (`backends/opencl/`, CMake `XKSM_OPENCL`, auto-detected) must never

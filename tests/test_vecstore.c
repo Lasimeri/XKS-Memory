@@ -63,7 +63,7 @@ int main(int argc, char **argv)
 
     /* self-query: itself first, cosine about 1 */
     xksm_search_result r;
-    xksm_vector_opts o = {NULL, 0, 10, 100};
+    xksm_vector_opts o = {NULL, 0, 10, 100, 0};
     CHECK(xksm_vector_search(x, "m64", vec[123], D, &o, &r) == XKSM_OK);
     CHECK(r.count == 10 && r.hits[0].id == id[123] && fabs(r.hits[0].score - 1.0) < 2e-3);
     for (size_t i = 1; i < r.count; ++i)
@@ -130,7 +130,7 @@ int main(int argc, char **argv)
     CHECK(xksm_vector_put(x, id[1], "small", moved, 8) == XKSM_OK); /* own dim per model */
 
     /* filters */
-    xksm_vector_opts fa = {"a", 1u << XKSM_CAT_SEMANTIC, 10, 100};
+    xksm_vector_opts fa = {"a", 1u << XKSM_CAT_SEMANTIC, 10, 100, 0};
     CHECK(xksm_vector_search(x, "m64", vec[60], D, &fa, &r) == XKSM_OK);
     int wrong = 0;
     for (size_t h = 0; h < r.count; ++h) {

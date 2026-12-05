@@ -744,6 +744,8 @@ impl Store {
             after_us,
             before_us,
             recency_half_life_days: recency_days,
+            as_of_us: 0,
+            budget_us: 0,
         };
         let mut r = xksm_hybrid_result { hits: ptr::null_mut(), count: 0 };
         self.check(unsafe { xksm_semantic_recall(self.db, cq.as_ptr(), ptr::null(), &ho, &mut r) })?;
@@ -771,6 +773,7 @@ impl Store {
             categories: 0,
             match_: 0,
             limit,
+            as_of_us: 0,
         };
         let mut r = xksm_search_result { hits: ptr::null_mut(), count: 0 };
         self.check(unsafe { xksm_search(self.db, cq.as_ptr(), &so, &mut r) })?;

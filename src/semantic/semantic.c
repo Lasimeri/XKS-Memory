@@ -9,6 +9,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "internal.h"
 #include "pool.h"
+#include "../scheduler/scheduler.h"
 
 #include "../vector/backend.h"
 #include "../vector/kernels.h"
@@ -1668,6 +1669,7 @@ xksm_status xksm_semantic_port_set(xksm *x, const char *path)
 typedef struct recall_ctx {
     const char *text;
     const xksm_expand_opts *xo;
+    uint64_t budget_us;
 } recall_ctx;
 
 static xksm_status recall_vector_side(xksm *x, void *ctx, const xksm_vector_opts *vo,
@@ -1681,11 +1683,20 @@ static xksm_status recall_vector_side(xksm *x, void *ctx, const xksm_vector_opts
     float *q = malloc(sizeof *q * dim);
     if (!q)
         return XKSM_ENOMEM;
-    if (!x->port)
-        (void)ensure_port(x); /* a recorded port that cannot be read: recall without it */
-    xksm_status rc = x->port ? xksm_semantic_embed_expanded(x, c->text, strlen(c->text), c->xo, q,
-                                                            dim, NULL)
-                             : xksm_semantic_embed(x, c->text, strlen(c->text), q, dim);
+    xksm_sched_plan plan;
+    xksm__sched_plan(x, c->text, 1, 1, x->port != NULL, c->budget_us, &plan);
+    xksm_status rc;
+    if (x->port && !plan.skip_port) {
+        size_t expanded = 0;
+        double tp0 = xksm__now_s();
+        rc = xksm_semantic_embed_expanded(x, c->text, strlen(c->text), c->xo, q, dim, &expanded);
+        xksm__sched_record(x->sched, XKSM_STAGE_PORT_EXPAND, (xksm__now_s() - tp0) * 1e6,
+                           expanded ? (uint64_t)expanded : 1);
+    } else {
+        if (x->port && plan.skip_port)
+            xksm__sched_record_skip(x->sched, XKSM_STAGE_PORT_EXPAND);
+        rc = xksm_semantic_embed(x, c->text, strlen(c->text), q, dim);
+    }
     if (rc == XKSM_OK)
         rc = xksm_vector_search(x, XKSM_SEMANTIC_MODEL, q, dim, vo, out);
     else if (rc == XKSM_EINVAL) /* no known or related word: the lexical list alone */
@@ -1699,7 +1710,9 @@ xksm_status xksm_semantic_recall(xksm *x, const char *text, const xksm_expand_op
 {
     if (!x || !text || !out)
         return XKSM_EINVAL;
-    recall_ctx c = {text, xo};
+    if (!x->port)
+        (void)ensure_port(x); /* load on main thread before concurrent dispatch */
+    recall_ctx c = {text, xo, ho ? ho->budget_us : 0};
     return xksm__hybrid_concurrent(x, text, ho, recall_vector_side, &c, 1, out);
 }
 
@@ -1708,7 +1721,9 @@ xksm_status xksm__semantic_recall_nosnip(xksm *x, const char *text, const xksm_e
 {
     if (!x || !text || !out)
         return XKSM_EINVAL;
-    recall_ctx c = {text, xo};
+    if (!x->port)
+        (void)ensure_port(x);
+    recall_ctx c = {text, xo, ho ? ho->budget_us : 0};
     return xksm__hybrid_concurrent(x, text, ho, recall_vector_side, &c, 0, out);
 }
 

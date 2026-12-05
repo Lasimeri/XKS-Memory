@@ -68,8 +68,8 @@ int main(int argc, char **argv)
         snprintf(q, sizeof q, "w%02d w%02d", (int)(next() % 25), (int)(next() % 25));
         const float *qv = v[next() % N];
         xksm_search_result L, V;
-        xksm_search_opts so = {NULL, 0, XKSM_MATCH_ANY, 50};
-        xksm_vector_opts vo = {NULL, 0, 50, 0};
+        xksm_search_opts so = {NULL, 0, XKSM_MATCH_ANY, 50, 0};
+        xksm_vector_opts vo = {NULL, 0, 50, 0, 0};
         CHECK(xksm_search(x, q, &so, &L) == XKSM_OK);
         CHECK(xksm_vector_search(x, "e32", qv, D, &vo, &V) == XKSM_OK);
         ref r[100];
@@ -108,7 +108,7 @@ int main(int argc, char **argv)
     /* single list and zero weight: fused order equals that list's order */
     xksm_hybrid_result H;
     xksm_search_result L, V;
-    xksm_search_opts so = {NULL, 0, XKSM_MATCH_ANY, 10};
+    xksm_search_opts so = {NULL, 0, XKSM_MATCH_ANY, 10, 0};
     CHECK(xksm_search(x, "w03 w07", &so, &L) == XKSM_OK);
     xksm_hybrid_opts only_text = {0};
     only_text.w_lexical = 1.0; /* w_vector 0: vector list not run */
@@ -119,7 +119,7 @@ int main(int argc, char **argv)
     CHECK(order_bad == 0);
     xksm_hybrid_free(&H);
     xksm_search_free(&L);
-    xksm_vector_opts vo = {NULL, 0, 10, 0};
+    xksm_vector_opts vo = {NULL, 0, 10, 0, 0};
     CHECK(xksm_vector_search(x, "e32", v[9], D, &vo, &V) == XKSM_OK);
     CHECK(xksm_hybrid_search(x, NULL, "e32", v[9], D, NULL, &H) == XKSM_OK);
     order_bad = H.count != V.count;

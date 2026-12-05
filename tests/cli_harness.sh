@@ -431,7 +431,7 @@ check "cross-harness off isolates captest from omp" 0 "$(printf '%s\n' "$xh_off"
 check "cross-harness project pulls omp matching cwd" 1 "$(printf '%s\n' "$xh_proj" | grep -c 'shared project note' || true)"
 check "cross-harness project excludes trace namespace" 0 "$(printf '%s\n' "$xh_proj" | grep -c 'trace tool output' || true)"
 
-# Explicit offline CNSA 2.0 ML-KEM-1024 + AES-256-GCM local backup, SHA3-512SUMS, verify, merge, disk export
+# Explicit offline ML-KEM-1024 + ChaCha20-Poly1305 local backup, SHA3-512SUMS, verify, merge, disk export
 PQ_PRE="$D/cnsa2_key"
 rm -f "${PQ_PRE}.pub" "${PQ_PRE}.key"
 "$X" backup --gen-pq-key "$PQ_PRE" > /dev/null

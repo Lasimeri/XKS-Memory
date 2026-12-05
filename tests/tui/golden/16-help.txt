@@ -32,7 +32,7 @@
 │                                  │                                                                                                                                │                                  │
 │                                  │8 Config    Left/Right or -/+ adjust   Enter edit   a auto-threads   r reset defaults   s save+apply                            │                                  │
 │                                  │                                                                                                                                │                                  │
-│                                  │Security    100% local Artichoke store; ML-KEM-1024 + AES-256-GCM + SHA3-512; mode 0600/0700 private                            │                                  │
+│                                  │Security    100% local Artichoke store; ML-KEM-1024 + ChaCha20-Poly1305 + SHA3-512; mode 0600/0700 private                      │                                  │
 │                                  │                                                                                                                                │                                  │
 │                                  │                                                                                                                                │                                  │
 │                                  └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘                                  │

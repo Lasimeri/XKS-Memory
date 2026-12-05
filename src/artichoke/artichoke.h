@@ -88,6 +88,17 @@ typedef struct art_source_rec {
     uint32_t pad;
 } art_source_rec;
 
+/* On-disk temporal validity & lineage record (exact 32 bytes, 2 per cache line,
+ * optional mmap slab lineage.idx indexed by slot = id - 1). */
+typedef struct art_lineage_rec {
+    int64_t valid_from_us;   /* 0 = fall back to event_us / created_us */
+    int64_t valid_until_us;  /* 0 = open validity interval [valid_from, +inf) */
+    int64_t superseded_by;   /* 0 = current; >0 = newer replacement memory id */
+    int64_t consolidated_to; /* 0 = standalone; >0 = consolidated summary memory id */
+} art_lineage_rec;
+
+_Static_assert(sizeof(art_lineage_rec) == 32, "art_lineage_rec must be exactly 32 bytes");
+
 typedef struct art_db art_db;
 
 /* Open or create an Artichoke database directory (mode 0700, files 0600).
@@ -125,6 +136,11 @@ xksm_status art_memory_find_dedup(art_db *db, const char *ns, const uint8_t sha2
                                   int64_t *id_out);
 xksm_status art_memory_get(art_db *db, int64_t id, xksm_memory *out);
 xksm_status art_memory_delete(art_db *db, int64_t id);
+xksm_status art_memory_set_state(art_db *db, int64_t id, xksm_state new_state,
+                                 int64_t valid_until_us);
+xksm_status art_lineage_get(art_db *db, int64_t id, xksm_memory_lineage *out);
+xksm_status art_lineage_set(art_db *db, int64_t id, const art_lineage_rec *rec);
+xksm_status art_lineage_chain(art_db *db, int64_t id, xksm_id **ids_out, size_t *count_out);
 int64_t art_memory_count(art_db *db, const char *ns);
 xksm_status art_memory_ids(art_db *db, const char *ns, size_t offset, size_t limit,
                            xksm_id **ids_out, size_t *count_out);
@@ -174,6 +190,10 @@ typedef struct art_vec_filter {
     int64_t before_us;    /* 0 = no upper bound */
     size_t limit;         /* 0 = 10 */
     struct xksm_pool *pool; /* NULL = single-threaded */
+    int64_t as_of_us;     /* 0 = current active only; >0 = point-in-time validity */
+    uint64_t serial_crossover_slots; /* 0 = default 2048; Phase 12 adaptive crossover */
+    int *used_parallel_out; /* optional: set to 1 if worker pool ran, 0 if serial */
+    uint64_t *scanned_slots_out; /* optional: slots scanned */
 } art_vec_filter;
 
 xksm_status art_vec_scan_f16(art_db *db, const float *q_f32, size_t dim, const art_vec_filter *flt,
@@ -232,6 +252,10 @@ xksm_status art_lex_rebuild(art_db *db);
 xksm_status art_lex_search(art_db *db, const char *query, const xksm_search_opts *opts,
                            int64_t after_us, int64_t before_us, int want_snippets,
                            xksm_search_result *out);
+xksm_status art_lex_search_timed(art_db *db, const char *query, const xksm_search_opts *opts,
+                                 int64_t after_us, int64_t before_us, int want_snippets,
+                                 double *index_us_out, double *tail_us_out,
+                                 uint64_t *tail_slots_out, xksm_search_result *out);
 xksm_status art_lex_fill_snippets(art_db *db, const char *query, xksm_match match,
                                   xksm_hybrid_result *hr);
 

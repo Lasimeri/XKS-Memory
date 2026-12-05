@@ -1,4 +1,5 @@
 /* memory.c: add / get / delete of memory records backed by zero-SQLite Artichoke. */
+#include "../scheduler/scheduler.h"
 #include "crypto.h"
 #include "internal.h"
 #include "sha256.h"
@@ -178,9 +179,13 @@ xksm_status xksm_memory_get(xksm *x, xksm_id id, xksm_memory *out)
     if (!x || !x->art || id <= 0 || !out)
         return XKSM_EINVAL;
     memset(out, 0, sizeof *out);
+    double t0 = x->sched ? xksm__now_s() : 0.0;
     xksm_status crc = XKSM_OK;
-    if (xksm__cache_get(x, id, out, &crc))
+    if (xksm__cache_get(x, id, out, &crc)) {
+        if (x->sched)
+            xksm__sched_record(x->sched, XKSM_STAGE_CACHE_GET, (xksm__now_s() - t0) * 1e6, 1u);
         return crc;
+    }
     xksm_status rc = art_memory_get(x->art, id, out);
     if (rc == XKSM_OK) {
         uint8_t chk[32], chk3[64];
@@ -194,6 +199,8 @@ xksm_status xksm_memory_get(xksm *x, xksm_id id, xksm_memory *out)
     } else if (rc != XKSM_ENOTFOUND) {
         return xksm__fail(x, rc, "memory get %lld: %s", (long long)id, art_errmsg(x->art));
     }
+    if (x->sched)
+        xksm__sched_record(x->sched, XKSM_STAGE_CACHE_GET, (xksm__now_s() - t0) * 1e6, 1u);
     return rc;
 }
 

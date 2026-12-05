@@ -142,6 +142,67 @@ void xksm_memory_free(xksm_memory *m);
  * The change log records the id and the action only, never the text. */
 xksm_status xksm_memory_delete(xksm *db, xksm_id id);
 
+/* ---- Phase 7: temporal validity, correction, supersession, consolidation ------------
+ * Every memory can carry an explicit validity interval [valid_from_us, valid_until_us)
+ * and lineage links (superseded_by, consolidated_to) stored in an optional 32 B/slot
+ * Artichoke mmap slab (lineage.idx). Default queries (as_of_us == 0) return only current
+ * active memories; point-in-time queries (as_of_us > 0) reconstruct truth at that instant. */
+typedef struct xksm_memory_lineage {
+    xksm_id id;
+    xksm_state state;
+    int64_t valid_from_us;   /* effective validity start; 0 = event_us/created_us */
+    int64_t valid_until_us;  /* exclusive end; 0 = open-ended (still valid) */
+    xksm_id superseded_by;   /* 0 = current; >0 = newer replacement memory id */
+    xksm_id consolidated_to; /* 0 = standalone; >0 = consolidated summary memory id */
+} xksm_memory_lineage;
+
+/* Atomically supersede/correct old_id with a new memory. old_id transitions to
+ * XKSM_STATE_SUPERSEDED with valid_until_us = effective_us and superseded_by = *new_id_out;
+ * the new memory inherits old_id's namespace and category when omitted and starts valid at
+ * effective_us (0 = now). */
+xksm_status xksm_memory_supersede(xksm *db, xksm_id old_id, const xksm_memory_in *new_in,
+                                  int64_t effective_us, xksm_id *new_id_out);
+
+/* Transition a memory's lifecycle state (ACTIVE, CONSOLIDATED, SUPERSEDED, ARCHIVED,
+ * EXPIRED). valid_until_us > 0 closes the validity interval (0 leaves it unchanged;
+ * transitioning back to ACTIVE clears valid_until_us if valid_until_us == 0). */
+xksm_status xksm_memory_set_state(xksm *db, xksm_id id, xksm_state new_state,
+                                  int64_t valid_until_us);
+
+/* Read a memory's temporal validity and lineage links. */
+xksm_status xksm_memory_lineage_get(xksm *db, xksm_id id, xksm_memory_lineage *out);
+
+/* Trace the full supersession chain containing id (oldest -> newest); free with free(). */
+xksm_status xksm_memory_chain(xksm *db, xksm_id id, xksm_id **ids_out, size_t *count_out);
+
+/* Consolidate n_src memories into one new summary memory atomically. Every src_ids[i]
+ * transitions to XKSM_STATE_CONSOLIDATED with consolidated_to = *summary_id_out and
+ * valid_until_us = effective_us (0 = now). */
+xksm_status xksm_memory_consolidate(xksm *db, const xksm_id *src_ids, size_t n_src,
+                                    const xksm_memory_in *summary_in, int64_t effective_us,
+                                    xksm_id *summary_id_out);
+
+typedef struct xksm_consolidate_opts {
+    const char *ns;             /* NULL = all namespaces */
+    float min_cos;              /* near-duplicate cosine threshold; 0 = 0.94f */
+    double min_age_days;        /* only consolidate memories older than this; 0 = any age */
+    double expire_working_days; /* >0: expire XKSM_CAT_WORKING older than this */
+    size_t max_candidates;      /* cap memories scanned per call; 0 = 8192 */
+    int dry_run;                /* 1 = report only, do not mutate store */
+} xksm_consolidate_opts;
+
+typedef struct xksm_consolidate_report {
+    size_t scanned;             /* active memories inspected */
+    size_t clusters;            /* near-duplicate clusters found */
+    size_t consolidated;        /* redundant memories marked CONSOLIDATED */
+    size_t expired;             /* stale working memories marked EXPIRED */
+    double seconds;
+} xksm_consolidate_report;
+
+/* Model-free SIMD cosine auto-consolidation & working-memory expiration. */
+xksm_status xksm_consolidate_auto(xksm *db, const xksm_consolidate_opts *opts,
+                                  xksm_consolidate_report *report);
+
 /* ---- explicit import --------------------------------------------------------------
  * Only what the caller names is read: one file or one buffer per call, never a
  * directory walk. The original bytes are stored unchanged in the source table as
@@ -329,6 +390,7 @@ typedef struct xksm_search_opts {
     uint32_t categories;     /* bit (1 << category); 0 = all */
     xksm_match match;
     size_t limit;            /* 0 = 10 */
+    int64_t as_of_us;        /* 0 = current active only; >0 = point-in-time validity */
 } xksm_search_opts;
 
 typedef struct xksm_search_hit {
@@ -359,6 +421,7 @@ typedef struct xksm_vector_opts {
     uint32_t categories;     /* bit (1 << category); 0 = all */
     size_t limit;            /* 0 = 10 */
     size_t rerank;           /* lattice candidates rescored exactly; 0 = 100 */
+    int64_t as_of_us;        /* 0 = current active only; >0 = point-in-time validity */
 } xksm_vector_opts;
 
 /* Store or replace the vector of a memory under a model name. XKSM_ENOTFOUND if the memory
@@ -466,6 +529,8 @@ typedef struct xksm_hybrid_opts {
     int64_t after_us;        /* 0 = no lower time bound (event_us/created_us >= after_us) */
     int64_t before_us;       /* 0 = no upper time bound (event_us/created_us <= before_us) */
     double recency_half_life_days; /* 0 = disabled; >0 gently boosts newer memories */
+    int64_t as_of_us;        /* 0 = current active only; >0 = point-in-time "as of" query */
+    uint64_t budget_us;      /* 0 = full hybrid; >0 = soft latency budget (Phase 12) */
 } xksm_hybrid_opts;
 
 typedef struct xksm_hybrid_hit {
@@ -526,10 +591,11 @@ int xksm_cache_set_percent(xksm *db, int percent);
  * cache holds min(percent of the records, what fits in the ceiling). */
 void xksm_cache_set_byte_limit(xksm *db, size_t bytes);
 
-/* ---- NSA CNSA 2.0 Post-Quantum Crypto & SHA3-512 (FIPS 202 / FIPS 203 / SP 800-38D) ---
+/* ---- Post-Quantum Crypto & SHA3-512 (FIPS 202 / FIPS 203 / RFC 8439) ----------------
  * Zero-dependency client-side AEAD for encrypted local backups, GitHub backups, and disk
- * exports: ML-KEM-1024 (Category 5, ek=1568 B, dk=3168 B, ct=1568 B) + AES-256-GCM
- * (hardware AES-NI+PCLMULQDQ when available, scalar fallback) + SHA3-512 / PBKDF2-HMAC-SHA3-512. */
+ * exports: ML-KEM-1024 (Category 5, ek=1568 B, dk=3168 B, ct=1568 B) + ChaCha20-Poly1305
+ * (AVX2 8-block SIMD when available, constant-time scalar fallback) + SHA3-512 /
+ * PBKDF2-HMAC-SHA3-512. */
 #define XKSM_MLKEM1024_PK_BYTES 1568
 #define XKSM_MLKEM1024_SK_BYTES 3168
 #define XKSM_MLKEM1024_CT_BYTES 1568
@@ -553,7 +619,7 @@ xksm_status xksm_encrypt_file(const char *src_path, const char *dst_path, const 
 xksm_status xksm_decrypt_file(const char *src_path, const char *dst_path, const uint8_t *secret,
                               size_t secret_len, int is_raw_key);
 int xksm_file_is_encrypted(const char *path);
-/* -1 = not encrypted, 0 = ML-KEM-1024+AES-256-GCM, 1 = PBKDF2-SHA3-512+AES-256-GCM, 2 = raw key */
+/* -1 = not encrypted, 0 = ML-KEM-1024+ChaCha20-Poly1305, 1 = PBKDF2-SHA3-512+ChaCha20-Poly1305, 2 = raw key */
 int xksm_file_enc_mode(const char *path);
 
 /* ---- Persistent Configuration (~/.config/xks-memory/config.ini) -------------------------- */
@@ -609,6 +675,58 @@ typedef struct xksm_engine_info {
 
 xksm_status xksm_engine_stats(xksm *db, xksm_engine_info *out);
 xksm_status xksm_lex_rebuild(xksm *db);
+
+/* ---- Phase 12: Adaptive Cost Scheduler & Retrieval Controller -----------------------
+ * Continuously measures real per-stage latency (EWMA microseconds) across Artichoke's
+ * lexical index, tail scan, semantic port expansion, serial/parallel F16 SIMD scans,
+ * RRF fusion, and Tier-1 RAM cache, choosing serial vs parallel worker dispatch and
+ * optional stage skipping on live hardware measurements. */
+typedef enum xksm_stage_id {
+    XKSM_STAGE_LEX_INDEX = 0,
+    XKSM_STAGE_LEX_TAIL = 1,
+    XKSM_STAGE_PORT_EXPAND = 2,
+    XKSM_STAGE_VEC_SERIAL = 3,
+    XKSM_STAGE_VEC_PARALLEL = 4,
+    XKSM_STAGE_RRF_FUSE = 5,
+    XKSM_STAGE_CACHE_GET = 6,
+    XKSM_STAGE_COUNT = 7
+} xksm_stage_id;
+
+/* Plan flags bitmask reported in xksm_sched_stats.last_plan_flags */
+#define XKSM_PLAN_USED_PARALLEL_VEC  (1u << 0)
+#define XKSM_PLAN_USED_CONCURRENT    (1u << 1)
+#define XKSM_PLAN_SKIPPED_PORT       (1u << 2)
+#define XKSM_PLAN_SKIPPED_VEC_BUDGET (1u << 3)
+#define XKSM_PLAN_CODE_IDENT_QUERY   (1u << 4)
+#define XKSM_PLAN_RECOMMEND_LEX      (1u << 5)
+
+typedef struct xksm_stage_metrics {
+    const char *name;
+    uint64_t calls;
+    uint64_t skips;
+    uint64_t items;          /* total slots/hits processed */
+    double total_us;
+    double ewma_us;          /* exponentially weighted moving average (us) */
+    double last_us;
+} xksm_stage_metrics;
+
+typedef struct xksm_sched_stats {
+    xksm_stage_metrics stages[XKSM_STAGE_COUNT];
+    uint64_t serial_vec_crossover_slots; /* measured serial->parallel F16 crossover N* */
+    uint32_t recommended_vec_threads;    /* optimal worker threads for current store */
+    uint32_t configured_vec_threads;
+    uint64_t lex_tail_slots;
+    int recommend_lex_rebuild;           /* 1 if tail scan cost justifies art_lex_rebuild */
+    double cache_hit_rate;               /* 0.0..1.0 from Tier-1 RAM cache */
+    int recommended_cache_percent;       /* 5..50 */
+    uint32_t last_plan_flags;
+    double last_query_us;
+    int calibrated;                      /* 1 if hardware crossover was measured */
+} xksm_sched_stats;
+
+xksm_status xksm_sched_get_stats(const xksm *db, xksm_sched_stats *out);
+void xksm_sched_reset(xksm *db);
+xksm_status xksm_sched_calibrate(xksm *db, xksm_sched_stats *out);
 
 #ifdef __cplusplus
 }

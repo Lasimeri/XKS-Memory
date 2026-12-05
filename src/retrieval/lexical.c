@@ -1,4 +1,5 @@
 /* lexical.c: native Okapi BM25 retrieval backed by Artichoke lex.inv (zero SQLite/FTS5). */
+#include "../scheduler/scheduler.h"
 #include "internal.h"
 
 #include <stdlib.h>
@@ -8,7 +9,16 @@ xksm_status xksm__search_internal(xksm *x, const char *query, const xksm_search_
 {
     if (!x || !x->art || !query || !out)
         return XKSM_EINVAL;
-    xksm_status rc = art_lex_search(x->art, query, opts, 0, 0, want_snippets, out);
+    double idx_us = 0.0, tail_us = 0.0;
+    uint64_t tail_slots = 0;
+    xksm_status rc = art_lex_search_timed(x->art, query, opts, 0, 0, want_snippets,
+                                          x->sched ? &idx_us : NULL, x->sched ? &tail_us : NULL,
+                                          x->sched ? &tail_slots : NULL, out);
+    if (rc == XKSM_OK && x->sched) {
+        xksm__sched_record(x->sched, XKSM_STAGE_LEX_INDEX, idx_us, out->count);
+        if (tail_slots > 0)
+            xksm__sched_record(x->sched, XKSM_STAGE_LEX_TAIL, tail_us, tail_slots);
+    }
     if (rc != XKSM_OK)
         return xksm__fail(x, rc, "search: %s", art_errmsg(x->art));
     return XKSM_OK;

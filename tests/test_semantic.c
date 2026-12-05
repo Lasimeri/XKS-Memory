@@ -66,7 +66,7 @@ int main(int argc, char **argv)
         char qt[128];
         snprintf(qt, sizeof qt, "t%dw03 t%dw17 t%dw29", topic, topic, topic);
         CHECK(xksm_semantic_embed(x, qt, strlen(qt), q, 32) == XKSM_OK);
-        xksm_vector_opts vo = {NULL, 0, 10, 0};
+        xksm_vector_opts vo = {NULL, 0, 10, 0, 0};
         xksm_search_result r;
         CHECK(xksm_vector_search(x, XKSM_SEMANTIC_MODEL, q, 32, &vo, &r) == XKSM_OK);
         for (size_t h = 0; h < r.count; ++h) {

@@ -85,25 +85,25 @@ and the complete 8-tab self-sufficient Rust TUI (`xksm-tui`).
 
 ## 0.5.0 - 2026-12-04
 
-NSA CNSA 2.0 post-quantum encryption (`ML-KEM-1024 + AES-256-GCM + SHA3-512`), Schema v5
+Post-quantum encryption (`ML-KEM-1024 + ChaCha20-Poly1305 + SHA3-512`), Schema v5
 per-memory and per-archive `SHA3-512` integrity, seamless zero-password GitHub key escrow,
 encrypted disk exports, bi-directional `xksm sync`, scheduled backups, retrieval diversity +
 recency/time-range + cross-harness recall + `xksm explain`, and static zero-glibc Linux builds.
 
 - **NSA CNSA 2.0 Post-Quantum Crypto (`src/core/crypto.c`, zero third-party deps)**:
   - Pure C17 **NIST FIPS 202** (`SHA3-256`, `SHA3-512`, `SHAKE128`, `SHAKE256`, `HMAC-SHA3-512`,
-    `PBKDF2-HMAC-SHA3-512`), **NIST SP 800-38D** (`AES-256-GCM` with runtime x86_64
-    `AES-NI + PCLMULQDQ` acceleration and scalar fallback), and **NIST FIPS 203** (`ML-KEM-1024`
+    `PBKDF2-HMAC-SHA3-512`), **RFC 8439** (`ChaCha20-Poly1305` with runtime x86_64
+    `AVX2` 8-block SIMD acceleration and constant-time scalar fallback), and **NIST FIPS 203** (`ML-KEM-1024`
     Category 5 KeyGen/Encaps/Decaps with constant-time implicit rejection, cross-verified
     bit-for-bit against OpenSSL 4.1.0).
-  - `XKSMENC2` chunked 64 KiB authenticated streaming file container supporting ML-KEM-1024
+  - `XKSMENC3` chunked 64 KiB authenticated streaming file container supporting ML-KEM-1024
     asymmetric, PBKDF2-HMAC-SHA3-512 passphrase, and raw 256-bit keyfile modes.
 - **Schema v5 per-memory & per-archive `SHA3-512`**:
   - Automatic v4 -> v5 migration adds `memory.sha3_512` (64 bytes) and backfills existing rows.
   - `xksm verify` recomputes and validates both SHA-256 and SHA3-512 for every memory; backups
     write and verify `SHA3-512SUMS` + `db_sha3_512` in `manifest.txt`.
 - **Seamless GitHub Encrypted Backup, Disk Export, `xksm sync`, & `--schedule`**:
-  - `xksm backup --github` encrypts with CNSA 2.0 `ML-KEM-1024 + AES-256-GCM` by default (zero
+  - `xksm backup --github` encrypts with `ML-KEM-1024 + ChaCha20-Poly1305` by default (zero
     plaintext mirrors in backup repo, `--plain` to opt out), auto-provisioning a separate strictly
     private key-escrow repo (`<owner>/<repo>-keys`, `isPrivate: true`) so `gh auth login &&
     xksm restore --github` recovers seamlessly after total local data loss with zero passwords.

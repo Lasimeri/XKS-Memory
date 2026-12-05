@@ -44,7 +44,7 @@ int main(int argc, char **argv)
            reps);
     double *t = malloc(sizeof(double) * (size_t)(nq * reps));
     for (int mode = 0; mode < 2; ++mode) {
-        xksm_search_opts o = {NULL, 0, mode ? XKSM_MATCH_ALL : XKSM_MATCH_ANY, 10};
+        xksm_search_opts o = {NULL, 0, mode ? XKSM_MATCH_ALL : XKSM_MATCH_ANY, 10, 0};
         size_t hits = 0;
         int n = 0;
         for (int r = 0; r < reps; ++r)

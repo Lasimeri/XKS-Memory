@@ -1,6 +1,7 @@
 /* hybrid.c: reciprocal rank fusion of native BM25 lexical and AVX2+FMA3+F16C vector recall.
  * Zero-SQLite: both branches run concurrently over Artichoke's lock-free MVCC mmap slabs. */
 #define _POSIX_C_SOURCE 200809L
+#include "../scheduler/scheduler.h"
 #include "internal.h"
 
 #include <math.h>
@@ -145,14 +146,40 @@ xksm_status xksm_hybrid_search(xksm *x, const char *text, const char *model, con
     if (!use_text && !use_vec)
         return xksm__fail(x, XKSM_EINVAL, "hybrid search needs text or a query vector");
 
+    double t_q0 = xksm__now_s();
+    xksm_sched_plan plan;
+    xksm__sched_plan(x, text, use_text, use_vec, 0, o.budget_us, &plan);
+    uint32_t pflags = plan.plan_flags;
+
     xksm_search_result lex = {0}, vec = {0};
     if (use_text) {
-        xksm_search_opts so = {o.ns, o.categories, o.match, depth};
-        rc = art_lex_search(x->art, text, &so, o.after_us, o.before_us, 0, &lex);
+        xksm_search_opts so = {o.ns, o.categories, o.match, depth, o.as_of_us};
+        double idx_us = 0.0, tail_us = 0.0;
+        uint64_t tail_slots = 0;
+        rc = art_lex_search_timed(x->art, text, &so, o.after_us, o.before_us, 0, &idx_us, &tail_us,
+                                  &tail_slots, &lex);
         if (rc != XKSM_OK)
             return xksm__fail(x, rc, "search: %s", art_errmsg(x->art));
+        xksm__sched_record(x->sched, XKSM_STAGE_LEX_INDEX, idx_us, lex.count);
+        if (tail_slots > 0)
+            xksm__sched_record(x->sched, XKSM_STAGE_LEX_TAIL, tail_us, tail_slots);
     }
-    if (use_vec) {
+
+    int skip_vec = 0;
+    if (use_vec && plan.allow_vec_early_skip && lex.count >= limit && lex.hits[0].score >= 3.0) {
+        double elapsed_us = (xksm__now_s() - t_q0) * 1e6;
+        if (elapsed_us + plan.est_vec_us > (double)o.budget_us) {
+            skip_vec = 1;
+            pflags |= XKSM_PLAN_SKIPPED_VEC_BUDGET;
+            xksm__sched_record_skip(x->sched,
+                                    plan.use_parallel_vec ? XKSM_STAGE_VEC_PARALLEL
+                                                          : XKSM_STAGE_VEC_SERIAL);
+        }
+    }
+
+    if (use_vec && !skip_vec) {
+        int used_par = 0;
+        uint64_t scanned = 0;
         art_vec_filter vf = {
             .model = model,
             .ns = o.ns,
@@ -160,14 +187,24 @@ xksm_status xksm_hybrid_search(xksm *x, const char *text, const char *model, con
             .after_us = o.after_us,
             .before_us = o.before_us,
             .limit = depth,
-            .pool = xksm__pool(x),
+            .pool = plan.use_parallel_vec ? xksm__pool(x) : NULL,
+            .as_of_us = o.as_of_us,
+            .serial_crossover_slots = plan.serial_crossover,
+            .used_parallel_out = &used_par,
+            .scanned_slots_out = &scanned,
         };
+        double tv0 = xksm__now_s();
         rc = art_vec_scan_f16(x->art, q, dim, &vf, &vec);
+        double tv_us = (xksm__now_s() - tv0) * 1e6;
         if (rc != XKSM_OK) {
             xksm_search_free(&lex);
             return xksm__fail(x, rc, "vector search: %s", art_errmsg(x->art));
         }
+        xksm__sched_record(x->sched, used_par ? XKSM_STAGE_VEC_PARALLEL : XKSM_STAGE_VEC_SERIAL,
+                           tv_us, scanned);
     }
+
+    double tf0 = xksm__now_s();
     rc = fuse(x, &lex, &vec, wl, wv, k, limit, o.after_us, o.before_us,
               o.recency_half_life_days, out);
     if (rc == XKSM_OK && use_text) {
@@ -175,6 +212,8 @@ xksm_status xksm_hybrid_search(xksm *x, const char *text, const char *model, con
         if (rc != XKSM_OK)
             xksm_hybrid_free(out);
     }
+    xksm__sched_record(x->sched, XKSM_STAGE_RRF_FUSE, (xksm__now_s() - tf0) * 1e6, out->count);
+    xksm__sched_record_query(x->sched, pflags, (xksm__now_s() - t_q0) * 1e6);
     return rc;
 }
 
@@ -195,6 +234,8 @@ typedef struct lex_job {
     const char *text;
     xksm_search_opts so;
     int64_t after_us, before_us;
+    double idx_us, tail_us;
+    uint64_t tail_slots;
     xksm_search_result res;
     xksm_status rc;
 } lex_job;
@@ -202,7 +243,8 @@ typedef struct lex_job {
 static void *lex_thread(void *arg)
 {
     lex_job *j = (lex_job *)arg;
-    j->rc = art_lex_search(j->art, j->text, &j->so, j->after_us, j->before_us, 0, &j->res);
+    j->rc = art_lex_search_timed(j->art, j->text, &j->so, j->after_us, j->before_us, 0, &j->idx_us,
+                                 &j->tail_us, &j->tail_slots, &j->res);
     return NULL;
 }
 
@@ -227,6 +269,11 @@ xksm_status xksm__hybrid_concurrent(xksm *x, const char *text, const xksm_hybrid
     /* Refresh once before spawning concurrent read branches so neither tries to upgrade to wrlock */
     (void)art_refresh(x->art);
 
+    double t_q0 = xksm__now_s();
+    xksm_sched_plan plan;
+    xksm__sched_plan(x, text, use_text, use_vec, x->port != NULL, o.budget_us, &plan);
+    uint32_t pflags = plan.plan_flags;
+
     size_t fetch_depth = depth;
     if ((o.after_us > 0 || o.before_us > 0) && fetch_depth < 2500) {
         fetch_depth *= 4;
@@ -238,25 +285,45 @@ xksm_status xksm__hybrid_concurrent(xksm *x, const char *text, const xksm_hybrid
     memset(&lj, 0, sizeof lj);
     lj.art = x->art;
     lj.text = text;
-    lj.so = (xksm_search_opts){o.ns, o.categories, o.match, fetch_depth};
+    lj.so = (xksm_search_opts){o.ns, o.categories, o.match, fetch_depth, o.as_of_us};
     lj.after_us = o.after_us;
     lj.before_us = o.before_us;
 
     pthread_t th;
     int threaded = 0;
+    int skip_vec = 0;
     if (use_text) {
-        if (!getenv("XKSM_SERIAL_RECALL") && pthread_create(&th, NULL, lex_thread, &lj) == 0)
+        if (!plan.allow_vec_early_skip && plan.use_concurrent_lex &&
+            pthread_create(&th, NULL, lex_thread, &lj) == 0)
             threaded = 1;
         else
-            lj.rc = art_lex_search(x->art, text, &lj.so, o.after_us, o.before_us, 0, &lj.res);
+            lj.rc = art_lex_search_timed(x->art, text, &lj.so, o.after_us, o.before_us, 0,
+                                         &lj.idx_us, &lj.tail_us, &lj.tail_slots, &lj.res);
+    }
+
+    if (!threaded && use_vec && plan.allow_vec_early_skip && lj.rc == XKSM_OK &&
+        lj.res.count >= limit && lj.res.hits[0].score >= 3.0) {
+        double elapsed_us = (xksm__now_s() - t_q0) * 1e6;
+        if (elapsed_us + plan.est_vec_us > (double)o.budget_us) {
+            skip_vec = 1;
+            pflags |= XKSM_PLAN_SKIPPED_VEC_BUDGET;
+            xksm__sched_record_skip(x->sched,
+                                    plan.use_parallel_vec ? XKSM_STAGE_VEC_PARALLEL
+                                                          : XKSM_STAGE_VEC_SERIAL);
+        }
     }
 
     xksm_search_result vec = {0};
-    xksm_vector_opts vo = {o.ns, o.categories, fetch_depth, 0};
-    xksm_status vrc = use_vec ? vec_side(x, ctx, &vo, &vec) : XKSM_OK;
+    xksm_vector_opts vo = {o.ns, o.categories, fetch_depth, 0, o.as_of_us};
+    xksm_status vrc = (use_vec && !skip_vec) ? vec_side(x, ctx, &vo, &vec) : XKSM_OK;
 
     if (threaded)
         pthread_join(th, NULL);
+    if (use_text && lj.rc == XKSM_OK) {
+        xksm__sched_record(x->sched, XKSM_STAGE_LEX_INDEX, lj.idx_us, lj.res.count);
+        if (lj.tail_slots > 0)
+            xksm__sched_record(x->sched, XKSM_STAGE_LEX_TAIL, lj.tail_us, lj.tail_slots);
+    }
     if (lj.rc != XKSM_OK) {
         xksm_search_free(&lj.res);
         xksm_search_free(&vec);
@@ -268,6 +335,7 @@ xksm_status xksm__hybrid_concurrent(xksm *x, const char *text, const xksm_hybrid
         return vrc;
     }
 
+    double tf0 = xksm__now_s();
     rc = fuse(x, &lj.res, &vec, wl, wv, k, limit, o.after_us, o.before_us,
               o.recency_half_life_days, out);
     if (rc == XKSM_OK && want_snippets && use_text) {
@@ -275,5 +343,7 @@ xksm_status xksm__hybrid_concurrent(xksm *x, const char *text, const xksm_hybrid
         if (rc != XKSM_OK)
             xksm_hybrid_free(out);
     }
+    xksm__sched_record(x->sched, XKSM_STAGE_RRF_FUSE, (xksm__now_s() - tf0) * 1e6, out->count);
+    xksm__sched_record_query(x->sched, pflags, (xksm__now_s() - t_q0) * 1e6);
     return rc;
 }

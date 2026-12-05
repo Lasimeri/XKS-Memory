@@ -15,10 +15,11 @@ leaves your machine unless you explicitly run a private, post-quantum encrypted 
 - **4-Tier Runtime F16 VEX SIMD Dispatch:** Runtime CPUID selects `avx2+fma+f16c` (256-bit VEX
   `vcvtph2ps` + 4-way unrolled `vfmadd231ps` + 4-row simultaneous `art_dot4_f16_f32` + software
   prefetch) -> `sse3+f16c` -> `sse3` -> portable C17 `scalar`, alongside SHA-NI SHA-256,
-  AES-NI+PCLMULQDQ AES-256-GCM, and two 4-core POSIX thread pools. Zero specialized accelerator
+  AVX2 8-block ChaCha20-Poly1305, and two 4-core POSIX thread pools. Zero specialized accelerator
   hardware required.
-- **NSA CNSA 2.0 Post-Quantum Backups & Sync:** Pure C17 zero-dependency `ML-KEM-1024` (FIPS
-  203, Category 5) + `AES-256-GCM` + `SHA3-512` (`XKSMENC2` container) over single-file `.art`
+- **Post-Quantum Backups & Sync (ML-KEM-1024 + ChaCha20-Poly1305):** Pure C17 zero-dependency
+  `ML-KEM-1024` (FIPS 203, Category 5) + `ChaCha20-Poly1305` (RFC 8439, AVX2 8-block SIMD) +
+  `SHA3-512` (`XKSMENC3` container) over single-file `.art`
   archive snapshots (`ARTARC01` + `SHA3-512` trailer), with zero-password GitHub private key
   escrow (`<owner>/<repo>-keys`), bi-directional `xksm sync`, encrypted disk exports, and
   automated backup scheduling.
@@ -37,7 +38,7 @@ leaves your machine unless you explicitly run a private, post-quantum encrypted 
 ## Quickstart (3 steps)
 
 ```sh
-git clone https://github.com/Lasimeri/XKS-Memory && cd XKS-Memory
+git clone https://github.com/Lasimeri/xksm && cd xksm
 tools/install.sh                 # 1. check deps, build Release, run full tests, install & wire harnesses
 xksm doctor                      # 2. verify binary, F16 SIMD tier, store permissions, and agent hooks
 xksm backup --github             # 3. optional: CNSA 2.0 encrypted private GitHub backup + -keys escrow
@@ -91,11 +92,11 @@ tools/install.sh --uninstall
 | Area | What it does |
 |---|---|
 | Artichoke storage | Zero-SQLite MVCC directory database (`agents.art/`): `super.0`/`super.1` 4 KiB SHA3-512 ping-pong superblocks, `meta_hot.idx` (64 B cache-line records), `meta_ext.idx` (16 B source ranges), `hashes.idx` (96 B `SHA-256 \|\| SHA3-512`), `vectors.f16` (64 B aligned F16 slabs), `text.slab` (physical zero-overwrite delete), `vocab.f16` (mmap F16 vocab hash table), `lex.inv` (native Okapi BM25), `sources.{idx,slab}`, `source_meta.slab`, `ns.tbl`, `models.tbl`, `sessions.idx`, `kv.bin`, `events.log`, `lock` (`flock` writer lock; lock-free MVCC readers). |
-| 4-Tier F16 VEX SIMD | Runtime CPUID dispatch selects `avx2+fma+f16c` -> `sse3+f16c` -> `sse3` -> `scalar` for L3-resident F16 vector scans (`art_dot4_f16_f32`), plus SHA-NI SHA-256 and AES-NI+PCLMULQDQ AES-256-GCM. Query active tier via `xksm doctor`, `xksm-tui --version`, or `xksm_simd_name()`. |
+| 4-Tier F16 VEX SIMD | Runtime CPUID dispatch selects `avx2+fma+f16c` -> `sse3+f16c` -> `sse3` -> `scalar` for L3-resident F16 vector scans (`art_dot4_f16_f32`), plus SHA-NI SHA-256 and AVX2 8-block ChaCha20-Poly1305. Query active tier via `xksm doctor`, `xksm-tui --version`, or `xksm_simd_name()`. |
 | Native Okapi BM25 | On-disk `lex.inv` inverted index (`unicode61`+`_` tokenizer, lexicographically sorted dictionary, delta-varint `(slot, tf)` postings, binary-searched `term*` prefix expansion, O(1) live delta tail, `MATCH_ANY`/`MATCH_ALL`/`MATCH_RAW` with `AND`/`OR`/`NOT`/phrases/parens, 16-token `[bracket]` snippets). `5.7x` faster than SQLite FTS5 (`1.022 ms` vs `5.842 ms`). |
 | Per-turn recall & explain | Dynamic bounded per-turn recall with corpus-scaled cosine + BM25 gate, per-session cap (`max_per_session`), MMR cosine dedup (`mmr_max_cos`), recency weighting (`recency_days`), time-range filtering (`--since`/`--before`), opt-in cross-harness recall (`off\|project\|all`), and `xksm explain` candidate trace. |
 | Embedding | Count-based PPMI over word co-occurrence, randomized SVD on host CPU, SIF memory vectors minus PC1 stored directly into `vocab.f16` and `vectors.f16`. Auto-rebuilds at configured growth threshold; new turns fold in immediately (`xksm_semantic_update`). Optional OpenCL GPU rSVD (`gpu = 1` or `2`). |
-| CNSA 2.0 backup & sync | Pure C17 `ML-KEM-1024` (FIPS 203) + `AES-256-GCM` + `SHA3-512` (`XKSMENC2`) wrapping single-file `.art` snapshots (`ARTARC01` + `SHA3-512` trailer). Supports `xksm backup`, `xksm restore`, `xksm sync`, `xksm merge`, `xksm export --format jsonl\|md\|tree\|db --encrypt`, zero-password GitHub private `-keys` escrow, and `--schedule hourly\|daily\|weekly\|off`. |
+| Post-quantum backup & sync | Pure C17 `ML-KEM-1024` (FIPS 203) + `ChaCha20-Poly1305` (RFC 8439, AVX2) + `SHA3-512` (`XKSMENC3`) wrapping single-file `.art` snapshots (`ARTARC01` + `SHA3-512` trailer). Supports `xksm backup`, `xksm restore`, `xksm sync`, `xksm merge`, `xksm export --format jsonl\|md\|tree\|db --encrypt`, zero-password GitHub private `-keys` escrow, and `--schedule hourly\|daily\|weekly\|off`. |
 | Persistent config | `~/.config/xks-memory/config.ini` shared across CLI, hooks, MCP, and `xksm-tui` Tab `8 Config & Tuning` (environment variables override `config.ini`). |
 | Migration & parity | Standalone `artichoke` tool (the ONLY binary linking `libsqlite3`, opened strictly read-only): `port`, 4-stage `verify-parity`, `inspect`, and `bench`. |
 | 8-Tab Rust TUI | `xksm-tui`: zero external crates (std only, MSRV 1.75), zero SQLite linkage, zero-syscall `mmap` superblock generation polling, 8 full interactive tabs covering every operational workflow without touching a shell or LLM. |
@@ -113,7 +114,7 @@ tools/install.sh --uninstall
            ▼                    ▼                    ▼                       ▼
 ╔══════════════════════════════════════════════════════════════════════════════════════════╗
 ║ xksm CLI + libxksm + xksm-tui (C17 + Rust std, ZERO SQLite, 2x4-core pools, config.ini)  ║
-║ 4-Tier F16 VEX SIMD: avx2+fma+f16c -> sse3+f16c -> sse3 -> scalar | SHA-NI + AES-NI      ║
+║ 4-Tier F16 VEX SIMD: avx2+fma+f16c -> sse3+f16c -> sse3 -> scalar | SHA-NI + AVX2 AEAD   ║
 ║ ┌──────────────────────────────────────┐  ┌────────────────────────────────────────────┐ ║
 ║ │ store a turn (flock serialized)      │  │ recall for a turn (lock-free MVCC)         │ ║
 ║ │ exact time, role, session, chunk     │  │ native lex.inv BM25 (1.022 ms, 5.7x FTS5)  │ ║
@@ -125,7 +126,7 @@ tools/install.sh --uninstall
 ║ │ ~/XKS-memories/.index/agents.art/ (Artichoke MVCC, SHA3-512 super.0/super.1, 330 MiB)│ ║
 ║ │  meta_hot.idx (64B) | vectors.f16 (L3-resident) | lex.inv | vocab.f16 | hashes.idx   │ ║
 ║ │  text.slab (zero-overwrite delete) | sources.{idx,slab} | sessions.idx | kv.bin      │ ║
-║ │ ~/XKS-memories/.backups/*.art (ARTARC01 + CNSA 2.0 ML-KEM-1024 + AES-256-GCM + SHA3) │ ║
+║ │ ~/XKS-memories/.backups/*.art (ARTARC01 + ML-KEM-1024 + ChaCha20-Poly1305 + SHA3)    │ ║
 ║ └──────────────────────────────────────────────────────────────────────────────────────┘ ║
 ╚══════════════════════════════════════════════════════════════════════════════════════════╝
   offline, once (optional): tools/port_build + embedding model -> semantic port (.port)
@@ -203,8 +204,8 @@ Tab `5 Store & Migration`.
 
 Artichoke snapshots pack the entire consistent MVCC store into a single `.art` archive
 (`ARTARC01` header + authenticated `SHA3-512` trailer, mode `600`) and wrap it in a pure C17
-**NSA CNSA 2.0** `XKSMENC2` container (`ML-KEM-1024` FIPS 203 Category 5 + `AES-256-GCM` +
-`SHA3-512`).
+post-quantum `XKSMENC3` container (`ML-KEM-1024` FIPS 203 Category 5 + `ChaCha20-Poly1305` RFC 8439
++ `SHA3-512`).
 
 ```sh
 xksm backup                                                   # atomic .art snapshot in ~/XKS-memories/.backups/
@@ -308,7 +309,7 @@ AMD Ryzen 7 5800X (8 cores, 32 MiB L3 cache), 32 GB RAM, NVMe.
 - Local-first: zero background telemetry, zero accounts, zero network access during normal
   operation. The only network commands are explicit `xksm backup --github`, `xksm restore --github`,
   and `xksm sync`, which verify every target GitHub repository (including `<owner>/<repo>-keys`)
-  is private before pushing and encrypt payloads with CNSA 2.0 `ML-KEM-1024 + AES-256-GCM +
+  is private before pushing and encrypt payloads with `ML-KEM-1024 + ChaCha20-Poly1305 +
   SHA3-512` by default.
 - Store directories, slabs, `.art` backups, and exports are created mode `600` inside mode-`700`
   directories.
@@ -325,7 +326,7 @@ cmake --build build && ctest --test-dir build --output-on-failure
 
 Verification suite includes:
 - C17 unit & integration tests (Artichoke MVCC storage, F16 VEX 4-tier SIMD parity, native
-  `lex.inv` BM25, CNSA 2.0 `ML-KEM-1024`/`AES-256-GCM`/`SHA3-512`, SHA-256, `config.ini`,
+  `lex.inv` BM25, post-quantum `ML-KEM-1024`/`ChaCha20-Poly1305`/`SHA3-512`, SHA-256, `config.ini`,
   memory, cache, import, structured, agents, hybrid, linalg, semantic, backup/merge/export,
   optional OpenCL) plus `cli_harness`
 - AddressSanitizer + UndefinedBehaviorSanitizer (`build-asan`) and ThreadSanitizer (`build-tsan`),

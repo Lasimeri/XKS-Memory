@@ -74,6 +74,8 @@ add_library(xksm
   src/core/crypto.c
   src/core/sha256.c
   src/memory/memory.c
+  src/memory/lifecycle.c
+  src/scheduler/scheduler.c
   src/cache/cache.c
   src/ingest/import.c
   src/ingest/structured.c
@@ -91,7 +93,7 @@ add_library(xksm
   src/vector/backend.c)
 target_include_directories(xksm
   PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include
-  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/core ${CMAKE_CURRENT_SOURCE_DIR}/src/artichoke)
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/core ${CMAKE_CURRENT_SOURCE_DIR}/src/artichoke ${CMAKE_CURRENT_SOURCE_DIR}/src/scheduler)
 target_link_libraries(xksm PUBLIC Threads::Threads m)
 target_compile_options(xksm PRIVATE ${XKSM_WARN})
 
@@ -136,6 +138,16 @@ add_test(NAME semantic COMMAND test_semantic ${CMAKE_CURRENT_BINARY_DIR}/test_se
 add_test(NAME concurrency COMMAND test_concurrency ${CMAKE_CURRENT_BINARY_DIR}/test_concurrency.xksm)
 add_test(NAME corrupt_edges COMMAND test_corrupt_edges ${CMAKE_CURRENT_BINARY_DIR}/test_corrupt_edges.xksm)
 add_test(NAME backup COMMAND test_backup ${CMAKE_CURRENT_BINARY_DIR}/test_backup.xksm)
+
+add_executable(test_lifecycle tests/test_lifecycle.c)
+target_link_libraries(test_lifecycle PRIVATE xksm)
+target_compile_options(test_lifecycle PRIVATE ${XKSM_WARN})
+add_test(NAME lifecycle COMMAND test_lifecycle ${CMAKE_CURRENT_BINARY_DIR}/test_lifecycle.art)
+
+add_executable(test_scheduler tests/test_scheduler.c)
+target_link_libraries(test_scheduler PRIVATE xksm)
+target_compile_options(test_scheduler PRIVATE ${XKSM_WARN})
+add_test(NAME scheduler COMMAND test_scheduler ${CMAKE_CURRENT_BINARY_DIR}/test_scheduler.art)
 
 add_executable(bench_sha256 benchmarks/bench_sha256.c)
 target_include_directories(bench_sha256 PRIVATE src/core)

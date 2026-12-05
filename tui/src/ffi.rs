@@ -45,6 +45,7 @@ pub struct xksm_search_opts {
     pub categories: u32,
     pub match_: c_int,
     pub limit: usize,
+    pub as_of_us: i64,
 }
 
 #[repr(C)]
@@ -73,6 +74,8 @@ pub struct xksm_hybrid_opts {
     pub after_us: i64,
     pub before_us: i64,
     pub recency_half_life_days: f64,
+    pub as_of_us: i64,
+    pub budget_us: u64,
 }
 
 #[repr(C)]

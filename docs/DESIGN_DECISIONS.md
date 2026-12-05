@@ -501,10 +501,10 @@ choice.
 ## D35. NSA CNSA 2.0 post-quantum crypto, `.art` archives, and `-keys` escrow (`v0.5.0`-`v0.6.0`)
 
 - **Crypto (`src/core/crypto.c`, zero external crypto libraries):** Pure C17 NIST FIPS 202
-  (`SHA3-256`, `SHA3-512`, `SHAKE128/256`, `HMAC/PBKDF2-HMAC-SHA3-512`), NIST SP 800-38D
-  (`AES-256-GCM` with runtime `AES-NI + PCLMULQDQ` / scalar fallback), and NIST FIPS 203
+  (`SHA3-256`, `SHA3-512`, `SHAKE128/256`, `HMAC/PBKDF2-HMAC-SHA3-512`), RFC 8439
+  (`ChaCha20-Poly1305` with runtime `AVX2` 8-block SIMD / constant-time scalar fallback), and NIST FIPS 203
   (`ML-KEM-1024` Category 5 KeyGen/Encaps/Decaps with constant-time implicit rejection) in the
-  chunked authenticated `XKSMENC2` container.
+  chunked authenticated `XKSMENC3` container.
 - **Single-file `.art` snapshots (`ARTARC01`):** Consistent MVCC Artichoke snapshots serialize
   to a single `.art` archive authenticated by a `SHA3-512` trailer, feeding seamlessly into
   `xksm backup`, `xksm restore`, `xksm sync`, `xksm merge`, `xksm export --format

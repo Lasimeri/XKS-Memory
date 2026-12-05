@@ -14,8 +14,8 @@ Report vulnerabilities through GitHub's private vulnerability reporting on this 
   - Every Artichoke MVCC superblock (`super.0`/`super.1`) is authenticated by FIPS 202
     `SHA3-512`, and every memory record stores both `SHA-256` and `SHA3-512` in `hashes.idx`.
   - Remote backups (`xksm backup --github`, `xksm sync`) and `--encrypt` disk exports wrap
-    single-file `.art` (`ARTARC01`) snapshots inside pure C17 **NSA CNSA 2.0** `XKSMENC2`
-    containers (`ML-KEM-1024` FIPS 203 Category 5 + `AES-256-GCM` + `SHA3-512`). Private key
+    single-file `.art` (`ARTARC01`) snapshots inside pure C17 post-quantum `XKSMENC3`
+    containers (`ML-KEM-1024` FIPS 203 Category 5 + `ChaCha20-Poly1305` RFC 8439 + `SHA3-512`). Private key
     escrow (`<owner>/<repo>-keys`) refuses non-private repositories.
 - **Zero background network & least privilege:** normal operation opens zero network sockets,
   requires no root privileges, and starts no privileged services. Store directories are mode

@@ -20,7 +20,7 @@ remaining future layers are tracked in [ROADMAP.md](ROADMAP.md).
 ╔════════════════════════════════════════▼═════════════════════════════════════════════════╗
 ║ libxksm.a (C17, ZERO SQLite, 2x4-core pthread pools, ~/.config/xks-memory/config.ini)    ║
 ║ ┌──────────────────────────────────────────────────────────────────────────────────────┐ ║
-║ │ Core & Crypto: sha256 (SHA-NI), crypto (CNSA 2.0 ML-KEM-1024 + AES-256-GCM + SHA3),  │ ║
+║ │ Core & Crypto: sha256 (SHA-NI), crypto (ML-KEM-1024 + ChaCha20-Poly1305 + SHA3),     │ ║
 ║ │                config, pool, kv, session, mirror, verify, backup (ARTARC01 / .art)   │ ║
 ║ ├──────────────────────────────────────────────────────────────────────────────────────┤ ║
 ║ │ Ingest & Semantic: import (text/MD/JSON/JSONL/CSV) -> PPMI + rSVD + SIF -> vocab.f16 │ ║
@@ -36,7 +36,7 @@ remaining future layers are tracked in [ROADMAP.md](ROADMAP.md).
                                  ▼                                       ▼
           Host-CPU 4-Tier F16 VEX SIMD (CPUID)                backends/opencl (optional)
           avx2+fma+f16c -> sse3+f16c -> sse3 -> scalar        GPU rSVD (opt-in, gpu=1|2)
-          + SHA-NI SHA-256 + AES-NI/PCLMULQDQ AES-256-GCM
+          + SHA-NI SHA-256 + AVX2 8-block ChaCha20-Poly1305
 
 ╔══════════════════════════════════════════════════════════════════════════════════════════╗
 ║ STANDALONE MIGRATION TOOL (ONLY binary linking libsqlite3, strictly SQLITE_OPEN_READONLY)║
@@ -70,7 +70,7 @@ remaining future layers are tracked in [ROADMAP.md](ROADMAP.md).
 | `src/artichoke/artichoke_lex.c` | native on-disk Okapi BM25 inverted index (`lex.inv`), `unicode61`+`_` tokenizer, delta-varint postings, `term*` prefix search, O(1) delta tail, boolean/phrase parser, 16-token `[bracket]` snippets | `test_lexical`, `test_artichoke` |
 | `src/core/xksm.c` | handle lifecycle, errors, time, dual thread pools | `test_schema`, `test_search` |
 | `src/core/config.c` | `~/.config/xks-memory/config.ini` parser/writer with env-var precedence | `test_config`, `tests/cli_harness.sh` |
-| `src/core/crypto.c`, `src/core/crypto.h` | pure C17 zero-dependency NSA CNSA 2.0: FIPS 202 (`SHA3-256`, `SHA3-512`, `SHAKE128/256`, `HMAC/PBKDF2-SHA3-512`), SP 800-38D (`AES-256-GCM` AES-NI+PCLMULQDQ / scalar), FIPS 203 (`ML-KEM-1024` Cat-5), `XKSMENC2` container | `test_crypto` |
+| `src/core/crypto.c`, `src/core/crypto.h` | pure C17 zero-dependency post-quantum crypto: FIPS 202 (`SHA3-256`, `SHA3-512`, `SHAKE128/256`, `HMAC/PBKDF2-SHA3-512`), RFC 8439 (`ChaCha20-Poly1305` AVX2 8-block SIMD / constant-time scalar), FIPS 203 (`ML-KEM-1024` Cat-5), `XKSMENC3` container | `test_crypto` |
 | `src/core/sha256.c`, `src/core/sha256.h` | SHA-256, SHA-NI kernel selected by CPUID, scalar fallback | `test_sha256` |
 | `src/core/pool.c`, `src/core/pool.h` | two persistent POSIX-thread pools per handle (recall & embedding, default 4 workers each, 1..128) | `test_search` (also TSan) |
 | `src/core/kv.c`, `src/core/session.c`, `src/core/mirror.c`, `src/core/verify.c` | kv state, session registry, Markdown session mirrors, full `SHA-256` + `SHA3-512` verification | `test_agents`, `tests/cli_harness.sh` |
@@ -104,7 +104,7 @@ remaining future layers are tracked in [ROADMAP.md](ROADMAP.md).
    `xksm backup --github`, `xksm restore --github`, and `xksm sync` touch the network, enforcing
    private repositories (including `<owner>/<repo>-keys`) and CNSA 2.0 encryption by default.
 6. Pure host-CPU execution implements every operation with runtime CPUID SIMD dispatch
-   (`avx2+fma+f16c` -> `sse3+f16c` -> `sse3` -> `scalar`, plus SHA-NI and AES-NI/PCLMULQDQ).
+   (`avx2+fma+f16c` -> `sse3+f16c` -> `sse3` -> `scalar`, plus SHA-NI and AVX2 ChaCha20-Poly1305).
    Optional OpenCL GPU rSVD is never required.
 
 ## Language split

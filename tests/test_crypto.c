@@ -1,8 +1,8 @@
-/* test_crypto.c: NSA CNSA 2.0 cryptographic verification:
+/* test_crypto.c: Post-quantum cryptographic verification:
  *   - NIST FIPS 202 SHA3-256 / SHA3-512 / SHAKE128 / SHAKE256 official vectors
- *   - NIST SP 800-38D AES-256-GCM official test cases 13, 15, 16 (AES-NI+PCLMUL & scalar)
+ *   - RFC 8439 ChaCha20-Poly1305 official test vector + multi-kilobyte AVX2/scalar parity
  *   - NIST FIPS 203 ML-KEM-1024 KeyGen / Encaps / Decaps + implicit rejection + modulus check
- *   - XKSMENC2 chunked file encryption/decryption (ML-KEM-1024, PBKDF2-HMAC-SHA3-512, raw key)
+ *   - XKSMENC3 chunked file encryption/decryption (ML-KEM-1024, PBKDF2-HMAC-SHA3-512, raw key)
  *     + header/ciphertext/tag/truncation tamper detection */
 #define _POSIX_C_SOURCE 200809L
 #include "crypto.h"
@@ -60,48 +60,68 @@ static void test_fips202_sha3(void)
     CHECK(memcmp(d32, e32, 32) == 0);
 }
 
-static void test_nist_aes256_gcm(void)
+static void test_rfc8439_chacha20_poly1305(void)
 {
-    /* NIST SP 800-38D Test Case 13 (zero key, zero IV, empty PT/AAD) */
+    /* RFC 8439 Section 2.8.2 official AEAD test vector (114-byte PT, 12-byte AAD, 12-byte nonce) */
     {
-        uint8_t key[32] = {0}, iv[12] = {0}, tag[16], exp_tag[16];
-        hex_to_bytes("530f8afbc74536b9a963b4f1c4cb738b", exp_tag, 16);
-        xksm__aes256_gcm_seal(key, iv, NULL, 0, NULL, 0, NULL, tag);
-        CHECK(memcmp(tag, exp_tag, 16) == 0);
-        CHECK(xksm__aes256_gcm_open(key, iv, NULL, 0, NULL, 0, tag, NULL) == 1);
-    }
-
-    /* NIST SP 800-38D Test Case 16 (60-byte PT, 20-byte AAD, 12-byte IV) */
-    {
-        uint8_t key[32], iv[12], pt[60], aad[20], exp_ct[60], exp_tag[16], ct[60], tag[16], dec[60];
-        hex_to_bytes("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308", key, 32);
-        hex_to_bytes("cafebabefacedbaddecaf888", iv, 12);
+        uint8_t key[32], nonce[12], aad[12], exp_ct[114], exp_tag[16], ct[114], tag[16], dec[114];
+        const char *pt_str =
+            "Ladies and Gentlemen of the class of '99: "
+            "If I could offer you only one tip for the future, sunscreen would be it.";
+        CHECK(strlen(pt_str) == 114);
+        hex_to_bytes("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f", key, 32);
+        hex_to_bytes("070000004041424344454647", nonce, 12);
+        hex_to_bytes("50515253c0c1c2c3c4c5c6c7", aad, 12);
         hex_to_bytes(
-            "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72"
-            "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
-            pt, 60);
-        hex_to_bytes("feedfacedeadbeeffeedfacedeadbeefabaddad2", aad, 20);
-        hex_to_bytes(
-            "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa"
-            "8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662",
-            exp_ct, 60);
-        hex_to_bytes("76fc6ece0f4e1768cddf8853bb2d551b", exp_tag, 16);
+            "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6"
+            "3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36"
+            "92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc"
+            "3ff4def08e4b7a9de576d26586cec64b6116",
+            exp_ct, 114);
+        hex_to_bytes("1ae10b594f09e26a7e902ecbd0600691", exp_tag, 16);
 
-        xksm__aes256_gcm_seal(key, iv, aad, sizeof aad, pt, sizeof pt, ct, tag);
-        CHECK(memcmp(ct, exp_ct, 60) == 0);
+        xksm__chacha20_poly1305_seal(key, nonce, aad, sizeof aad, (const uint8_t *)pt_str, 114, ct,
+                                     tag);
+        CHECK(memcmp(ct, exp_ct, 114) == 0);
         CHECK(memcmp(tag, exp_tag, 16) == 0);
-        CHECK(xksm__aes256_gcm_open(key, iv, aad, sizeof aad, ct, sizeof ct, tag, dec) == 1);
-        CHECK(memcmp(dec, pt, 60) == 0);
+        CHECK(xksm__chacha20_poly1305_open(key, nonce, aad, sizeof aad, ct, 114, tag, dec) == 1);
+        CHECK(memcmp(dec, pt_str, 114) == 0);
 
         /* Tamper checks */
         ct[17] ^= 0x01;
-        CHECK(xksm__aes256_gcm_open(key, iv, aad, sizeof aad, ct, sizeof ct, tag, dec) == 0);
+        CHECK(xksm__chacha20_poly1305_open(key, nonce, aad, sizeof aad, ct, 114, tag, dec) == 0);
         ct[17] ^= 0x01;
         aad[3] ^= 0x02;
-        CHECK(xksm__aes256_gcm_open(key, iv, aad, sizeof aad, ct, sizeof ct, tag, dec) == 0);
+        CHECK(xksm__chacha20_poly1305_open(key, nonce, aad, sizeof aad, ct, 114, tag, dec) == 0);
         aad[3] ^= 0x02;
         tag[0] ^= 0x80;
-        CHECK(xksm__aes256_gcm_open(key, iv, aad, sizeof aad, ct, sizeof ct, tag, dec) == 0);
+        CHECK(xksm__chacha20_poly1305_open(key, nonce, aad, sizeof aad, ct, 114, tag, dec) == 0);
+    }
+
+    /* Multi-block sizes exercising AVX2 8-block (512 B) + tail blocks (0, 63, 64, 511, 512, 513, 4159) */
+    {
+        uint8_t key[32], nonce[12], aad[19];
+        for (int i = 0; i < 32; ++i)
+            key[i] = (uint8_t)(0xa5u ^ (unsigned)i * 7u);
+        for (int i = 0; i < 12; ++i)
+            nonce[i] = (uint8_t)(0x30u + (unsigned)i);
+        for (int i = 0; i < 19; ++i)
+            aad[i] = (uint8_t)(0x11u + (unsigned)i);
+        const size_t lens[] = {0, 1, 63, 64, 511, 512, 513, 1024, 4159};
+        for (size_t k = 0; k < sizeof lens / sizeof lens[0]; ++k) {
+            size_t n = lens[k];
+            uint8_t *pt = malloc(n ? n : 1), *ct = malloc(n ? n : 1), *dec = malloc(n ? n : 1);
+            CHECK(pt && ct && dec);
+            for (size_t i = 0; i < n; ++i)
+                pt[i] = (uint8_t)((i * 73u + 19u) & 0xffu);
+            uint8_t tag[16];
+            xksm__chacha20_poly1305_seal(key, nonce, aad, sizeof aad, pt, n, ct, tag);
+            CHECK(xksm__chacha20_poly1305_open(key, nonce, aad, sizeof aad, ct, n, tag, dec) == 1);
+            CHECK(n == 0 || memcmp(pt, dec, n) == 0);
+            free(pt);
+            free(ct);
+            free(dec);
+        }
     }
 }
 
@@ -165,7 +185,7 @@ static void test_file_containers(const char *dir)
     snprintf(enc, sizeof enc, "%s/enc.bin", dir);
     snprintf(dec, sizeof dec, "%s/dec.bin", dir);
 
-    /* 1. CNSA 2.0 ML-KEM-1024 + AES-256-GCM multi-chunk file (> 2 * 64 KiB) */
+    /* 1. Post-quantum ML-KEM-1024 + ChaCha20-Poly1305 multi-chunk file (> 2 * 64 KiB) */
     write_pattern(plain, 150000);
     uint8_t ek[1568], dk[3168], ek2[1568], dk2[3168];
     CHECK(xksm_mlkem1024_keygen(ek, dk) == XKSM_OK);
@@ -176,7 +196,7 @@ static void test_file_containers(const char *dir)
     CHECK(xksm_decrypt_file_pq(enc, dec, dk) == XKSM_OK);
     CHECK(files_equal(plain, dec) == 1);
 
-    /* Wrong ML-KEM-1024 secret key fails closed via implicit rejection + GCM tag */
+    /* Wrong ML-KEM-1024 secret key fails closed via implicit rejection + Poly1305 tag */
     unlink(dec);
     CHECK(xksm_decrypt_file_pq(enc, dec, dk2) == XKSM_ECORRUPT);
     CHECK(access(dec, F_OK) != 0);
@@ -193,7 +213,7 @@ static void test_file_containers(const char *dir)
     CHECK(xksm_decrypt_file_pq(enc, dec, dk) == XKSM_ECORRUPT);
     CHECK(access(dec, F_OK) != 0);
 
-    /* 2. Passphrase PBKDF2-HMAC-SHA3-512 + AES-256-GCM */
+    /* 2. Passphrase PBKDF2-HMAC-SHA3-512 + ChaCha20-Poly1305 */
     const uint8_t *pass = (const uint8_t *)"cnsa2-post-quantum-passphrase";
     CHECK(xksm_encrypt_file(plain, enc, pass, strlen((const char *)pass), 0) == XKSM_OK);
     CHECK(xksm_file_enc_mode(enc) == 1);
@@ -227,9 +247,9 @@ static void test_file_containers(const char *dir)
 int main(int argc, char **argv)
 {
     const char *dir = argc > 1 ? argv[1] : "/tmp";
-    printf("aes-256-gcm kernel: %s\n", xksm__aes_gcm_kernel());
+    printf("chacha20-poly1305 kernel: %s\n", xksm__aead_kernel());
     test_fips202_sha3();
-    test_nist_aes256_gcm();
+    test_rfc8439_chacha20_poly1305();
     test_fips203_mlkem1024();
     test_file_containers(dir);
     return test_report("test_crypto");

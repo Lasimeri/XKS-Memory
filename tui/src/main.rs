@@ -6,7 +6,7 @@
 //!   3 Memories   - chronological namespace browser, SHA-256 + SHA3-512 detail, import, delete
 //!   4 Engine     - Artichoke F16 VEX engine stats, L3 residency, build/update/lex/port/bench
 //!   5 Store      - health, SHA-256 + SHA3-512 verify, mirror rebuild, doctor, SQLite->Artichoke wizard
-//!   6 Backup     - CNSA 2.0 ML-KEM-1024 + AES-256-GCM backups, GitHub sync, export, keygen, restore/merge
+//!   6 Backup     - ML-KEM-1024 + ChaCha20-Poly1305 backups, GitHub sync, export, keygen, restore/merge
 //!   7 Harnesses  - Claude Code, AGY, omp, Cursor detection, hook/MCP wiring, pause, doctor
 //!   8 Config     - interactive 17-field ~/.config/xks-memory/config.ini editor with auto-threads
 //!
@@ -2441,7 +2441,7 @@ fn draw_backup(scr: &mut Screen, a: &mut App, area: Rect) {
         let priv_ok = pq.key_mode & 0o077 == 0;
         (
             format!(
-                "PQ keypair: READY (ML-KEM-1024 + AES-256-GCM)  pub={}  key={} (mode {:o}{})",
+                "PQ keypair: READY (ML-KEM-1024 + ChaCha20-Poly1305)  pub={}  key={} (mode {:o}{})",
                 pq.pub_path,
                 pq.key_path,
                 pq.key_mode,
@@ -2552,7 +2552,7 @@ fn draw_backup(scr: &mut Screen, a: &mut App, area: Rect) {
             Style::fg(YELLOW),
         ),
         (
-            "Crypto suite: FIPS 203 ML-KEM-1024 + AES-256-GCM (AES-NI) + FIPS 202 SHA3-512 (zero external deps)".into(),
+            "Crypto suite: FIPS 203 ML-KEM-1024 + ChaCha20-Poly1305 (AVX2) + FIPS 202 SHA3-512 (zero external deps)".into(),
             Style::fg(DARK),
         ),
     ];
@@ -2923,7 +2923,7 @@ const HELP: &[(&str, &str)] = &[
     ("6 Backup", "b enc backup   B snapshot   g GitHub   s sync   e export   k PQ keygen   c sched   r restore   m merge"),
     ("7 Harnesses", "Enter/w wire selected harness   a wire all   p toggle pause   d xksm doctor"),
     ("8 Config", "Left/Right or -/+ adjust   Enter edit   a auto-threads   r reset defaults   s save+apply"),
-    ("Security", "100% local Artichoke store; ML-KEM-1024 + AES-256-GCM + SHA3-512; mode 0600/0700 private"),
+    ("Security", "100% local Artichoke store; ML-KEM-1024 + ChaCha20-Poly1305 + SHA3-512; mode 0600/0700 private"),
 ];
 
 fn draw_help(scr: &mut Screen) {

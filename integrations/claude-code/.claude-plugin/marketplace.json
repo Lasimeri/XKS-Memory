@@ -1,7 +1,7 @@
 {
   "name": "xks-memory",
   "description": "XKS-Memory: local long-term memory for Claude Code. Every turn is stored on this machine with its exact time, embedded without a neural model, and recalled into later prompts.",
-  "owner": { "name": "Lasimeri", "url": "https://github.com/Lasimeri/XKS-Memory" },
+  "owner": { "name": "Lasimeri", "url": "https://github.com/Lasimeri/xksm" },
   "plugins": [
     {
       "name": "xks-memory",

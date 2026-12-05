@@ -44,14 +44,14 @@ tools/build-static-linux.sh
 
 **Host-CPU portability:** `libxksm` selects 4-tier F16 VEX SIMD at runtime via CPUID
 (`avx2+fma+f16c` -> `sse3+f16c` -> `sse3` -> `scalar`), plus SHA-NI -> `scalar` for SHA-256 and
-AES-NI+PCLMULQDQ -> `scalar` for AES-256-GCM. No specialized accelerator hardware is required.
+AVX2 8-block SIMD -> `scalar` for RFC 8439 ChaCha20-Poly1305. No specialized accelerator hardware is required.
 Windows is not supported.
 
 ## 3. Install from a fresh clone
 
 ```sh
-git clone https://github.com/Lasimeri/XKS-Memory
-cd XKS-Memory
+git clone https://github.com/Lasimeri/xksm
+cd xksm
 git checkout v0.6.0              # a release tag, or stay on main
 tools/install.sh
 ```
@@ -110,8 +110,8 @@ from `xksm-tui` Tab `5 Store & Migration`.
 
 Artichoke packs a consistent lock-free MVCC snapshot into a single-file `.art` archive
 (`ARTARC01` + FIPS 202 `SHA3-512` trailer, mode `600`). Remote backups and encrypted exports
-wrap the payload in the pure C17 **NSA CNSA 2.0** `XKSMENC2` container (`ML-KEM-1024` FIPS 203
-Category 5 + `AES-256-GCM` + `SHA3-512`).
+wrap the payload in the pure C17 post-quantum `XKSMENC3` container (`ML-KEM-1024` FIPS 203
+Category 5 + `ChaCha20-Poly1305` RFC 8439 + `SHA3-512`).
 
 ```sh
 # Local single-file .art snapshots (mode 600)
@@ -120,7 +120,7 @@ xksm backup /backup/agents-2026-12-04.art                     # explicit destina
 xksm backup --verify /backup/agents-2026-12-04.art            # verify ARTARC01 SHA3-512 + every memory hash
 
 # Private GitHub CNSA 2.0 backup + zero-password -keys escrow (requires gh auth login)
-xksm backup --github                                          # encrypts with ML-KEM-1024 + AES-256-GCM
+xksm backup --github                                          # encrypts with ML-KEM-1024 + ChaCha20-Poly1305
                                                               # auto-provisions private <owner>/<repo>-keys escrow
 
 # Automated scheduled backups
@@ -236,5 +236,5 @@ or memories):
 ```sh
 tests/install_smoke.sh
 tools/release-check.sh
-tools/release-check.sh --tag v0.6.0 https://github.com/Lasimeri/XKS-Memory
+tools/release-check.sh --tag v0.6.0 https://github.com/Lasimeri/xksm
 ```

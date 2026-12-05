@@ -172,7 +172,7 @@ printf '%s' "$prompt" | xksm context --harness NAME [--session ID] [--turn] [--k
 | `xksm sessions [HARNESS]` | lists sessions, newest first |
 | `xksm forget HARNESS SESSION` | physical zero-overwrite secure-deletes every memory in `text.slab`, clears vector/meta slots, removes session mirrors |
 | `xksm pause HARNESS on\|off` | pauses or resumes logging (`XKSM_PAUSE=1` pauses all harnesses for one process) |
-| `xksm backup` / `--github` / `--schedule` | single-file `.art` (`ARTARC01` + `SHA3-512`) backup, default CNSA 2.0 `ML-KEM-1024 + AES-256-GCM` GitHub backup with private `-keys` escrow, and scheduled backups |
+| `xksm backup` / `--github` / `--schedule` | single-file `.art` (`ARTARC01` + `SHA3-512`) backup, default post-quantum `ML-KEM-1024 + ChaCha20-Poly1305` GitHub backup with private `-keys` escrow, and scheduled backups |
 | `xksm restore` / `xksm merge` / `xksm sync` | restore or idempotently merge plain/encrypted `.art` backups, or run one-command bi-directional private GitHub sync |
 | `xksm export --format jsonl\|md\|tree\|db [--encrypt]` | plain or CNSA 2.0 encrypted export to disk (plus `--decrypt`) with `.sha3-512` digest sidecar |
 | `artichoke port\|verify-parity\|inspect\|bench` | standalone SQLite->Artichoke migration, 4-stage parity proof, inspection, and throughput benchmark |

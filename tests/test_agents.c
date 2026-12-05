@@ -48,7 +48,7 @@ static int same_results(const char *path, const float *q)
 {
     xksm *a = NULL, *b = NULL;
     xksm_search_result ra, rb;
-    xksm_vector_opts vo = {NULL, 0, 25, 0};
+    xksm_vector_opts vo = {NULL, 0, 25, 0, 0};
     int same = 0;
     if (xksm_open(path, &a) == XKSM_OK &&
         xksm_vector_search(a, "m", q, DIM, &vo, &ra) == XKSM_OK) { /* snapshot path */
@@ -190,7 +190,7 @@ int main(int argc, char **argv)
     for (int d = 0; d < DIM; ++d)
         q[d] = unif();
     xksm_search_result r0;
-    xksm_vector_opts vo = {NULL, 0, 25, 0};
+    xksm_vector_opts vo = {NULL, 0, 25, 0, 0};
     CHECK(xksm_vector_search(x, "m", q, DIM, &vo, &r0) == XKSM_OK);
     xksm_search_free(&r0);
     CHECK(snapshots(P) == 0);

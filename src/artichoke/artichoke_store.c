@@ -999,6 +999,21 @@ static xksm_status reload_all_locked(art_db *db)
         return art__fail(db, XKSM_EIO, "artichoke: slab remap failed: %s", strerror(errno));
     reload_optional_mmap(db, &db->vocab, "vocab.f16");
     reload_optional_mmap(db, &db->lex, "lex.inv");
+    /* Optional Phase 7 lineage.idx slab (writable on rw handles when present) */
+    {
+        char lp[4200];
+        struct stat lst;
+        if (file_path(db, "lineage.idx", lp, sizeof lp) && stat(lp, &lst) == 0 && lst.st_size > 0) {
+            if (db->lineage.fd < 0)
+                db->lineage.fd = open_slab_fd(db, "lineage.idx", db->read_only);
+            if (db->lineage.fd >= 0) {
+                uint64_t need = db->sb.mem_slot_count * sizeof(art_lineage_rec);
+                if (need < (uint64_t)lst.st_size)
+                    need = (uint64_t)lst.st_size;
+                (void)art__remap(&db->lineage, need, wr);
+            }
+        }
+    }
     if (!load_ns_tbl(db) || !load_models_tbl(db) || !load_kv_bin(db) || !load_sessions_idx(db))
         return art__fail(db, XKSM_EIO, "artichoke: failed to load metadata tables");
     invalidate_dedup(db);
@@ -1082,7 +1097,7 @@ xksm_status art_open(const char *dir_path, int read_only, art_db **out)
     db->super_fd[0] = db->super_fd[1] = -1;
     db->meta_hot.fd = db->meta_ext.fd = db->hashes.fd = db->text.fd = -1;
     db->sources.fd = db->src_body.fd = db->src_meta.fd = -1;
-    db->vocab.fd = db->lex.fd = -1;
+    db->vocab.fd = db->lex.fd = db->lineage.fd = -1;
     db->events_fd = -1;
     for (uint32_t i = 0; i < ART_MAX_MODELS; ++i) {
         db->models[i].vecs.fd = -1;
@@ -1287,6 +1302,7 @@ void art_close(art_db *db)
     close_mmap(&db->src_meta);
     close_mmap(&db->vocab);
     close_mmap(&db->lex);
+    close_mmap(&db->lineage);
     if (db->events_fd >= 0)
         close(db->events_fd);
     if (db->lock_fd >= 0)
@@ -1333,6 +1349,11 @@ static xksm_status flush_commit_locked(art_db *db)
         if (db->sb.event_count != db->txn_saved_sb.event_count &&
             !art__fdatasync(db->events_fd))
             return art__fail(db, XKSM_EIO, "cannot fsync events.log");
+        if (db->lineage_dirty && db->lineage.fd >= 0) {
+            if (!art__fdatasync(db->lineage.fd))
+                return art__fail(db, XKSM_EIO, "cannot fsync lineage.idx");
+            db->lineage_dirty = 0;
+        }
         if (db->models_dirty || db->sb.vec_epoch != db->txn_saved_sb.vec_epoch) {
             for (uint32_t i = 0; i < db->n_models; ++i) {
                 if (!art__fdatasync(db->models[i].vecs.fd) ||
@@ -1864,9 +1885,213 @@ xksm_status art_memory_delete(art_db *db, int64_t id)
         memset(&me[slot], 0, sizeof me[slot]);
     if (hh)
         memset(&hh[slot], 0, sizeof hh[slot]);
+    if (db->lineage.ptr && (slot + 1ull) * sizeof(art_lineage_rec) <= db->lineage.map_len) {
+        memset((art_lineage_rec *)db->lineage.ptr + slot, 0, sizeof(art_lineage_rec));
+        db->lineage_dirty = 1;
+    }
 
     db->txn_dirty = 1;
     return write_leave(db, auto_txn, XKSM_OK);
+}
+
+static int ensure_lineage_writable(art_db *db, uint64_t slots)
+{
+    if (db->read_only)
+        return 0;
+    if (db->lineage.fd < 0)
+        db->lineage.fd = open_slab_fd(db, "lineage.idx", 0);
+    if (db->lineage.fd < 0)
+        return 0;
+    uint64_t need = (slots ? slots : 1ull) * sizeof(art_lineage_rec);
+    return art__remap(&db->lineage, need, 1);
+}
+
+static int64_t art_wall_now_us(void)
+{
+    struct timespec ts;
+    if (timespec_get(&ts, TIME_UTC) != TIME_UTC)
+        return 0;
+    return (int64_t)ts.tv_sec * 1000000 + (int64_t)(ts.tv_nsec / 1000);
+}
+
+xksm_status art_memory_set_state(art_db *db, int64_t id, xksm_state new_state,
+                                 int64_t valid_until_us)
+{
+    if (!db || id <= 0 || (unsigned)new_state > XKSM_STATE_EXPIRED)
+        return XKSM_EINVAL;
+    int auto_txn = 0;
+    xksm_status rc = write_enter(db, &auto_txn);
+    if (rc != XKSM_OK)
+        return rc;
+
+    uint64_t slot = (uint64_t)(id - 1);
+    art_meta_hot *mh = (art_meta_hot *)db->meta_hot.ptr;
+    if (!mh || slot >= db->sb.mem_slot_count || mh[slot].id != id)
+        return write_leave(db, auto_txn, XKSM_ENOTFOUND);
+
+    xksm_state old_state = (xksm_state)mh[slot].state;
+    if (old_state == XKSM_STATE_ACTIVE && new_state != XKSM_STATE_ACTIVE &&
+        db->sb.active_mem_count > 0)
+        db->sb.active_mem_count--;
+    else if (old_state != XKSM_STATE_ACTIVE && new_state == XKSM_STATE_ACTIVE)
+        db->sb.active_mem_count++;
+
+    mh[slot].state = (uint8_t)new_state;
+    mh[slot].modified_us = art_wall_now_us();
+
+    if (valid_until_us > 0 || (new_state == XKSM_STATE_ACTIVE && db->lineage.ptr)) {
+        if (!ensure_lineage_writable(db, db->sb.mem_slot_count))
+            return write_leave(db, auto_txn, art__fail(db, XKSM_EIO, "cannot extend lineage.idx"));
+        art_lineage_rec *lin = (art_lineage_rec *)db->lineage.ptr;
+        if (valid_until_us > 0)
+            lin[slot].valid_until_us = valid_until_us;
+        else if (new_state == XKSM_STATE_ACTIVE)
+            lin[slot].valid_until_us = 0;
+        db->lineage_dirty = 1;
+    }
+
+    db->txn_dirty = 1;
+    return write_leave(db, auto_txn, XKSM_OK);
+}
+
+xksm_status art_lineage_set(art_db *db, int64_t id, const art_lineage_rec *rec)
+{
+    if (!db || id <= 0 || !rec)
+        return XKSM_EINVAL;
+    int auto_txn = 0;
+    xksm_status rc = write_enter(db, &auto_txn);
+    if (rc != XKSM_OK)
+        return rc;
+
+    uint64_t slot = (uint64_t)(id - 1);
+    art_meta_hot *mh = (art_meta_hot *)db->meta_hot.ptr;
+    if (!mh || slot >= db->sb.mem_slot_count || mh[slot].id != id)
+        return write_leave(db, auto_txn, XKSM_ENOTFOUND);
+    if (!ensure_lineage_writable(db, db->sb.mem_slot_count))
+        return write_leave(db, auto_txn, art__fail(db, XKSM_EIO, "cannot extend lineage.idx"));
+
+    art_lineage_rec *lin = (art_lineage_rec *)db->lineage.ptr;
+    lin[slot] = *rec;
+    db->lineage_dirty = 1;
+    db->txn_dirty = 1;
+    return write_leave(db, auto_txn, XKSM_OK);
+}
+
+xksm_status art_lineage_get(art_db *db, int64_t id, xksm_memory_lineage *out)
+{
+    if (!db || id <= 0 || !out)
+        return XKSM_EINVAL;
+    memset(out, 0, sizeof *out);
+    int need_lock = !art__owns_txn(db);
+    if (need_lock) {
+        xksm_status rc = art_refresh(db);
+        if (rc != XKSM_OK)
+            return rc;
+        pthread_rwlock_rdlock(&db->rwlock);
+    }
+    uint64_t slot = (uint64_t)(id - 1);
+    const art_meta_hot *mh = (const art_meta_hot *)db->meta_hot.ptr;
+    if (!mh || slot >= db->sb.mem_slot_count || mh[slot].id != id) {
+        if (need_lock)
+            pthread_rwlock_unlock(&db->rwlock);
+        return XKSM_ENOTFOUND;
+    }
+    out->id = mh[slot].id;
+    out->state = (xksm_state)mh[slot].state;
+    out->valid_from_us = (mh[slot].event_us != XKSM_TIME_NONE) ? mh[slot].event_us
+                                                               : mh[slot].created_us;
+    uint64_t lslots = db->lineage.ptr ? (db->lineage.map_len / sizeof(art_lineage_rec)) : 0ull;
+    if (db->lineage.ptr && slot < lslots) {
+        const art_lineage_rec *lr = &((const art_lineage_rec *)db->lineage.ptr)[slot];
+        if (lr->valid_from_us > 0)
+            out->valid_from_us = lr->valid_from_us;
+        out->valid_until_us = lr->valid_until_us;
+        out->superseded_by = lr->superseded_by;
+        out->consolidated_to = lr->consolidated_to;
+    }
+    if (need_lock)
+        pthread_rwlock_unlock(&db->rwlock);
+    return XKSM_OK;
+}
+
+xksm_status art_lineage_chain(art_db *db, int64_t id, xksm_id **ids_out, size_t *count_out)
+{
+    if (!db || id <= 0 || !ids_out || !count_out)
+        return XKSM_EINVAL;
+    *ids_out = NULL;
+    *count_out = 0;
+    int need_lock = !art__owns_txn(db);
+    if (need_lock) {
+        xksm_status rc = art_refresh(db);
+        if (rc != XKSM_OK)
+            return rc;
+        pthread_rwlock_rdlock(&db->rwlock);
+    }
+    uint64_t n_slots = db->sb.mem_slot_count;
+    const art_meta_hot *mh = (const art_meta_hot *)db->meta_hot.ptr;
+    uint64_t slot = (uint64_t)(id - 1);
+    if (!mh || slot >= n_slots || mh[slot].id != id) {
+        if (need_lock)
+            pthread_rwlock_unlock(&db->rwlock);
+        return XKSM_ENOTFOUND;
+    }
+    const art_lineage_rec *lin = (const art_lineage_rec *)db->lineage.ptr;
+    uint64_t lslots = lin ? (db->lineage.map_len / sizeof(art_lineage_rec)) : 0ull;
+
+    /* Walk backward to oldest ancestor (bounded to avoid cycles) */
+    int64_t cur = id;
+    for (size_t hops = 0; lin && hops < 256u; ++hops) {
+        int64_t prev = 0;
+        uint64_t scan = n_slots < lslots ? n_slots : lslots;
+        for (uint64_t s = 0; s < scan; ++s) {
+            if (mh[s].id > 0 && lin[s].superseded_by == cur) {
+                prev = mh[s].id;
+                break;
+            }
+        }
+        if (!prev || prev == cur)
+            break;
+        cur = prev;
+    }
+
+    size_t cap = 16u, n = 0;
+    xksm_id *arr = malloc(cap * sizeof *arr);
+    if (!arr) {
+        if (need_lock)
+            pthread_rwlock_unlock(&db->rwlock);
+        return XKSM_ENOMEM;
+    }
+    for (size_t hops = 0; cur > 0 && hops < 256u; ++hops) {
+        int dup = 0;
+        for (size_t i = 0; i < n; ++i)
+            if (arr[i] == cur) {
+                dup = 1;
+                break;
+            }
+        if (dup)
+            break;
+        if (n == cap) {
+            cap *= 2u;
+            xksm_id *na = realloc(arr, cap * sizeof *na);
+            if (!na) {
+                free(arr);
+                if (need_lock)
+                    pthread_rwlock_unlock(&db->rwlock);
+                return XKSM_ENOMEM;
+            }
+            arr = na;
+        }
+        arr[n++] = cur;
+        uint64_t cs = (uint64_t)(cur - 1);
+        if (!lin || cs >= lslots)
+            break;
+        cur = lin[cs].superseded_by;
+    }
+    if (need_lock)
+        pthread_rwlock_unlock(&db->rwlock);
+    *ids_out = arr;
+    *count_out = n;
+    return XKSM_OK;
 }
 
 int64_t art_memory_count(art_db *db, const char *ns)
@@ -2640,6 +2865,8 @@ static inline void topk_push(topk_item *h, size_t *n, size_t cap, float score, i
 
 typedef struct vec_scan_job {
     const art_meta_hot *mh;
+    const art_lineage_rec *lin;
+    uint64_t lin_slots;
     const uint16_t *vecs;
     const uint8_t *bits; /* NULL for model 0 */
     uint64_t n_slots;
@@ -2651,16 +2878,20 @@ typedef struct vec_scan_job {
     uint32_t categories;
     int64_t after_us;
     int64_t before_us;
+    int64_t as_of_us;
+    int64_t now_us;
     size_t limit;
     topk_item *heaps; /* nworkers * limit */
     size_t *counts;   /* nworkers */
 } vec_scan_job;
 
-static inline int row_matches(const art_meta_hot *m, const uint8_t *bits, uint64_t s,
+static inline int row_matches(const art_meta_hot *m, const art_lineage_rec *lin,
+                              uint64_t lin_slots, const uint8_t *bits, uint64_t s,
                               int filter_ns, uint32_t target_ns, uint32_t cats,
-                              int64_t after_us, int64_t before_us)
+                              int64_t after_us, int64_t before_us, int64_t as_of_us,
+                              int64_t now_us)
 {
-    if (m->id == 0 || m->state != XKSM_STATE_ACTIVE)
+    if (!art__slot_valid_at(m, lin, lin_slots, s, as_of_us, now_us))
         return 0;
     if (bits) {
         if (!(((unsigned)bits[s >> 3] >> (s & 7u)) & 1u))
@@ -2692,6 +2923,8 @@ static void vec_scan_worker(void *arg, unsigned w, unsigned nw)
     size_t count = 0;
 
     const art_meta_hot *mh = j->mh;
+    const art_lineage_rec *lin = j->lin;
+    const uint64_t lin_slots = j->lin_slots;
     const uint16_t *vecs = j->vecs;
     const uint8_t *bits = j->bits;
     const size_t stride = j->stride_u16;
@@ -2701,14 +2934,14 @@ static void vec_scan_worker(void *arg, unsigned w, unsigned nw)
     uint64_t s = start;
     /* Fast 4-row batched AVX2+FMA3+F16C path whenever 4 consecutive slots match */
     while (s + 4ull <= end) {
-        int m0 = row_matches(&mh[s], bits, s, j->filter_ns, j->target_ns, j->categories,
-                             j->after_us, j->before_us);
-        int m1 = row_matches(&mh[s + 1], bits, s + 1, j->filter_ns, j->target_ns, j->categories,
-                             j->after_us, j->before_us);
-        int m2 = row_matches(&mh[s + 2], bits, s + 2, j->filter_ns, j->target_ns, j->categories,
-                             j->after_us, j->before_us);
-        int m3 = row_matches(&mh[s + 3], bits, s + 3, j->filter_ns, j->target_ns, j->categories,
-                             j->after_us, j->before_us);
+        int m0 = row_matches(&mh[s], lin, lin_slots, bits, s, j->filter_ns, j->target_ns,
+                             j->categories, j->after_us, j->before_us, j->as_of_us, j->now_us);
+        int m1 = row_matches(&mh[s + 1], lin, lin_slots, bits, s + 1, j->filter_ns, j->target_ns,
+                             j->categories, j->after_us, j->before_us, j->as_of_us, j->now_us);
+        int m2 = row_matches(&mh[s + 2], lin, lin_slots, bits, s + 2, j->filter_ns, j->target_ns,
+                             j->categories, j->after_us, j->before_us, j->as_of_us, j->now_us);
+        int m3 = row_matches(&mh[s + 3], lin, lin_slots, bits, s + 3, j->filter_ns, j->target_ns,
+                             j->categories, j->after_us, j->before_us, j->as_of_us, j->now_us);
         if (m0 & m1 & m2 & m3) {
             float sc[4];
             art_dot4_f16_f32(vecs + s * stride, stride, q, dim, sc);
@@ -2733,8 +2966,8 @@ static void vec_scan_worker(void *arg, unsigned w, unsigned nw)
         s += 4ull;
     }
     for (; s < end; ++s) {
-        if (row_matches(&mh[s], bits, s, j->filter_ns, j->target_ns, j->categories,
-                        j->after_us, j->before_us)) {
+        if (row_matches(&mh[s], lin, lin_slots, bits, s, j->filter_ns, j->target_ns,
+                        j->categories, j->after_us, j->before_us, j->as_of_us, j->now_us)) {
             float sc = art_dot_f16_f32(vecs + s * stride, q, dim);
             topk_push(heap, &count, j->limit, sc, mh[s].id);
         }
@@ -2817,9 +3050,14 @@ xksm_status art_vec_scan_f16(art_db *db, const float *q_f32, size_t dim, const a
             n_slots = max_bits;
     }
 
-    unsigned nw = (f.pool && n_slots >= 2048ull) ? xksm__pool_size(f.pool) : 1u;
+    uint64_t crossover = f.serial_crossover_slots ? f.serial_crossover_slots : 2048ull;
+    unsigned nw = (f.pool && n_slots >= crossover) ? xksm__pool_size(f.pool) : 1u;
     if (nw == 0)
         nw = 1u;
+    if (f.used_parallel_out)
+        *f.used_parallel_out = (nw > 1u && f.pool != NULL) ? 1 : 0;
+    if (f.scanned_slots_out)
+        *f.scanned_slots_out = n_slots;
 
     topk_item *heaps = malloc((size_t)nw * limit * sizeof *heaps);
     size_t *counts = calloc(nw, sizeof *counts);
@@ -2831,8 +3069,11 @@ xksm_status art_vec_scan_f16(art_db *db, const float *q_f32, size_t dim, const a
         return XKSM_ENOMEM;
     }
 
+    uint64_t lin_slots = db->lineage.ptr ? (db->lineage.map_len / sizeof(art_lineage_rec)) : 0ull;
     vec_scan_job job = {
         .mh = (const art_meta_hot *)db->meta_hot.ptr,
+        .lin = (const art_lineage_rec *)db->lineage.ptr,
+        .lin_slots = lin_slots,
         .vecs = (const uint16_t *)ms->vecs.ptr,
         .bits = (midx > 0) ? (const uint8_t *)ms->bits.ptr : NULL,
         .n_slots = n_slots,
@@ -2844,6 +3085,8 @@ xksm_status art_vec_scan_f16(art_db *db, const float *q_f32, size_t dim, const a
         .categories = f.categories,
         .after_us = f.after_us,
         .before_us = f.before_us,
+        .as_of_us = f.as_of_us,
+        .now_us = art_wall_now_us(),
         .limit = limit,
         .heaps = heaps,
         .counts = counts,
@@ -3944,7 +4187,7 @@ xksm_status art_backup_archive(art_db *db, const char *dest_path, xksm_backup_re
         "super.0", "super.1", "meta_hot.idx", "meta_ext.idx", "hashes.idx",
         "text.slab", "sources.idx", "sources.slab", "source_meta.slab",
         "ns.tbl", "models.tbl", "vectors.f16", "vocab.f16", "lex.inv",
-        "sessions.idx", "kv.bin", "events.log"
+        "lineage.idx", "sessions.idx", "kv.bin", "events.log"
     };
     char extra_names[ART_MAX_MODELS * 2u][64];
     size_t n_extra = 0;

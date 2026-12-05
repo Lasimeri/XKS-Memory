@@ -4,8 +4,8 @@
   "version": "0.6.0",
   "description": "Local long-term memory: every turn stored with its exact time and embedded on this machine, related earlier turns recalled into each prompt, MCP tools to recall, search and remember. Needs the xksm binary (see the XKS-Memory README).",
   "author": { "name": "Lasimeri", "url": "https://github.com/Lasimeri" },
-  "homepage": "https://github.com/Lasimeri/XKS-Memory",
-  "repository": "https://github.com/Lasimeri/XKS-Memory",
+  "homepage": "https://github.com/Lasimeri/xksm",
+  "repository": "https://github.com/Lasimeri/xksm",
   "license": "MIT",
   "keywords": ["memory", "recall", "local", "offline", "embedding"]
 }

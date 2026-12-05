@@ -752,7 +752,7 @@ static int cmd_verify_parity(const char *src_sql, const char *dst_dir, int n_que
     art_close(db4);
     unlink(tmp_arc); unlink(tmp_enc); unlink(tmp_dec); rm_tree(tmp_dir);
     if (!s4_pass) failures++;
-    printf("[STAGE 4] .art Archive + CNSA 2.0 ML-KEM-1024 + AES-256-GCM + SHA3-512 Restore (%.2fs): %s\n"
+    printf("[STAGE 4] .art Archive + ML-KEM-1024 + ChaCha20-Poly1305 + SHA3-512 Restore (%.2fs): %s\n"
            "  archive size : %.2f MiB (SHA3-512 round-trip exact match)\n"
            "  restored ver : %zu memories, 0 bad\n\n",
            now_s() - t4, s4_pass ? "PASS" : "FAIL",

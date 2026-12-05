@@ -13,10 +13,18 @@ static int usage(FILE *out, int code)
     fputs("usage: xksm init [store]                create or migrate a store\n"
           "       xksm info [store]                versions, record count, cache state\n"
           "       xksm import <store> <file>...    import the named text/Markdown files\n"
-          "       xksm search [store] [--since T] [--before T] <words>...   best 10 active memories\n"
+          "       xksm search [store] [--since T] [--before T] [--as-of T] <words>...   best 10 memories\n"
           "       xksm semantic [store]            build the semantic model and memory vectors\n"
           "       xksm port [store] <file>         record the semantic port in the store\n"
-          "       xksm recall [store] [--since T] [--before T] [--recency-days D] <words>...\n"
+          "       xksm recall [store] [--since T] [--before T] [--as-of T] [--budget-ms N]\n"
+          "                   [--recency-days D] <words>...\n"
+          "lifecycle, temporal validity, consolidation & adaptive scheduler (Phases 7 & 12):\n"
+          "       xksm supersede [store] <OLD_ID> [--effective T] <TEXT...>\n"
+          "       xksm lineage [store] <ID>        validity window and supersession chain\n"
+          "       xksm state [store] <ID> active|archived|expired\n"
+          "       xksm consolidate [store] [--ns NS] [--min-cos F] [--expire-working-days D] [--apply]\n"
+          "       xksm sched [store] [--calibrate] per-stage EWMA cost model and SIMD crossover\n"
+          "       xksm lex-rebuild [store]         rebuild lex.inv inverted index and clear tail scan\n"
           "backup, CNSA 2.0 encrypted backup/export, sync, diagnostics:\n"
           "       xksm backup [--to DIR] [--split-mb N] [--verify DIR] [--github [OWNER/REPO]]\n"
           "                   [--encrypt [--pq-pub F | --pq-key F | --key-file F | --passphrase-file F]]\n"
@@ -117,7 +125,8 @@ static int cmd_search(xksm *x, int nwords, char **words, int recall)
 {
     char q[XKSM_MAX_QUERY + 1];
     size_t o = 0;
-    int64_t after_us = 0, before_us = 0;
+    int64_t after_us = 0, before_us = 0, as_of_us = 0;
+    uint64_t budget_us = 0;
     double recency_days = 0.0;
     for (int i = 0; i < nwords; ++i) {
         if (!strcmp(words[i], "--since") && i + 1 < nwords) {
@@ -132,6 +141,19 @@ static int cmd_search(xksm *x, int nwords, char **words, int recall)
                 fprintf(stderr, "xksm: invalid --before '%s'\n", words[i]);
                 return 2;
             }
+            continue;
+        }
+        if (!strcmp(words[i], "--as-of") && i + 1 < nwords) {
+            if (!xksm_cli_parse_time_spec(words[++i], &as_of_us)) {
+                fprintf(stderr, "xksm: invalid --as-of '%s'\n", words[i]);
+                return 2;
+            }
+            continue;
+        }
+        if (!strcmp(words[i], "--budget-ms") && i + 1 < nwords) {
+            double ms = strtod(words[++i], NULL);
+            if (ms > 0.0)
+                budget_us = (uint64_t)(ms * 1000.0);
             continue;
         }
         if (!strcmp(words[i], "--recency-days") && i + 1 < nwords) {
@@ -153,11 +175,13 @@ static int cmd_search(xksm *x, int nwords, char **words, int recall)
         fprintf(stderr, "xksm: query is required\n");
         return 2;
     }
-    if (recall || after_us || before_us || recency_days > 0.0) {
+    if (recall || after_us || before_us || budget_us || recency_days > 0.0) {
         xksm_hybrid_opts ho = {0};
         ho.after_us = after_us;
         ho.before_us = before_us;
         ho.recency_half_life_days = recency_days;
+        ho.as_of_us = as_of_us;
+        ho.budget_us = budget_us;
         if (!recall)
             ho.w_lexical = 1.0;
         xksm_hybrid_result h;
@@ -182,8 +206,10 @@ static int cmd_search(xksm *x, int nwords, char **words, int recall)
         xksm_hybrid_free(&h);
         return 0;
     }
+    xksm_search_opts so = {0};
+    so.as_of_us = as_of_us;
     xksm_search_result r;
-    xksm_status s = xksm_search(x, q, NULL, &r);
+    xksm_status s = xksm_search(x, q, as_of_us ? &so : NULL, &r);
     if (s != XKSM_OK) {
         fprintf(stderr, "xksm: %s\n", xksm_errmsg(x));
         return 1;
@@ -200,6 +226,208 @@ static int cmd_search(xksm *x, int nwords, char **words, int recall)
     if (!r.count)
         printf("no matches\n");
     xksm_search_free(&r);
+    return 0;
+}
+
+static const char *state_name(xksm_state st)
+{
+    switch (st) {
+    case XKSM_STATE_ACTIVE:
+        return "active";
+    case XKSM_STATE_CONSOLIDATED:
+        return "consolidated";
+    case XKSM_STATE_SUPERSEDED:
+        return "superseded";
+    case XKSM_STATE_ARCHIVED:
+        return "archived";
+    case XKSM_STATE_EXPIRED:
+        return "expired";
+    default:
+        return "unknown";
+    }
+}
+
+static int cmd_supersede(xksm *x, int narg, char **args)
+{
+    if (narg < 2) {
+        fprintf(stderr, "usage: xksm supersede [store] <OLD_ID> [--effective T] <TEXT...>\n");
+        return 2;
+    }
+    xksm_id old_id = strtoll(args[0], NULL, 10);
+    if (old_id <= 0) {
+        fprintf(stderr, "xksm: invalid memory id '%s'\n", args[0]);
+        return 2;
+    }
+    int64_t eff_us = 0;
+    size_t cap = 4096, len = 0;
+    char *txt = malloc(cap);
+    if (!txt)
+        return 1;
+    txt[0] = 0;
+    for (int i = 1; i < narg; ++i) {
+        if (!strcmp(args[i], "--effective") && i + 1 < narg) {
+            if (!xksm_cli_parse_time_spec(args[++i], &eff_us)) {
+                fprintf(stderr, "xksm: invalid --effective '%s'\n", args[i]);
+                free(txt);
+                return 2;
+            }
+            continue;
+        }
+        size_t l = strlen(args[i]);
+        while (len + l + 2 > cap) {
+            cap *= 2;
+            char *nt = realloc(txt, cap);
+            if (!nt) {
+                free(txt);
+                return 1;
+            }
+            txt = nt;
+        }
+        if (len)
+            txt[len++] = ' ';
+        memcpy(txt + len, args[i], l);
+        len += l;
+        txt[len] = 0;
+    }
+    if (!len) {
+        fprintf(stderr, "xksm: replacement text is required\n");
+        free(txt);
+        return 2;
+    }
+    xksm_memory_in in = {0};
+    in.text = txt;
+    in.text_len = len;
+    xksm_id new_id = 0;
+    xksm_status rc = xksm_memory_supersede(x, old_id, &in, eff_us, &new_id);
+    free(txt);
+    if (rc != XKSM_OK) {
+        fprintf(stderr, "xksm: %s\n", xksm_errmsg(x));
+        return 1;
+    }
+    printf("superseded memory %lld -> %lld\n", (long long)old_id, (long long)new_id);
+    return 0;
+}
+
+static int cmd_lineage(xksm *x, const char *id_s)
+{
+    xksm_id id = strtoll(id_s, NULL, 10);
+    if (id <= 0) {
+        fprintf(stderr, "xksm: invalid memory id '%s'\n", id_s);
+        return 2;
+    }
+    xksm_memory m = {0};
+    if (xksm_memory_get(x, id, &m) != XKSM_OK) {
+        fprintf(stderr, "xksm: %s\n", xksm_errmsg(x));
+        return 1;
+    }
+    xksm_memory_lineage lin = {0};
+    if (xksm_memory_lineage_get(x, id, &lin) != XKSM_OK) {
+        fprintf(stderr, "xksm: %s\n", xksm_errmsg(x));
+        xksm_memory_free(&m);
+        return 1;
+    }
+    printf("memory %lld: ns=%s state=%s valid_from_us=%lld valid_until_us=%lld "
+           "superseded_by=%lld consolidated_to=%lld\n",
+           (long long)m.id, m.ns ? m.ns : "", state_name(m.state), (long long)lin.valid_from_us,
+           (long long)lin.valid_until_us, (long long)lin.superseded_by,
+           (long long)lin.consolidated_to);
+    xksm_id *chain = NULL;
+    size_t n = 0;
+    if (xksm_memory_chain(x, id, &chain, &n) == XKSM_OK && n > 0) {
+        printf("chain (%zu):", n);
+        for (size_t i = 0; i < n; ++i)
+            printf(" %s%lld", i ? "-> " : "", (long long)chain[i]);
+        printf("\n");
+        free(chain);
+    }
+    xksm_memory_free(&m);
+    return 0;
+}
+
+static int cmd_state(xksm *x, const char *id_s, const char *st_s)
+{
+    xksm_id id = strtoll(id_s, NULL, 10);
+    if (id <= 0) {
+        fprintf(stderr, "xksm: invalid memory id '%s'\n", id_s);
+        return 2;
+    }
+    xksm_state st;
+    if (!strcmp(st_s, "active"))
+        st = XKSM_STATE_ACTIVE;
+    else if (!strcmp(st_s, "archived"))
+        st = XKSM_STATE_ARCHIVED;
+    else if (!strcmp(st_s, "expired"))
+        st = XKSM_STATE_EXPIRED;
+    else {
+        fprintf(stderr, "xksm: state must be active, archived, or expired\n");
+        return 2;
+    }
+    if (xksm_memory_set_state(x, id, st, 0) != XKSM_OK) {
+        fprintf(stderr, "xksm: %s\n", xksm_errmsg(x));
+        return 1;
+    }
+    printf("memory %lld -> %s\n", (long long)id, state_name(st));
+    return 0;
+}
+
+static int cmd_consolidate(xksm *x, int narg, char **args)
+{
+    xksm_consolidate_opts co = {0};
+    co.dry_run = 1; /* safe dry-run unless --apply is passed */
+    for (int i = 0; i < narg; ++i) {
+        if (!strcmp(args[i], "--ns") && i + 1 < narg)
+            co.ns = args[++i];
+        else if (!strcmp(args[i], "--min-cos") && i + 1 < narg)
+            co.min_cos = strtof(args[++i], NULL);
+        else if (!strcmp(args[i], "--min-age-days") && i + 1 < narg)
+            co.min_age_days = strtod(args[++i], NULL);
+        else if (!strcmp(args[i], "--expire-working-days") && i + 1 < narg)
+            co.expire_working_days = strtod(args[++i], NULL);
+        else if (!strcmp(args[i], "--max") && i + 1 < narg)
+            co.max_candidates = (size_t)strtoull(args[++i], NULL, 10);
+        else if (!strcmp(args[i], "--apply"))
+            co.dry_run = 0;
+        else {
+            fprintf(stderr, "usage: xksm consolidate [store] [--ns NS] [--min-cos F] "
+                            "[--min-age-days D] [--expire-working-days D] [--max N] [--apply]\n");
+            return 2;
+        }
+    }
+    xksm_consolidate_report rep = {0};
+    if (xksm_consolidate_auto(x, &co, &rep) != XKSM_OK) {
+        fprintf(stderr, "xksm: %s\n", xksm_errmsg(x));
+        return 1;
+    }
+    printf("consolidate (%s): scanned %zu, clusters %zu, consolidated %zu, expired %zu (%.3fs)\n",
+           co.dry_run ? "dry-run" : "applied", rep.scanned, rep.clusters, rep.consolidated,
+           rep.expired, rep.seconds);
+    return 0;
+}
+
+static int cmd_sched(xksm *x, int do_calibrate)
+{
+    xksm_sched_stats st = {0};
+    xksm_status rc = do_calibrate ? xksm_sched_calibrate(x, &st) : xksm_sched_get_stats(x, &st);
+    if (rc != XKSM_OK) {
+        fprintf(stderr, "xksm: %s\n", xksm_errmsg(x));
+        return 1;
+    }
+    printf("scheduler (%s): crossover=%llu slots, threads=%u (recommended %u), lex_tail=%llu "
+           "(rebuild_recommended=%d), cache_hit=%.1f%% (rec_pct=%d%%), last_query=%.1f us, "
+           "last_plan=0x%02x\n",
+           st.calibrated ? "calibrated" : "default",
+           (unsigned long long)st.serial_vec_crossover_slots, st.configured_vec_threads,
+           st.recommended_vec_threads, (unsigned long long)st.lex_tail_slots,
+           st.recommend_lex_rebuild, st.cache_hit_rate * 100.0, st.recommended_cache_percent,
+           st.last_query_us, st.last_plan_flags);
+    printf("  %-14s %8s %8s %12s %12s %12s\n", "stage", "calls", "skips", "ewma_us", "last_us",
+           "items");
+    for (int i = 0; i < XKSM_STAGE_COUNT; ++i) {
+        const xksm_stage_metrics *m = &st.stages[i];
+        printf("  %-14s %8llu %8llu %12.1f %12.1f %12llu\n", m->name ? m->name : "?",
+               (unsigned long long)m->calls, (unsigned long long)m->skips, m->ewma_us, m->last_us,
+               (unsigned long long)m->items);
+    }
     return 0;
 }
 
@@ -375,6 +603,110 @@ int main(int argc, char **argv)
         if (open_existing_or_report(sp, &x))
             return 1;
         int rc = cmd_search(x, argc - w_start, argv + w_start, !strcmp(cmd, "recall"));
+        xksm_close(x);
+        return rc;
+    }
+    if (!strcmp(cmd, "supersede") && argc >= 4) {
+        int has_store = argc >= 5 && looks_like_store_arg(argv[2]);
+        const char *sp = has_store ? argv[2] : def_store;
+        int w_start = has_store ? 3 : 2;
+        if (!has_store && !xksm_cli_default_store(def_store, sizeof def_store, 0)) {
+            fprintf(stderr, "xksm: no store path (set XKSM_STORE or HOME)\n");
+            return 1;
+        }
+        if (open_existing_or_report(sp, &x))
+            return 1;
+        int rc = cmd_supersede(x, argc - w_start, argv + w_start);
+        xksm_close(x);
+        return rc;
+    }
+    if (!strcmp(cmd, "lineage") && (argc == 3 || argc == 4)) {
+        int has_store = argc == 4 && looks_like_store_arg(argv[2]);
+        const char *sp = has_store ? argv[2] : def_store;
+        const char *id_s = has_store ? argv[3] : argv[2];
+        if (!has_store && !xksm_cli_default_store(def_store, sizeof def_store, 0)) {
+            fprintf(stderr, "xksm: no store path (set XKSM_STORE or HOME)\n");
+            return 1;
+        }
+        if (open_existing_or_report(sp, &x))
+            return 1;
+        int rc = cmd_lineage(x, id_s);
+        xksm_close(x);
+        return rc;
+    }
+    if (!strcmp(cmd, "state") && (argc == 4 || argc == 5)) {
+        int has_store = argc == 5 && looks_like_store_arg(argv[2]);
+        const char *sp = has_store ? argv[2] : def_store;
+        int w_start = has_store ? 3 : 2;
+        if (!has_store && !xksm_cli_default_store(def_store, sizeof def_store, 0)) {
+            fprintf(stderr, "xksm: no store path (set XKSM_STORE or HOME)\n");
+            return 1;
+        }
+        if (open_existing_or_report(sp, &x))
+            return 1;
+        int rc = cmd_state(x, argv[w_start], argv[w_start + 1]);
+        xksm_close(x);
+        return rc;
+    }
+    if (!strcmp(cmd, "consolidate") && argc >= 2) {
+        int has_store = argc >= 3 && looks_like_store_arg(argv[2]);
+        const char *sp = has_store ? argv[2] : def_store;
+        int w_start = has_store ? 3 : 2;
+        if (!has_store && !xksm_cli_default_store(def_store, sizeof def_store, 0)) {
+            fprintf(stderr, "xksm: no store path (set XKSM_STORE or HOME)\n");
+            return 1;
+        }
+        if (open_existing_or_report(sp, &x))
+            return 1;
+        int rc = cmd_consolidate(x, argc - w_start, argv + w_start);
+        xksm_close(x);
+        return rc;
+    }
+    if (!strcmp(cmd, "sched") && argc >= 2) {
+        int has_store = argc >= 3 && looks_like_store_arg(argv[2]);
+        const char *sp = has_store ? argv[2] : def_store;
+        int w_start = has_store ? 3 : 2;
+        int do_cal = 0;
+        for (int i = w_start; i < argc; ++i) {
+            if (!strcmp(argv[i], "--calibrate"))
+                do_cal = 1;
+            else {
+                fprintf(stderr, "usage: xksm sched [store] [--calibrate]\n");
+                return 2;
+            }
+        }
+        if (!has_store && !xksm_cli_default_store(def_store, sizeof def_store, 0)) {
+            fprintf(stderr, "xksm: no store path (set XKSM_STORE or HOME)\n");
+            return 1;
+        }
+        if (open_existing_or_report(sp, &x))
+            return 1;
+        int rc = cmd_sched(x, do_cal);
+        xksm_close(x);
+        return rc;
+    }
+    if (!strcmp(cmd, "lex-rebuild") && (argc == 2 || argc == 3)) {
+        const char *sp = argc == 3 ? argv[2] : def_store;
+        if (argc == 2 && !xksm_cli_default_store(def_store, sizeof def_store, 0)) {
+            fprintf(stderr, "xksm: no store path (set XKSM_STORE or HOME)\n");
+            return 1;
+        }
+        if (open_existing_or_report(sp, &x))
+            return 1;
+        xksm_engine_info before_ei = {0}, after_ei = {0};
+        xksm_engine_stats(x, &before_ei);
+        int rc = xksm_lex_rebuild(x) != XKSM_OK;
+        if (rc)
+            fprintf(stderr, "xksm: %s\n", xksm_errmsg(x));
+        else {
+            xksm_engine_stats(x, &after_ei);
+            printf("lex.inv rebuilt: indexed %llu -> %llu slots, tail %llu -> %llu (%.2f MiB)\n",
+                   (unsigned long long)before_ei.lex_indexed_slots,
+                   (unsigned long long)after_ei.lex_indexed_slots,
+                   (unsigned long long)before_ei.lex_tail_slots,
+                   (unsigned long long)after_ei.lex_tail_slots,
+                   (double)after_ei.lex_bytes / (1024.0 * 1024.0));
+        }
         xksm_close(x);
         return rc;
     }

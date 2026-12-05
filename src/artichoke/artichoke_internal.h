@@ -184,6 +184,8 @@ struct art_db {
     art_mmap src_meta;
     art_mmap vocab;
     art_mmap lex;
+    art_mmap lineage;   /* optional 32 B/slot temporal validity & lineage slab (Phase 7) */
+    int lineage_dirty;
     int events_fd;
 
     /* Multi-model vector slabs (models[0] is always XKSM_SEMANTIC_MODEL) */
@@ -237,5 +239,43 @@ int art__pread_all(int fd, void *buf, size_t n, uint64_t off);
 xksm_status art__ensure_fresh_locked(art_db *db);
 int art__write_file_atomic(const char *path, const void *data, size_t len);
 int art__mkdir_p(const char *path);
+
+/* Phase 7 branchless temporal validity & state predicate shared by lex.inv & F16 vec scans.
+ * Eligible historical states for as_of_us > 0: ACTIVE(1), CONSOLIDATED(2), SUPERSEDED(3), EXPIRED(5). */
+#define ART_HISTORICAL_STATE_MASK \
+    ((1u << XKSM_STATE_ACTIVE) | (1u << XKSM_STATE_CONSOLIDATED) | \
+     (1u << XKSM_STATE_SUPERSEDED) | (1u << XKSM_STATE_EXPIRED))
+
+static inline int art__slot_valid_at(const art_meta_hot *m, const art_lineage_rec *lin,
+                                     uint64_t lin_slots, uint64_t slot, int64_t as_of_us,
+                                     int64_t now_us)
+{
+    if (m->id == 0)
+        return 0;
+    if (as_of_us == 0) {
+        if (m->state != XKSM_STATE_ACTIVE)
+            return 0;
+        if (lin && slot < lin_slots) {
+            int64_t vu = lin[slot].valid_until_us;
+            if (vu > 0 && now_us >= vu)
+                return 0;
+        }
+        return 1;
+    }
+    if (m->state >= 32u || !((ART_HISTORICAL_STATE_MASK >> m->state) & 1u))
+        return 0;
+    int64_t vf = (m->event_us != XKSM_TIME_NONE) ? m->event_us : m->created_us;
+    int64_t vu = 0;
+    if (lin && slot < lin_slots) {
+        if (lin[slot].valid_from_us > 0)
+            vf = lin[slot].valid_from_us;
+        vu = lin[slot].valid_until_us;
+    }
+    if (vf > as_of_us)
+        return 0;
+    if (vu > 0 && as_of_us >= vu)
+        return 0;
+    return 1;
+}
 
 #endif /* ARTICHOKE_INTERNAL_H */

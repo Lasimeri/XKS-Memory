@@ -862,7 +862,10 @@ static void maintain(xksm *x, int allow_build)
         size_t built = xksm_semantic_built_memories(x), total = live > 0 ? (size_t)live : 0;
         int need = (built == 0 && total >= (thresh < 200 ? thresh : 200)) ||
                    (built && total >= built + thresh);
-        if (need) {
+        xksm_engine_info ei = {0};
+        (void)xksm_engine_stats(x, &ei);
+        int need_lex = ei.lex_tail_slots >= (uint64_t)thresh;
+        if (need || need_lex) {
             int lfd = -1;
             const char *dbf = art_path(x->art);
             if (dbf && *dbf) {
@@ -874,6 +877,7 @@ static void maintain(xksm *x, int allow_build)
                         close(lfd);
                         lfd = -1;
                         need = 0; /* another process holds the rebuild lock */
+                        need_lex = 0;
                     }
                 }
             }
@@ -881,6 +885,10 @@ static void maintain(xksm *x, int allow_build)
                 xksm_semantic_report r;
                 if (xksm_semantic_build(x, NULL, &r) != XKSM_OK)
                     fprintf(stderr, "xksm: word-vector build: %s\n", xksm_errmsg(x));
+            }
+            if (need_lex) {
+                if (xksm_lex_rebuild(x) != XKSM_OK)
+                    fprintf(stderr, "xksm: lex rebuild: %s\n", xksm_errmsg(x));
             }
             if (lfd >= 0) {
                 flock(lfd, LOCK_UN);
@@ -1106,7 +1114,8 @@ static size_t format_hits(xksm *x, const xksm_id *ids, size_t n, const char *exc
 
 static size_t recall_text_ex(xksm *x, const char *query, const char *ns,
                              const char *exclude_session, size_t k, size_t per_hit, size_t cap,
-                             int64_t after_us, int64_t before_us, double recency_days, buf *out)
+                             int64_t after_us, int64_t before_us, int64_t as_of_us,
+                             double recency_days, buf *out)
 {
     xksm_hybrid_opts ho = {0};
     ho.ns = ns;
@@ -1114,6 +1123,7 @@ static size_t recall_text_ex(xksm *x, const char *query, const char *ns,
     ho.after_us = after_us;
     ho.before_us = before_us;
     ho.recency_half_life_days = recency_days;
+    ho.as_of_us = as_of_us;
     xksm_hybrid_result r;
     if (xksm__semantic_recall_nosnip(x, query, NULL, &ho, &r) != XKSM_OK)
         return 0;
@@ -1681,7 +1691,8 @@ static void select_from_pool(sel_state *st, ranked_cand *rc, size_t ncand, size_
 static size_t turn_context_eval(const hctx *h, const char *query, const char *session,
                                 const char *cwd, uint64_t turn, int is_mid_turn,
                                 size_t k_override, size_t cap_override, int track_session,
-                                int64_t after_us, int64_t before_us, double recency_override,
+                                int64_t after_us, int64_t before_us, int64_t as_of_us,
+                                uint64_t budget_us, double recency_override,
                                 const char *cross_override, FILE *explain_out, buf *out)
 {
     xksm_config cfg;
@@ -1760,6 +1771,8 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
     ho_v.after_us = after_us;
     ho_v.before_us = before_us;
     ho_v.recency_half_life_days = recency_days;
+    ho_v.as_of_us = as_of_us;
+    ho_v.budget_us = budget_us;
 
     xksm_hybrid_result r_v = {0}, r_c = {0};
     if (xksm__semantic_recall_nosnip(h->x, query, NULL, &ho_v, &r_v) != XKSM_OK)
@@ -2060,7 +2073,7 @@ static size_t turn_context_block(const hctx *h, const char *query, const char *s
                                  buf *out)
 {
     return turn_context_eval(h, query, session, cwd, turn, is_mid_turn, k_override, cap_override,
-                             track_session, 0, 0, -1.0, NULL, NULL, out);
+                             track_session, 0, 0, 0, 0, -1.0, NULL, NULL, out);
 }
 
 /* ---- Claude Code, AGY and Cursor hook --------------------------------------------------- */
@@ -2455,17 +2468,18 @@ int xksm_cli_context(int argc, char **argv)
     const char *har = opt(argc, argv, "--harness"), *sid = opt(argc, argv, "--session"),
                *cwd = opt(argc, argv, "--cwd"), *kopt = opt(argc, argv, "--k"),
                *copt = opt(argc, argv, "--chars"), *since = opt(argc, argv, "--since"),
-               *before = opt(argc, argv, "--before"), *rec = opt(argc, argv, "--recency-days"),
+               *before = opt(argc, argv, "--before"), *asof = opt(argc, argv, "--as-of"),
+               *bms = opt(argc, argv, "--budget-ms"), *rec = opt(argc, argv, "--recency-days"),
                *cross = opt(argc, argv, "--cross-harness");
     int mid = has_flag(argc, argv, "--turn");
     if (!har) {
         fprintf(stderr,
                 "usage: xksm context --harness H [--session S] [--cwd DIR] [--turn] [--k N] "
-                "[--chars N] [--since SPEC] [--before SPEC] [--recency-days D] "
-                "[--cross-harness off|project|all] < prompt\n");
+                "[--chars N] [--since SPEC] [--before SPEC] [--as-of SPEC] [--budget-ms N] "
+                "[--recency-days D] [--cross-harness off|project|all] < prompt\n");
         return 2;
     }
-    int64_t after_us = 0, before_us = 0;
+    int64_t after_us = 0, before_us = 0, as_of_us = 0;
     if (since && !xksm_cli_parse_time_spec(since, &after_us)) {
         fprintf(stderr, "xksm context: invalid --since '%s'\n", since);
         return 2;
@@ -2474,6 +2488,11 @@ int xksm_cli_context(int argc, char **argv)
         fprintf(stderr, "xksm context: invalid --before '%s'\n", before);
         return 2;
     }
+    if (asof && !xksm_cli_parse_time_spec(asof, &as_of_us)) {
+        fprintf(stderr, "xksm context: invalid --as-of '%s'\n", asof);
+        return 2;
+    }
+    uint64_t budget_us = bms && strtod(bms, NULL) > 0.0 ? (uint64_t)(strtod(bms, NULL) * 1000.0) : 0;
     double rec_days = rec ? strtod(rec, NULL) : -1.0;
     size_t ko = kopt ? (size_t)strtoull(kopt, NULL, 10) : 0;
     size_t co = copt ? (size_t)strtoull(copt, NULL, 10) : 0;
@@ -2487,7 +2506,8 @@ int xksm_cli_context(int argc, char **argv)
         buf out = {0};
         uint64_t turn = mid ? next_turn_seq(&h, sid) : 1;
         size_t shown = turn_context_eval(&h, bs(&in), sid, cwd, turn, mid, ko, co, mid, after_us,
-                                         before_us, rec_days, cross, NULL, &out);
+                                         before_us, as_of_us, budget_us, rec_days, cross, NULL,
+                                         &out);
         if (shown)
             fwrite(out.p, 1, out.n, stdout);
         free(out.p);
@@ -2501,8 +2521,9 @@ int xksm_cli_context(int argc, char **argv)
 int xksm_cli_explain(int argc, char **argv)
 {
     const char *har = DEFAULT_HARNESS, *sid = NULL, *cwd = NULL, *since = NULL, *before = NULL,
-               *cross = NULL;
+               *asof = NULL, *cross = NULL;
     size_t ko = 0, co = 0;
+    uint64_t budget_us = 0;
     double rec_days = -1.0;
     int mid = 0;
     buf q = {0};
@@ -2521,7 +2542,13 @@ int xksm_cli_explain(int argc, char **argv)
             since = argv[++i];
         else if (!strcmp(argv[i], "--before") && i + 1 < argc)
             before = argv[++i];
-        else if (!strcmp(argv[i], "--recency-days") && i + 1 < argc)
+        else if (!strcmp(argv[i], "--as-of") && i + 1 < argc)
+            asof = argv[++i];
+        else if (!strcmp(argv[i], "--budget-ms") && i + 1 < argc) {
+            double ms = strtod(argv[++i], NULL);
+            if (ms > 0.0)
+                budget_us = (uint64_t)(ms * 1000.0);
+        } else if (!strcmp(argv[i], "--recency-days") && i + 1 < argc)
             rec_days = strtod(argv[++i], NULL);
         else if (!strcmp(argv[i], "--cross-harness") && i + 1 < argc)
             cross = argv[++i];
@@ -2534,13 +2561,13 @@ int xksm_cli_explain(int argc, char **argv)
         } else {
             fprintf(stderr,
                     "usage: xksm explain [--harness H] [--session S] [--cwd DIR] [--turn] "
-                    "[--k N] [--since SPEC] [--before SPEC] [--recency-days D] "
-                    "[--cross-harness off|project|all] [QUERY...]\n");
+                    "[--k N] [--since SPEC] [--before SPEC] [--as-of SPEC] [--budget-ms N] "
+                    "[--recency-days D] [--cross-harness off|project|all] [QUERY...]\n");
             free(q.p);
             return 2;
         }
     }
-    int64_t after_us = 0, before_us = 0;
+    int64_t after_us = 0, before_us = 0, as_of_us = 0;
     if (since && !xksm_cli_parse_time_spec(since, &after_us)) {
         fprintf(stderr, "xksm explain: invalid --since '%s'\n", since);
         free(q.p);
@@ -2548,6 +2575,11 @@ int xksm_cli_explain(int argc, char **argv)
     }
     if (before && !xksm_cli_parse_time_spec(before, &before_us)) {
         fprintf(stderr, "xksm explain: invalid --before '%s'\n", before);
+        free(q.p);
+        return 2;
+    }
+    if (asof && !xksm_cli_parse_time_spec(asof, &as_of_us)) {
+        fprintf(stderr, "xksm explain: invalid --as-of '%s'\n", asof);
         free(q.p);
         return 2;
     }
@@ -2560,7 +2592,14 @@ int xksm_cli_explain(int argc, char **argv)
     int rc = 1;
     if (x && hctx_init(&h, x, har)) {
         (void)turn_context_eval(&h, bs(&q), sid, cwd, 1, mid, ko, co, 0, after_us, before_us,
-                                rec_days, cross, stdout, NULL);
+                                as_of_us, budget_us, rec_days, cross, stdout, NULL);
+        xksm_sched_stats ss = {0};
+        if (xksm_sched_get_stats(x, &ss) == XKSM_OK)
+            printf("scheduler: crossover=%llu lex_tail=%llu rebuild_rec=%d last_query=%.1fus "
+                   "last_plan=0x%02x\n",
+                   (unsigned long long)ss.serial_vec_crossover_slots,
+                   (unsigned long long)ss.lex_tail_slots, ss.recommend_lex_rebuild,
+                   ss.last_query_us, ss.last_plan_flags);
         rc = 0;
     }
     xksm_close(x);
@@ -2797,10 +2836,12 @@ int xksm_cli_pause(const char *harness, const char *arg)
 
 /* ---- MCP server (JSON-RPC 2.0 over stdio, one message per line) ------------------------- */
 typedef struct rpc {
-    buf method, id, name, query, text, scope, proto, since, before;
+    buf method, id, name, query, text, scope, proto, since, before, as_of, effective;
     int id_kind;
     int has_id;
     long limit;
+    long old_id;
+    long mem_id;
     double recency_days;
 } rpc;
 
@@ -2829,9 +2870,17 @@ static int rpc_cb(void *ctx, const char *path, size_t pl, int kind, const char *
             return bput(&r->since, v, vl);
         if (pis(path, pl, "params.arguments.before"))
             return bput(&r->before, v, vl);
+        if (pis(path, pl, "params.arguments.as_of"))
+            return bput(&r->as_of, v, vl);
+        if (pis(path, pl, "params.arguments.effective"))
+            return bput(&r->effective, v, vl);
     }
     if (pis(path, pl, "params.arguments.limit") && kind == XKSM_JSON_NUMBER)
         r->limit = strtol(v, NULL, 10);
+    if (pis(path, pl, "params.arguments.old_id") && kind == XKSM_JSON_NUMBER)
+        r->old_id = strtol(v, NULL, 10);
+    if (pis(path, pl, "params.arguments.id") && kind == XKSM_JSON_NUMBER)
+        r->mem_id = strtol(v, NULL, 10);
     if (pis(path, pl, "params.arguments.recency_days") && kind == XKSM_JSON_NUMBER)
         r->recency_days = strtod(v, NULL);
     return 1;
@@ -2848,6 +2897,8 @@ static void rpc_free(rpc *r)
     free(r->proto.p);
     free(r->since.p);
     free(r->before.p);
+    free(r->as_of.p);
+    free(r->effective.p);
 }
 
 static void send_line(const buf *b)
@@ -2921,16 +2972,28 @@ static const char k_tools[] =
     "\"Results, default 8, at most 50\"},\"scope\":{\"type\":\"string\",\"enum\":[\"dialogue\","
     "\"all\",\"all-harnesses\"]},\"since\":{\"type\":\"string\",\"description\":\"Optional lower "
     "time bound (e.g. 7d, 24h, 2026-12-01)\"},\"before\":{\"type\":\"string\",\"description\":"
-    "\"Optional upper time bound\"},\"recency_days\":{\"type\":\"number\",\"description\":"
-    "\"Optional recency half-life in days (e.g. 30)\"}},\"required\":[\"query\"]}},"
+    "\"Optional upper time bound\"},\"as_of\":{\"type\":\"string\",\"description\":\"Optional "
+    "point-in-time validity timestamp (e.g. 2026-12-01, 24h)\"},\"recency_days\":{\"type\":"
+    "\"number\",\"description\":\"Optional recency half-life in days (e.g. 30)\"}},\"required\":"
+    "[\"query\"]}},"
     "{\"name\":\"search\",\"description\":\"Exact word search (BM25) over the local XKS-Memory "
     "store, for names, identifiers, error strings and dates such as 2026-11-05. Same scopes as "
     "recall.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":"
     "\"string\"},\"limit\":{\"type\":\"integer\"},\"scope\":{\"type\":\"string\",\"enum\":"
-    "[\"dialogue\",\"all\",\"all-harnesses\"]}},\"required\":[\"query\"]}},"
+    "[\"dialogue\",\"all\",\"all-harnesses\"]},\"as_of\":{\"type\":\"string\",\"description\":"
+    "\"Optional point-in-time validity timestamp\"}},\"required\":[\"query\"]}},"
     "{\"name\":\"remember\",\"description\":\"Store a note in the local XKS-Memory store with "
     "the current time, for later recall.\",\"inputSchema\":{\"type\":\"object\","
     "\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}},"
+    "{\"name\":\"supersede\",\"description\":\"Atomically correct or supersede an older memory "
+    "with updated text, preserving temporal history for as_of queries.\",\"inputSchema\":{"
+    "\"type\":\"object\",\"properties\":{\"old_id\":{\"type\":\"integer\",\"description\":"
+    "\"ID of the memory to supersede\"},\"text\":{\"type\":\"string\",\"description\":"
+    "\"Corrected replacement text\"},\"effective\":{\"type\":\"string\",\"description\":"
+    "\"Optional effective timestamp\"}},\"required\":[\"old_id\",\"text\"]}},"
+    "{\"name\":\"forget\",\"description\":\"Archive a specific memory ID so it no longer appears "
+    "in active recall.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{"
+    "\"type\":\"integer\",\"description\":\"ID of the memory to archive\"}},\"required\":[\"id\"]}},"
     "{\"name\":\"sessions\",\"description\":\"List the recorded sessions of this harness, "
     "most recent first, with turn counts and time ranges.\",\"inputSchema\":{\"type\":"
     "\"object\",\"properties\":{\"limit\":{\"type\":\"integer\"}}}},"
@@ -2949,11 +3012,13 @@ static void tool_call(const hctx *h, const rpc *r)
             reply_text(r, "query is required", 17, 1);
             return;
         }
-        int64_t after_us = 0, before_us = 0;
+        int64_t after_us = 0, before_us = 0, as_of_us = 0;
         if (r->since.n)
             (void)xksm_cli_parse_time_spec(bs(&r->since), &after_us);
         if (r->before.n)
             (void)xksm_cli_parse_time_spec(bs(&r->before), &before_us);
+        if (r->as_of.n)
+            (void)xksm_cli_parse_time_spec(bs(&r->as_of), &as_of_us);
         const char *nss[2] = {all_h ? NULL : h->ns, all ? h->ns_trace : NULL};
         size_t shown = 0;
         for (int q = 0; q < 2; ++q) {
@@ -2961,12 +3026,13 @@ static void tool_call(const hctx *h, const rpc *r)
                 break;
             if (!strcmp(name, "recall")) {
                 shown += recall_text_ex(h->x, bs(&r->query), nss[q], NULL, limit, 1500, 60000,
-                                        after_us, before_us,
+                                        after_us, before_us, as_of_us,
                                         r->recency_days > 0.0 ? r->recency_days : 0.0, &out);
             } else {
                 xksm_search_opts so = {0};
                 so.ns = nss[q];
                 so.limit = limit;
+                so.as_of_us = as_of_us;
                 xksm_search_result sr;
                 if (xksm__search_internal(h->x, bs(&r->query), &so, 0, &sr) == XKSM_OK) {
                     xksm_id *ids = malloc(sizeof *ids * (sr.count ? sr.count : 1));
@@ -2996,6 +3062,37 @@ static void tool_call(const hctx *h, const rpc *r)
         fmt_time(t, tm);
         int mn = snprintf(msg, sizeof msg, s == XKSM_OK ? "stored at %s" : "not stored: %s",
                           s == XKSM_OK ? tm : xksm_errmsg(h->x));
+        reply_text(r, msg, clamp_sn(mn, sizeof msg), s != XKSM_OK);
+    } else if (!strcmp(name, "supersede")) {
+        if (r->old_id <= 0 || !r->text.n) {
+            reply_text(r, "old_id and text are required", 28, 1);
+            return;
+        }
+        int64_t eff_us = 0;
+        if (r->effective.n)
+            (void)xksm_cli_parse_time_spec(bs(&r->effective), &eff_us);
+        xksm_memory_in in = {0};
+        in.text = bs(&r->text);
+        in.text_len = r->text.n;
+        xksm_id new_id = 0;
+        xksm_status s = xksm_memory_supersede(h->x, (xksm_id)r->old_id, &in, eff_us, &new_id);
+        if (s == XKSM_OK)
+            maintain(h->x, 0);
+        char msg[256];
+        int mn = s == XKSM_OK
+                     ? snprintf(msg, sizeof msg, "superseded memory %ld -> %lld", r->old_id,
+                                (long long)new_id)
+                     : snprintf(msg, sizeof msg, "supersede failed: %s", xksm_errmsg(h->x));
+        reply_text(r, msg, clamp_sn(mn, sizeof msg), s != XKSM_OK);
+    } else if (!strcmp(name, "forget")) {
+        if (r->mem_id <= 0) {
+            reply_text(r, "id is required", 14, 1);
+            return;
+        }
+        xksm_status s = xksm_memory_set_state(h->x, (xksm_id)r->mem_id, XKSM_STATE_ARCHIVED, 0);
+        char msg[256];
+        int mn = s == XKSM_OK ? snprintf(msg, sizeof msg, "archived memory %ld", r->mem_id)
+                              : snprintf(msg, sizeof msg, "archive failed: %s", xksm_errmsg(h->x));
         reply_text(r, msg, clamp_sn(mn, sizeof msg), s != XKSM_OK);
     } else if (!strcmp(name, "sessions")) {
         xksm_session_info *l = NULL;
@@ -3711,11 +3808,11 @@ static xksm_status decrypt_file_with_secret(const char *src, const char *dst,
 static const char *enc_mode_label(int mode)
 {
     if (mode == (int)XKSM_ENC_MODE_MLKEM1024)
-        return "cnsa2-mlkem1024-aes256gcm";
+        return "pqc-mlkem1024-chacha20poly1305";
     if (mode == (int)XKSM_ENC_MODE_PASSPHRASE)
-        return "cnsa2-pbkdf2-sha3-512-aes256gcm";
+        return "pqc-pbkdf2-sha3-512-chacha20poly1305";
     if (mode == (int)XKSM_ENC_MODE_RAWKEY)
-        return "cnsa2-key256-aes256gcm";
+        return "pqc-key256-chacha20poly1305";
     return "none";
 }
 
@@ -4968,7 +5065,7 @@ static int gen_sym_key_file(const char *path)
         unlink(path);
         return 1;
     }
-    printf("generated CNSA 2.0 AES-256 keyfile: %s (mode 0600)\n", path);
+    printf("generated 256-bit ChaCha20-Poly1305 keyfile: %s (mode 0600)\n", path);
     return 0;
 }
 

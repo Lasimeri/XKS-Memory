@@ -1,5 +1,6 @@
 /* xksm.c: handle lifecycle and shared core utilities (zero-SQLite Artichoke engine). */
 #define _POSIX_C_SOURCE 200809L
+#include "../scheduler/scheduler.h"
 #include "../semantic/port.h"
 #include "internal.h"
 #include "pool.h"
@@ -73,6 +74,10 @@ xksm_status xksm_open(const char *path, xksm **out)
     rc = xksm__cache_init(x);
     if (rc == XKSM_OK && cfg.cache_percent != XKSM_CACHE_PCT_DEFAULT)
         (void)xksm_cache_set_percent(x, cfg.cache_percent);
+    if (rc == XKSM_OK) {
+        x->sched = xksm__sched_create();
+        xksm__sched_load_kv(x);
+    }
     return rc;
 }
 
@@ -84,6 +89,7 @@ void xksm_close(xksm *x)
     xksm__port_close(x->port);
     xksm__pool_destroy(x->pool);
     xksm__pool_destroy(x->pool_embed);
+    xksm__sched_destroy(x->sched);
     xksm__cache_free(x);
     art_close(x->art);
     free(x);

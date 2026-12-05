@@ -1,15 +1,15 @@
-/* crypto.h: NSA CNSA 2.0 post-quantum cryptography (zero-dependency C17):
+/* crypto.h: Post-quantum cryptography in zero-dependency C17:
  *   - NIST FIPS 202: SHA3-256, SHA3-512, SHAKE128, SHAKE256, HMAC-SHA3-512, PBKDF2-HMAC-SHA3-512
- *   - NIST SP 800-38D: AES-256-GCM (runtime AES-NI+PCLMULQDQ fast path + scalar fallback)
+ *   - RFC 8439: ChaCha20-Poly1305 AEAD (runtime AVX2 8-block SIMD fast path + constant-time scalar)
  *   - NIST FIPS 203: ML-KEM-1024 (Category 5) KeyGen / Encaps / Decaps
- *   - XKSMENC2 authenticated streaming file encryption container */
+ *   - XKSMENC3 authenticated streaming file encryption container */
 #ifndef XKSM_CRYPTO_H
 #define XKSM_CRYPTO_H
 
 #include <stddef.h>
 #include <stdint.h>
 
-#define XKSM_ENC_MAGIC "XKSMENC2"
+#define XKSM_ENC_MAGIC "XKSMENC3"
 #define XKSM_ENC_MAGIC_LEN 8
 #define XKSM_ENC_BASE_HDR_LEN 60
 #define XKSM_ENC_CHUNK_MAX 65536u
@@ -44,13 +44,13 @@ void xksm__hmac_sha3_512(const uint8_t *key, size_t key_len, const uint8_t *msg,
 void xksm__pbkdf2_sha3_512(const uint8_t *pass, size_t pass_len, const uint8_t *salt,
                            size_t salt_len, uint32_t iters, uint8_t *out, size_t out_len);
 
-void xksm__aes256_gcm_seal(const uint8_t key[32], const uint8_t nonce[12], const uint8_t *aad,
-                           size_t aad_len, const uint8_t *pt, size_t pt_len, uint8_t *ct,
-                           uint8_t tag[16]);
-int xksm__aes256_gcm_open(const uint8_t key[32], const uint8_t nonce[12], const uint8_t *aad,
-                          size_t aad_len, const uint8_t *ct, size_t ct_len, const uint8_t tag[16],
-                          uint8_t *pt);
-const char *xksm__aes_gcm_kernel(void);
+void xksm__chacha20_poly1305_seal(const uint8_t key[32], const uint8_t nonce[12],
+                                  const uint8_t *aad, size_t aad_len, const uint8_t *pt,
+                                  size_t pt_len, uint8_t *ct, uint8_t tag[16]);
+int xksm__chacha20_poly1305_open(const uint8_t key[32], const uint8_t nonce[12],
+                                 const uint8_t *aad, size_t aad_len, const uint8_t *ct,
+                                 size_t ct_len, const uint8_t tag[16], uint8_t *pt);
+const char *xksm__aead_kernel(void);
 
 /* Deterministic FIPS 203 internals exposed for KAT verification */
 void xksm__mlkem1024_keygen_derand(const uint8_t d[32], const uint8_t z[32], uint8_t ek[1568],
